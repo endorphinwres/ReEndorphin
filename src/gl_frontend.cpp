@@ -704,16 +704,47 @@ struct GlContext {
         batchVerts.insert(batchVerts.end(), verts, verts + count);
     }
 
+    float screenEdgeLen(const VkVert& a, const VkVert& b) const {
+        const Mat4& P = proj();
+        float inA[4] = { a.pos[0], a.pos[1], a.pos[2], 1.0f };
+        float inB[4] = { b.pos[0], b.pos[1], b.pos[2], 1.0f };
+        float cA[4], cB[4];
+        matTransformVec4(P, inA, cA);
+        matTransformVec4(P, inB, cB);
+        float wA = (fabsf(cA[3]) > 1e-6f) ? cA[3] : 1.0f;
+        float wB = (fabsf(cB[3]) > 1e-6f) ? cB[3] : 1.0f;
+        float vw = (vpW > 0) ? (float)vpW : (float)vk.width();
+        float vh = (vpH > 0) ? (float)vpH : (float)vk.height();
+        float dx = ((cB[0] / wB) - (cA[0] / wA)) * 0.5f * vw;
+        float dy = ((cB[1] / wB) - (cA[1] / wA)) * 0.5f * vh;
+        return sqrtf(dx * dx + dy * dy);
+    }
+
     void flushImmediateMode() {
         size_t n = primVerts.size();
         if (n == 0) return;
 
-        // Special case: 2D/unculling wireframe GL_QUADS or GL_POLYGON -> emit clean perimeter lines (no interior diagonal!)
-        bool suppressDiag = (!cullFace && effectivePolyMode() == 1 && (beginMode == GL_QUADS || beginMode == GL_POLYGON));
+        // Special case: wireframe GL_QUADS or GL_POLYGON (including Endorphin's stippled 2D
+        // selection marquee box & camera safe frame) -> emit clean perimeter lines with exact
+        // screen-pixel lineDist (no interior diagonal, works in all drag directions!).
+        bool suppressDiag = (effectivePolyMode() == 1 &&
+                             (beginMode == GL_QUADS || beginMode == GL_POLYGON) &&
+                             (!cullFace || lineStipple));
 
         auto& out = scratchVerts;
         out.clear();
         uint8_t topo = 0;
+
+        auto pushEdge = [&](VkVert a, VkVert b, float& dist) {
+            if (lineStipple) {
+                float len = screenEdgeLen(a, b);
+                a.lineDist = dist;
+                dist += len;
+                b.lineDist = dist;
+            }
+            out.push_back(a);
+            out.push_back(b);
+        };
 
         if (beginMode == GL_POINTS) {
             topo = 2;
@@ -723,7 +754,17 @@ struct GlContext {
         }
         if (beginMode == GL_LINES) {
             topo = 1;
-            emitPrimitives(1, primVerts.data(), n & ~size_t(1));
+            size_t count = n & ~size_t(1);
+            if (lineStipple && count >= 2) {
+                out.reserve(count);
+                for (size_t i = 0; i < count; i += 2) {
+                    float dist = 0.0f;
+                    pushEdge(primVerts[i], primVerts[i + 1], dist);
+                }
+                emitPrimitives(1, out.data(), out.size());
+            } else {
+                emitPrimitives(1, primVerts.data(), count);
+            }
             primVerts.clear();
             return;
         }
@@ -732,17 +773,8 @@ struct GlContext {
             if (n >= 2) {
                 out.reserve(n * 2);
                 float dist = 0.0f;
-                auto addEdge = [&](VkVert a, VkVert b) {
-                    float dx = b.pos[0] - a.pos[0], dy = b.pos[1] - a.pos[1], dz = b.pos[2] - a.pos[2];
-                    float len = sqrtf(dx * dx + dy * dy + dz * dz) * 100.0f;
-                    a.lineDist = dist;
-                    dist += len;
-                    b.lineDist = dist;
-                    out.push_back(a);
-                    out.push_back(b);
-                };
-                for (size_t i = 0; i + 1 < n; ++i) addEdge(primVerts[i], primVerts[i + 1]);
-                if (beginMode == GL_LINE_LOOP && n >= 3) addEdge(primVerts[n - 1], primVerts[0]);
+                for (size_t i = 0; i + 1 < n; ++i) pushEdge(primVerts[i], primVerts[i + 1], dist);
+                if (beginMode == GL_LINE_LOOP && n >= 3) pushEdge(primVerts[n - 1], primVerts[0], dist);
                 emitPrimitives(1, out.data(), out.size());
             }
             primVerts.clear();
@@ -754,16 +786,17 @@ struct GlContext {
             if (beginMode == GL_QUADS) {
                 out.reserve(n * 2);
                 for (size_t i = 0; i + 3 < n; i += 4) {
-                    out.push_back(primVerts[i]);     out.push_back(primVerts[i + 1]);
-                    out.push_back(primVerts[i + 1]); out.push_back(primVerts[i + 2]);
-                    out.push_back(primVerts[i + 2]); out.push_back(primVerts[i + 3]);
-                    out.push_back(primVerts[i + 3]); out.push_back(primVerts[i]);
+                    float dist = 0.0f;
+                    pushEdge(primVerts[i],     primVerts[i + 1], dist);
+                    pushEdge(primVerts[i + 1], primVerts[i + 2], dist);
+                    pushEdge(primVerts[i + 2], primVerts[i + 3], dist);
+                    pushEdge(primVerts[i + 3], primVerts[i],     dist);
                 }
             } else { // GL_POLYGON
                 out.reserve(n * 2);
+                float dist = 0.0f;
                 for (size_t i = 0; i < n; ++i) {
-                    out.push_back(primVerts[i]);
-                    out.push_back(primVerts[(i + 1) % n]);
+                    pushEdge(primVerts[i], primVerts[(i + 1) % n], dist);
                 }
             }
             emitPrimitives(1, out.data(), out.size());
@@ -1375,12 +1408,31 @@ void GlContext::bakeDisplayList(DisplayListObj& obj) {
         size_t n = pVerts.size();
         if (n == 0) return;
         if (bMode == GL_POINTS) { emitLocal(2, pVerts.data(), n); pVerts.clear(); return; }
-        if (bMode == GL_LINES) { emitLocal(1, pVerts.data(), n & ~size_t(1)); pVerts.clear(); return; }
+        if (bMode == GL_LINES) {
+            size_t count = n & ~size_t(1);
+            for (size_t i = 0; i < count; i += 2) {
+                float dx = pVerts[i+1].pos[0] - pVerts[i].pos[0];
+                float dy = pVerts[i+1].pos[1] - pVerts[i].pos[1];
+                float dz = pVerts[i+1].pos[2] - pVerts[i].pos[2];
+                pVerts[i].lineDist = 0.0f;
+                pVerts[i+1].lineDist = sqrtf(dx * dx + dy * dy + dz * dz) * 100.0f;
+            }
+            emitLocal(1, pVerts.data(), count);
+            pVerts.clear(); return;
+        }
         if (bMode == GL_LINE_STRIP || bMode == GL_LINE_LOOP) {
             if (n >= 2) {
                 std::vector<VkVert> tmp; tmp.reserve(n * 2);
-                for (size_t i = 0; i + 1 < n; ++i) { tmp.push_back(pVerts[i]); tmp.push_back(pVerts[i + 1]); }
-                if (bMode == GL_LINE_LOOP && n >= 3) { tmp.push_back(pVerts[n - 1]); tmp.push_back(pVerts[0]); }
+                float dist = 0.0f;
+                auto pushLocalEdge = [&](VkVert a, VkVert b) {
+                    float dx = b.pos[0] - a.pos[0], dy = b.pos[1] - a.pos[1], dz = b.pos[2] - a.pos[2];
+                    a.lineDist = dist;
+                    dist += sqrtf(dx * dx + dy * dy + dz * dz) * 100.0f;
+                    b.lineDist = dist;
+                    tmp.push_back(a); tmp.push_back(b);
+                };
+                for (size_t i = 0; i + 1 < n; ++i) pushLocalEdge(pVerts[i], pVerts[i + 1]);
+                if (bMode == GL_LINE_LOOP && n >= 3) pushLocalEdge(pVerts[n - 1], pVerts[0]);
                 emitLocal(1, tmp.data(), tmp.size());
             }
             pVerts.clear(); return;
@@ -2977,6 +3029,51 @@ void getViewportSize(uint32_t& outW, uint32_t& outH, uint32_t& outMaxDim) {
         outW = (ctx->vpW > 0) ? (uint32_t)ctx->vpW : 0u;
         outH = (ctx->vpH > 0) ? (uint32_t)ctx->vpH : 0u;
     }
+}
+
+void setDirectBGRA(bool enabled) {
+    ScopedLock lk;
+    for (auto& kv : g_contexts) {
+        GlContext* ctx = kv.second;
+        if (ctx && ctx->vk.isInitialized()) {
+            ctx->vk.setOffscreenDirectBGRA(enabled);
+        }
+    }
+}
+
+const uint8_t* getOffscreenBGRA(uint32_t& outW, uint32_t& outH) {
+    ScopedLock lk;
+    outW = 0;
+    outH = 0;
+    GlContext* ctx = g_curCtx;
+    if (!ctx || !ctx->vk.isInitialized()) {
+        for (auto& kv : g_contexts) {
+            if (kv.second && kv.second->vk.isInitialized()) {
+                const uint8_t* p = kv.second->vk.offscreenBGRA(outW, outH);
+                if (p) return p;
+            }
+        }
+        return nullptr;
+    }
+    return ctx->vk.offscreenBGRA(outW, outH);
+}
+
+HWND getViewportOwnerWindow() {
+    ScopedLock lk;
+    GlContext* ctx = g_curCtx;
+    if (!ctx || !ctx->vk.isInitialized()) {
+        for (auto& kv : g_contexts) {
+            if (kv.second && kv.second->vk.isInitialized()) {
+                ctx = kv.second;
+                break;
+            }
+        }
+    }
+    if (ctx && ctx->vk.hwnd()) {
+        HWND root = GetAncestor(ctx->vk.hwnd(), GA_ROOT);
+        return root ? root : ctx->vk.hwnd();
+    }
+    return GetForegroundWindow();
 }
 
 } // namespace ReEndoMovieBridge

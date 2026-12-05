@@ -242,6 +242,10 @@ public:
         return close(true);
     }
 
+    void abort() {
+        close(false);
+    }
+
     bool isOpen() const { return m_open; }
     bool usedHardware() const { return m_usedHardware; }
     uint64_t framesWritten() const { return m_frameIndex; }

@@ -62,8 +62,66 @@ int main(void) {
     glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pxB);
     printf("3000-draw UBO dedup test: Center=(%u,%u,%u) [expect 0,0,255]\n", pxB[0], pxB[1], pxB[2]);
 
+    // Test 3: Endorphin selection marquee box (glLineStipple(2, 0xAAAA) + GL_LINE_STIPPLE +
+    // glOrtho(0,W,0,H,-1,1) + glPolygonMode(GL_FRONT_AND_BACK, GL_LINE) + GL_QUADS + reversed drag + GL_CULL_FACE)
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glDisable(GL_LIGHTING);
+    glEnable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
+    glLineStipple(2, 0xAAAA);
+    glEnable(GL_LINE_STIPPLE);
+    glMatrixMode(GL_PROJECTION); glPushMatrix(); glLoadIdentity();
+    glOrtho(0.0, (double)W, 0.0, (double)H, -1.0, 1.0);
+    glMatrixMode(GL_MODELVIEW); glPushMatrix(); glLoadIdentity();
+    glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+    glColor3f(1.0f, 1.0f, 1.0f);
+    // Reversed drag (x0 > x1, y0 > y1 -> CW winding) to verify all drag directions render!
+    int x0 = 260, y0 = 200, x1 = 60, y1 = 60;
+    glBegin(GL_QUADS);
+      glVertex2i(x0, y0);
+      glVertex2i(x1, y0);
+      glVertex2i(x1, y1);
+      glVertex2i(x0, y1);
+    glEnd();
+    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    glDisable(GL_LINE_STIPPLE);
+    glMatrixMode(GL_PROJECTION); glPopMatrix();
+    glMatrixMode(GL_MODELVIEW); glPopMatrix();
+
+    // Sample all 4 edges (3px band around integer coord for Vulkan half-pixel line rasterization)
+    unsigned char edgeBuf[200 * 3 * 4] = {0};
+    int topLit = 0, topGap = 0, botLit = 0, leftLit = 0, rightLit = 0;
+
+    glReadPixels(70, y0 - 1, 180, 3, GL_RGBA, GL_UNSIGNED_BYTE, edgeBuf);
+    for (int i = 0; i < 180; ++i) {
+        int lit = (edgeBuf[(0 * 180 + i) * 4] > 200) || (edgeBuf[(1 * 180 + i) * 4] > 200) || (edgeBuf[(2 * 180 + i) * 4] > 200);
+        if (lit) ++topLit; else ++topGap;
+    }
+    glReadPixels(70, y1 - 1, 180, 3, GL_RGBA, GL_UNSIGNED_BYTE, edgeBuf);
+    for (int i = 0; i < 180; ++i) {
+        int lit = (edgeBuf[(0 * 180 + i) * 4] > 200) || (edgeBuf[(1 * 180 + i) * 4] > 200) || (edgeBuf[(2 * 180 + i) * 4] > 200);
+        if (lit) ++botLit;
+    }
+    glReadPixels(x1 - 1, 70, 3, 120, GL_RGBA, GL_UNSIGNED_BYTE, edgeBuf);
+    for (int j = 0; j < 120; ++j) {
+        int lit = (edgeBuf[(j * 3 + 0) * 4] > 200) || (edgeBuf[(j * 3 + 1) * 4] > 200) || (edgeBuf[(j * 3 + 2) * 4] > 200);
+        if (lit) ++leftLit;
+    }
+    glReadPixels(x0 - 1, 70, 3, 120, GL_RGBA, GL_UNSIGNED_BYTE, edgeBuf);
+    for (int j = 0; j < 120; ++j) {
+        int lit = (edgeBuf[(j * 3 + 0) * 4] > 200) || (edgeBuf[(j * 3 + 1) * 4] > 200) || (edgeBuf[(j * 3 + 2) * 4] > 200);
+        if (lit) ++rightLit;
+    }
+    // Center pixel must remain dark (no interior diagonal line across marquee box!)
+    unsigned char pxMid[4] = {0};
+    glReadPixels((x0 + x1) / 2, (y0 + y1) / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pxMid);
+    printf("Marquee box stipple test: top=%d/%d bot=%d left=%d right=%d center=(%u,%u,%u) [expect ~90/~90 ~90 ~60 ~60 center=0,0,0]\n",
+           topLit, topGap, botLit, leftLit, rightLit, pxMid[0], pxMid[1], pxMid[2]);
+
     wglDeleteContext(hrc);
     ReleaseDC(hwnd, hdc);
     DestroyWindow(hwnd);
-    return (pxL[0] == 255 && pxR[1] == 255 && pxB[2] == 255) ? 0 : 1;
+    return (pxL[0] == 255 && pxR[1] == 255 && pxB[2] == 255 &&
+            topLit > 40 && topGap > 40 && botLit > 40 && leftLit > 30 && rightLit > 30 && pxMid[0] == 0) ? 0 : 1;
 }

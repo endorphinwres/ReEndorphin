@@ -17,6 +17,9 @@ namespace ReEndoMovieBridge {
     void suspendCapture();
     void endCapture();
     void getViewportSize(uint32_t& outW, uint32_t& outH, uint32_t& outMaxDim);
+    void setDirectBGRA(bool enabled);
+    const uint8_t* getOffscreenBGRA(uint32_t& outW, uint32_t& outH);
+    HWND getViewportOwnerWindow();
 }
 
 namespace EndorphinMovieRes {
@@ -459,7 +462,201 @@ static void __fastcall hook_ExportDlgOnOK(void* dlg, void* /*edx*/) {
     }
 }
 
-// ---- Native MP4 (H.264) export loop driving Endorphin's timeline & progress bar ----
+// ============================================================================
+// Responsive Win32 Movie Export Progress Window (Progress Bar + FPS + ETA + Cancel)
+// ============================================================================
+class ExportProgressWindow {
+public:
+    static constexpr int kIdTitleLbl = 101;
+    static constexpr int kIdBar      = 102;
+    static constexpr int kIdStatsLbl = 103;
+    static constexpr int kIdCancel   = IDCANCEL;
+
+    ExportProgressWindow() = default;
+    ~ExportProgressWindow() { close(); }
+
+    void open(HWND owner, const char* fmtLabel, uint32_t w, uint32_t h, int totalFrames) {
+        close();
+        m_totalFrames = (totalFrames > 0) ? totalFrames : 1;
+        m_cancelled = false;
+        QueryPerformanceFrequency(&m_qpcFreq);
+        QueryPerformanceCounter(&m_startQpc);
+
+        static bool s_reg = false;
+        if (!s_reg) {
+            WNDCLASSA wc = {};
+            wc.lpfnWndProc = &wndProc;
+            wc.hInstance = GetModuleHandleA(nullptr);
+            wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
+            wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+            wc.lpszClassName = "ReEndoMovieExportProgress";
+            RegisterClassA(&wc);
+            s_reg = true;
+        }
+
+        const int winW = 430;
+        const int winH = 148;
+        int x = CW_USEDEFAULT, y = CW_USEDEFAULT;
+        if (owner && IsWindow(owner)) {
+            RECT rc = {};
+            GetWindowRect(owner, &rc);
+            x = rc.left + ((rc.right - rc.left) - winW) / 2;
+            y = rc.bottom - winH - 48; // Sit near bottom of Endorphin so the live viewport preview stays unobstructed!
+            if (y < rc.top + 40) y = rc.top + ((rc.bottom - rc.top) - winH) / 2;
+            if (x < 0) x = 40;
+            if (y < 0) y = 40;
+        }
+
+        char title[128];
+        snprintf(title, sizeof(title), "ReEndo - Exporting %s (%u x %u)", fmtLabel, w, h);
+
+        m_hwnd = CreateWindowExA(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST,
+                                 "ReEndoMovieExportProgress", title,
+                                 WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                                 x, y, winW, winH, owner, nullptr, GetModuleHandleA(nullptr), this);
+        if (!m_hwnd) return;
+
+        m_font = CreateFontA(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, "Segoe UI");
+        HFONT useFont = m_font ? m_font : reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+
+        auto mk = [&](const char* cls, const char* txt, DWORD style, int cx, int cy, int cw, int ch, int id) -> HWND {
+            HWND h = CreateWindowExA(0, cls, txt, WS_CHILD | WS_VISIBLE | style,
+                                     cx, cy, cw, ch, m_hwnd,
+                                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+                                     GetModuleHandleA(nullptr), nullptr);
+            if (h) SendMessageA(h, WM_SETFONT, reinterpret_cast<WPARAM>(useFont), TRUE);
+            return h;
+        };
+
+        m_lblFrame = mk("STATIC", "Initializing H.264 encoder...", SS_LEFT | SS_NOPREFIX, 16, 14, 392, 18, kIdTitleLbl);
+        m_bar      = mk("msctls_progress32", "", 0x0001 /*PBS_SMOOTH*/, 16, 38, 392, 20, kIdBar);
+        m_lblStats = mk("STATIC", "Preparing frames...", SS_LEFT | SS_NOPREFIX, 16, 66, 296, 34, kIdStatsLbl);
+        m_btnCancel = mk("BUTTON", "Cancel", BS_PUSHBUTTON | WS_TABSTOP, 326, 72, 82, 26, kIdCancel);
+
+        if (m_bar) {
+            SendMessageA(m_bar, 0x0406 /*PBM_SETRANGE32*/, 0, static_cast<LPARAM>(m_totalFrames));
+            SendMessageA(m_bar, 0x0402 /*PBM_SETPOS*/, 0, 0);
+        }
+
+        ShowWindow(m_hwnd, SW_SHOW);
+        UpdateWindow(m_hwnd);
+        pump();
+    }
+
+    void setEncoderMode(bool hw) {
+        m_hwEnc = hw;
+        QueryPerformanceCounter(&m_startQpc);
+    }
+
+    void setFinalizing() {
+        if (!m_hwnd) return;
+        if (m_lblFrame) SetWindowTextA(m_lblFrame, "Finalizing MP4 file...");
+        if (m_bar) SendMessageA(m_bar, 0x0402 /*PBM_SETPOS*/, static_cast<WPARAM>(m_totalFrames), 0);
+        if (m_btnCancel) EnableWindow(m_btnCancel, FALSE);
+        pump();
+    }
+
+    void update(int doneFrames) {
+        if (!m_hwnd) return;
+        if (doneFrames < 0) doneFrames = 0;
+        if (doneFrames > m_totalFrames) doneFrames = m_totalFrames;
+
+        LARGE_INTEGER now = {};
+        QueryPerformanceCounter(&now);
+        double elapsed = (m_qpcFreq.QuadPart > 0)
+            ? static_cast<double>(now.QuadPart - m_startQpc.QuadPart) / static_cast<double>(m_qpcFreq.QuadPart)
+            : 0.0;
+        double fps = (elapsed > 0.05 && doneFrames > 0) ? (static_cast<double>(doneFrames) / elapsed) : 0.0;
+        int pct = (m_totalFrames > 0) ? (doneFrames * 100 / m_totalFrames) : 100;
+
+        char line1[128];
+        snprintf(line1, sizeof(line1), "Frame %d / %d  (%d%%)", doneFrames, m_totalFrames, pct);
+        if (m_lblFrame) SetWindowTextA(m_lblFrame, line1);
+        if (m_bar) SendMessageA(m_bar, 0x0402 /*PBM_SETPOS*/, static_cast<WPARAM>(doneFrames), 0);
+
+        char line2[160];
+        if (fps > 0.1 && doneFrames < m_totalFrames) {
+            int eta = static_cast<int>(ceil(static_cast<double>(m_totalFrames - doneFrames) / fps));
+            snprintf(line2, sizeof(line2), "Speed: %.1f fps  |  Elapsed: %ds  |  ETA: %ds\nEncoder: %s",
+                     fps, static_cast<int>(elapsed), eta, m_hwEnc ? "Hardware H.264 (GPU)" : "Software H.264 (CPU)");
+        } else {
+            snprintf(line2, sizeof(line2), "Elapsed: %ds\nEncoder: %s",
+                     static_cast<int>(elapsed), m_hwEnc ? "Hardware H.264 (GPU)" : "Software H.264 (CPU)");
+        }
+        if (m_lblStats) SetWindowTextA(m_lblStats, line2);
+        pump();
+    }
+
+    void pump() {
+        if (!m_hwnd) return;
+        MSG msg = {};
+        // Pump all messages for our progress window (Cancel clicks, dragging, Esc, painting)
+        while (PeekMessageA(&msg, m_hwnd, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+                m_cancelled = true;
+                continue;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+        // Also pump WM_PAINT across Endorphin's main UI so it never looks hung / "Not Responding"
+        while (PeekMessageA(&msg, nullptr, WM_PAINT, WM_PAINT, PM_REMOVE)) {
+            DispatchMessageA(&msg);
+        }
+    }
+
+    bool cancelled() const { return m_cancelled; }
+
+    void close() {
+        if (m_hwnd) {
+            DestroyWindow(m_hwnd);
+            m_hwnd = nullptr;
+        }
+        m_lblFrame = nullptr;
+        m_bar = nullptr;
+        m_lblStats = nullptr;
+        m_btnCancel = nullptr;
+        if (m_font) {
+            DeleteObject(m_font);
+            m_font = nullptr;
+        }
+    }
+
+private:
+    static LRESULT CALLBACK wndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        if (msg == WM_NCCREATE) {
+            auto* cs = reinterpret_cast<const CREATESTRUCTA*>(lParam);
+            SetWindowLongPtrA(hWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            return TRUE;
+        }
+        auto* self = reinterpret_cast<ExportProgressWindow*>(GetWindowLongPtrA(hWnd, GWLP_USERDATA));
+        if (msg == WM_COMMAND && LOWORD(wParam) == kIdCancel) {
+            if (self) self->m_cancelled = true;
+            return 0;
+        }
+        if (msg == WM_CLOSE) {
+            if (self) self->m_cancelled = true;
+            return 0;
+        }
+        return DefWindowProcA(hWnd, msg, wParam, lParam);
+    }
+
+    HWND  m_hwnd      = nullptr;
+    HWND  m_lblFrame  = nullptr;
+    HWND  m_bar       = nullptr;
+    HWND  m_lblStats  = nullptr;
+    HWND  m_btnCancel = nullptr;
+    HFONT m_font      = nullptr;
+    int   m_totalFrames = 1;
+    bool  m_cancelled = false;
+    bool  m_hwEnc     = false;
+    LARGE_INTEGER m_qpcFreq  = {};
+    LARGE_INTEGER m_startQpc = {};
+};
+
+// ---- Native MP4 (H.264) export loop driving Endorphin's timeline, live viewport preview & progress bar ----
 static void runMp4Export(void* exporter, const char* rawPath, uint32_t targetW, uint32_t targetH) {
     uint8_t* exp = reinterpret_cast<uint8_t*>(exporter);
     int   startFrame = *reinterpret_cast<const int*>(exp + 0x16C);
@@ -470,8 +667,23 @@ static void runMp4Export(void* exporter, const char* rawPath, uint32_t targetW, 
     if (!(outFps > 0.5f && outFps <= 240.0f)) outFps = 30.0f;
     std::string mp4Path = replaceMovieExt(rawPath, ".mp4");
 
+    // Match Endorphin's native frame-step calculation (0x00403FA9..0x00403FF5)
+    void* world = reinterpret_cast<FnGetPtr0>(kAddrGetWorld)();
+    void* simObj = reinterpret_cast<uint8_t*>(world) + 0x168;
+    *reinterpret_cast<void**>(exp + 0x420) = simObj;
+    float simFps = reinterpret_cast<FnSimGetFps>(kAddrSimGetFps)(simObj, nullptr);
+    int frameStep = static_cast<int>(floor(static_cast<double>(simFps) / static_cast<double>(outFps) + 0.5));
+    if (frameStep < 1) frameStep = 1;
+
+    int totalSteps = (endFrame > startFrame) ? ((endFrame - startFrame + frameStep - 1) / frameStep) : 1;
+
+    // Show live progress window immediately so user sees instant feedback during encoder init
+    ExportProgressWindow progWin;
+    progWin.open(ReEndoMovieBridge::getViewportOwnerWindow(), "MP4", targetW, targetH, totalSteps);
+
     EndorphinMp4::Mp4Writer writer;
     if (!writer.open(mp4Path.c_str(), targetW, targetH, outFps)) {
+        progWin.close();
         char errMsg[256];
         snprintf(errMsg, sizeof(errMsg),
                  "Could not initialize H.264 MP4 encoder for:\n%s\n(step=%d, hr=0x%08lX)\n\n"
@@ -480,14 +692,8 @@ static void runMp4Export(void* exporter, const char* rawPath, uint32_t targetW, 
         MessageBoxA(nullptr, errMsg, "Export Movie (MP4)", MB_OK | MB_ICONERROR);
         return;
     }
+    progWin.setEncoderMode(writer.usedHardware());
 
-    // Match Endorphin's native frame-step calculation (0x00403FA9..0x00403FF5)
-    void* world = reinterpret_cast<FnGetPtr0>(kAddrGetWorld)();
-    void* simObj = reinterpret_cast<uint8_t*>(world) + 0x168;
-    *reinterpret_cast<void**>(exp + 0x420) = simObj;
-    float simFps = reinterpret_cast<FnSimGetFps>(kAddrSimGetFps)(simObj, nullptr);
-    int frameStep = static_cast<int>(floor(static_cast<double>(simFps) / static_cast<double>(outFps) + 0.5));
-    if (frameStep < 1) frameStep = 1;
     reinterpret_cast<FnVoidThis>(kAddrSimPrepPlay)(simObj, nullptr);
     reinterpret_cast<FnVoidThis>(kAddrExporterPrep)(exporter, nullptr);
 
@@ -519,15 +725,37 @@ static void runMp4Export(void* exporter, const char* rawPath, uint32_t targetW, 
     auto fnGetVpMgr   = reinterpret_cast<FnGetPtr0>(kAddrGetViewportMgr);
     auto fnCapVpFrame = reinterpret_cast<FnPtrThis>(kAddrCaptureVpFrame);
 
-    while (tlGetFrame(tl, nullptr) < endFrame) {
+    // Enable zero-conversion direct top-down BGRA32 capture (skips BGR24 swizzle + double vertical flip!)
+    ReEndoMovieBridge::setDirectBGRA(true);
+
+    int framesDone = 0;
+    int prevActualFrame = -1;
+    for (int targetFrame = startFrame; targetFrame < endFrame && !progWin.cancelled(); targetFrame += frameStep) {
+        tl = getTimeline();
+        if (!tl) break;
+        tlSetFrame(tl, nullptr, targetFrame);
+        int actualFrame = tlGetFrame(tl, nullptr);
+        if (framesDone > 0 && actualFrame <= prevActualFrame) {
+            // Endorphin's timeline clamped at the last available frame — finish cleanly instead of looping!
+            break;
+        }
+        prevActualFrame = actualFrame;
+
         void* vpMgr = fnGetVpMgr();
         void* dib = vpMgr ? fnCapVpFrame(reinterpret_cast<uint8_t*>(vpMgr) + 0x180, nullptr) : nullptr;
-        if (dib) {
+
+        uint32_t bgraW = 0, bgraH = 0;
+        const uint8_t* directBgra = ReEndoMovieBridge::getOffscreenBGRA(bgraW, bgraH);
+        if (directBgra && bgraW == targetW && bgraH == targetH) {
+            writer.writeFrameFromTopDownBGRA(directBgra, bgraW * 4u);
+        } else if (dib) {
             writer.writeFrameFromDib(dib);
-            if (fnExeFree) fnExeFree(dib);
+        }
+        if (dib && fnExeFree) {
+            fnExeFree(dib);
         }
 
-        int curFrame = tlGetFrame(tl, nullptr);
+        ++framesDone;
         if (progress && fnStrCtor && fnStrDtor) {
             void** pv = *reinterpret_cast<void***>(progress);
             if (pv && pv[0x10 / 4]) {
@@ -538,12 +766,22 @@ static void runMp4Export(void* exporter, const char* rawPath, uint32_t targetW, 
                 fnStrDtor(labelStr, nullptr);
             }
         }
-        tlSetFrame(tl, nullptr, curFrame + frameStep);
+        progWin.update(framesDone);
     }
 
-    writer.finalize();
-    g_stats.lastUsedHwMp4 = writer.usedHardware();
-    InterlockedIncrement(&g_stats.mp4Exports);
+    ReEndoMovieBridge::setDirectBGRA(false);
+
+    bool wasCancelled = progWin.cancelled();
+    if (!wasCancelled) {
+        progWin.setFinalizing();
+        writer.finalize();
+        g_stats.lastUsedHwMp4 = writer.usedHardware();
+        InterlockedIncrement(&g_stats.mp4Exports);
+    } else {
+        writer.abort();
+        DeleteFileA(mp4Path.c_str());
+    }
+    progWin.close();
 }
 
 static void runAviExportWithPath(void* exporter, const char* rawPath, int w, int h) {

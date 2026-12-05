@@ -201,6 +201,9 @@ public:
     void suspendOffscreenCapture();
     void destroyOffscreenCapture();
     bool isOffscreenCaptureActive() const { return m_offscreenActive; }
+    void setOffscreenDirectBGRA(bool enabled) { m_offscreenDirectBGRA = enabled; }
+    const uint8_t* offscreenBGRA(uint32_t& outW, uint32_t& outH) const;
+    HWND hwnd() const { return m_hwnd; }
     VkDiagStats& diagStats() { return m_diag; }
     void flushDiagLog();
 
@@ -327,6 +330,9 @@ private:
     bool m_offscreenActive = false;
     bool m_swapchainDirty = false;
     bool m_canTransferSrc = false;
+    bool m_canTransferDst = false;
+    bool m_offscreenDirectBGRA = false;
+    bool m_offscreenStagingValid = false;
 
     // Reusable offscreen target + persistently-mapped readback staging for high-res movie export
     VkExtent2D m_offscreenExtent = {0, 0};
@@ -454,4 +460,6 @@ private:
     PFN_vkCmdPipelineBarrier pfnCmdPipelineBarrier = nullptr;
     PFN_vkCmdCopyBufferToImage pfnCmdCopyBufferToImage = nullptr;
     PFN_vkCmdCopyImageToBuffer pfnCmdCopyImageToBuffer = nullptr;
+    PFN_vkCmdBlitImage pfnCmdBlitImage = nullptr;
+    PFN_vkCmdClearColorImage pfnCmdClearColorImage = nullptr;
 };

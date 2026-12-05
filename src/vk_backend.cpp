@@ -246,6 +246,8 @@ bool VkBackend::createSurfaceAndDevice() {
     LOAD_DEV(CmdPipelineBarrier);
     LOAD_DEV(CmdCopyBufferToImage);
     LOAD_DEV(CmdCopyImageToBuffer);
+    LOAD_DEV(CmdBlitImage);
+    LOAD_DEV(CmdClearColorImage);
 
     pfnGetDeviceQueue(m_device, m_queueFamily, 0, &m_queue);
     return m_queue != VK_NULL_HANDLE;
@@ -541,8 +543,10 @@ bool VkBackend::createSwapchainAndDepth() {
     if (caps.maxImageCount > 0 && imgCount > caps.maxImageCount) imgCount = caps.maxImageCount;
 
     m_canTransferSrc = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+    m_canTransferDst = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0;
     VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if (m_canTransferSrc) usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (m_canTransferDst) usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
     VkSwapchainCreateInfoKHR sci = {};
     sci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
@@ -1367,9 +1371,17 @@ bool VkBackend::ensureOffscreenTarget(uint32_t w, uint32_t h) {
     }
 
     VkDeviceSize bufSize = (VkDeviceSize)w * h * 4;
-    if (!createBuffer(bufSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                      m_offscreenStaging, m_offscreenStagingMem)) {
+    // Prefer HOST_CACHED + HOST_COHERENT for 50x-100x faster CPU readback (avoids uncached WC PCIe stalls!)
+    bool stagingOk = createBuffer(bufSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                  VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                                  m_offscreenStaging, m_offscreenStagingMem);
+    if (!stagingOk) {
+        stagingOk = createBuffer(bufSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                 m_offscreenStaging, m_offscreenStagingMem);
+    }
+    if (!stagingOk) {
         destroyOffscreenCapture();
         return false;
     }
@@ -1402,6 +1414,8 @@ void VkBackend::suspendOffscreenCapture() {
 
 void VkBackend::destroyOffscreenCapture() {
     m_offscreenActive = false;
+    m_offscreenDirectBGRA = false;
+    m_offscreenStagingValid = false;
     if (m_frameActive && m_frameIsOffscreen) {
         present();
     }
@@ -2110,6 +2124,16 @@ void VkBackend::present() {
     m_curFrame = (m_curFrame + 1) % MAX_FRAMES_IN_FLIGHT;
 }
 
+const uint8_t* VkBackend::offscreenBGRA(uint32_t& outW, uint32_t& outH) const {
+    outW = 0;
+    outH = 0;
+    const bool isBGRA = (m_colorFormat == VK_FORMAT_B8G8R8A8_UNORM || m_colorFormat == VK_FORMAT_B8G8R8A8_SRGB);
+    if (!isBGRA || !m_offscreenStagingValid || !m_offscreenStagingMapped) return nullptr;
+    outW = m_offscreenExtent.width;
+    outH = m_offscreenExtent.height;
+    return m_offscreenStagingMapped;
+}
+
 void VkBackend::readPixels(int x, int y, int w, int h, uint32_t glFormat, uint32_t glType, void* outPixels) {
     if (!m_initialized || !outPixels || w <= 0 || h <= 0) return;
     if (glType != 0x1401u) return; // GL_UNSIGNED_BYTE
@@ -2125,8 +2149,10 @@ void VkBackend::readPixels(int x, int y, int w, int h, uint32_t glFormat, uint32
     if (readOffscreen) {
         rw = m_offscreenExtent.width;
         rh = m_offscreenExtent.height;
+        m_offscreenStagingValid = false;
         if (m_frameActive && m_frameIsOffscreen) {
-            // Fast single-submit path: end render pass + copy offscreen color -> persistent staging in one submit!
+            // Fast single-submit path: end render pass + copy offscreen color -> HOST_CACHED staging
+            // + live aspect-preserving GPU blit preview to the viewport swapchain in ONE submit!
             auto& f = m_frames[m_curFrame];
             pfnCmdEndRenderPass(f.cmdBuf);
 
@@ -2148,6 +2174,81 @@ void VkBackend::readPixels(int x, int y, int w, int h, uint32_t glFormat, uint32
             pfnCmdCopyImageToBuffer(f.cmdBuf, m_offscreenColorImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                     m_offscreenStaging, 1, &region);
 
+            // Live frame-by-frame viewport preview blit (0.1ms GPU blit, zero extra 3D rendering!)
+            uint32_t previewIdx = UINT32_MAX;
+            bool doPreview = false;
+            if (m_canTransferDst && m_swapchain != VK_NULL_HANDLE && !m_swapchainDirty &&
+                m_extent.width > 0 && m_extent.height > 0 && pfnCmdBlitImage != nullptr &&
+                m_hwnd && IsWindowVisible(m_hwnd) && !IsIconic(m_hwnd)) {
+                VkResult acq = pfnAcquireNextImageKHR(m_device, m_swapchain, 50000000ull,
+                                                      f.imageAvailable, VK_NULL_HANDLE, &previewIdx);
+                if ((acq == VK_SUCCESS || acq == VK_SUBOPTIMAL_KHR) && previewIdx < m_swapImages.size()) {
+                    doPreview = true;
+                    VkImageMemoryBarrier sb1 = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+                    sb1.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                    sb1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    sb1.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    sb1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    sb1.image = m_swapImages[previewIdx];
+                    sb1.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+                    sb1.srcAccessMask = 0;
+                    sb1.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    pfnCmdPipelineBarrier(f.cmdBuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                          0, 0, nullptr, 0, nullptr, 1, &sb1);
+
+                    // Fit offscreen aspect ratio cleanly into viewport (letterbox/pillarbox with dark bars if different)
+                    double srcAsp = (double)rw / (double)rh;
+                    double dstAsp = (double)m_extent.width / (double)m_extent.height;
+                    int32_t dx0 = 0, dy0 = 0, dx1 = (int32_t)m_extent.width, dy1 = (int32_t)m_extent.height;
+                    bool needClear = false;
+                    if (fabs(srcAsp - dstAsp) > 0.01) {
+                        needClear = true;
+                        if (srcAsp > dstAsp) {
+                            int32_t fitH = (int32_t)((double)m_extent.width / srcAsp + 0.5);
+                            if (fitH < 1) fitH = 1;
+                            if (fitH > (int32_t)m_extent.height) fitH = (int32_t)m_extent.height;
+                            dy0 = ((int32_t)m_extent.height - fitH) / 2;
+                            dy1 = dy0 + fitH;
+                        } else {
+                            int32_t fitW = (int32_t)((double)m_extent.height * srcAsp + 0.5);
+                            if (fitW < 1) fitW = 1;
+                            if (fitW > (int32_t)m_extent.width) fitW = (int32_t)m_extent.width;
+                            dx0 = ((int32_t)m_extent.width - fitW) / 2;
+                            dx1 = dx0 + fitW;
+                        }
+                    }
+                    if (needClear && pfnCmdClearColorImage) {
+                        VkClearColorValue dark = {};
+                        dark.float32[0] = 0.06f; dark.float32[1] = 0.06f; dark.float32[2] = 0.07f; dark.float32[3] = 1.0f;
+                        VkImageSubresourceRange clrRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+                        pfnCmdClearColorImage(f.cmdBuf, m_swapImages[previewIdx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                              &dark, 1, &clrRange);
+                    }
+
+                    VkImageBlit blit = {};
+                    blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                    blit.srcOffsets[0] = { 0, 0, 0 };
+                    blit.srcOffsets[1] = { (int32_t)rw, (int32_t)rh, 1 };
+                    blit.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                    blit.dstOffsets[0] = { dx0, dy0, 0 };
+                    blit.dstOffsets[1] = { dx1, dy1, 1 };
+                    pfnCmdBlitImage(f.cmdBuf,
+                                    m_offscreenColorImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    m_swapImages[previewIdx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    1, &blit, VK_FILTER_LINEAR);
+
+                    VkImageMemoryBarrier sb2 = sb1;
+                    sb2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    sb2.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+                    sb2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    sb2.dstAccessMask = 0;
+                    pfnCmdPipelineBarrier(f.cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                          0, 0, nullptr, 0, nullptr, 1, &sb2);
+                } else if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
+                    m_swapchainDirty = true;
+                }
+            }
+
             VkImageMemoryBarrier b2 = b1;
             b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
             b2.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -2166,10 +2267,32 @@ void VkBackend::readPixels(int x, int y, int w, int h, uint32_t glFormat, uint32
             }
             cmds[cmdCount++] = f.cmdBuf;
 
+            VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
             VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
             si.commandBufferCount = cmdCount;
             si.pCommandBuffers = cmds;
+            if (doPreview) {
+                si.waitSemaphoreCount = 1;
+                si.pWaitSemaphores = &f.imageAvailable;
+                si.pWaitDstStageMask = &waitStage;
+                si.signalSemaphoreCount = 1;
+                si.pSignalSemaphores = &f.renderFinished;
+            }
             pfnQueueSubmit(m_queue, 1, &si, f.inFlight);
+
+            if (doPreview) {
+                VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
+                pi.waitSemaphoreCount = 1;
+                pi.pWaitSemaphores = &f.renderFinished;
+                pi.swapchainCount = 1;
+                pi.pSwapchains = &m_swapchain;
+                pi.pImageIndices = &previewIdx;
+                VkResult pres = pfnQueuePresentKHR(m_queue, &pi);
+                if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) {
+                    m_swapchainDirty = true;
+                }
+            }
+
             pfnWaitForFences(m_device, 1, &f.inFlight, VK_TRUE, UINT64_MAX);
             pfnResetCommandPool(m_device, f.cmdPool, 0);
             f.pendingUploads.clear();
@@ -2177,6 +2300,9 @@ void VkBackend::readPixels(int x, int y, int w, int h, uint32_t glFormat, uint32
             f.fenceWaited = true;
             m_frameActive = false;
             m_frameIsOffscreen = false;
+            if (doPreview) {
+                m_curFrame = (m_curFrame + 1) % MAX_FRAMES_IN_FLIGHT;
+            }
         } else {
             if (m_frameActive) present();
             pfnDeviceWaitIdle(m_device);
@@ -2209,6 +2335,13 @@ void VkBackend::readPixels(int x, int y, int w, int h, uint32_t glFormat, uint32
             endOneTimeCmd(cmd);
         }
         src = m_offscreenStagingMapped;
+        m_offscreenStagingValid = true;
+
+        // Direct MP4 zero-conversion fast path: skip slow BGR24 swizzle + vertical flip into DIB!
+        bool isBGRAFast = (m_colorFormat == VK_FORMAT_B8G8R8A8_UNORM || m_colorFormat == VK_FORMAT_B8G8R8A8_SRGB);
+        if (m_offscreenDirectBGRA && isBGRAFast && x == 0 && y == 0 && w == (int)rw && h == (int)rh) {
+            return;
+        }
     } else {
         uint32_t imgIdx = m_curImageIdx;
         if (m_frameActive) {
@@ -2222,9 +2355,16 @@ void VkBackend::readPixels(int x, int y, int w, int h, uint32_t glFormat, uint32
         rh = m_extent.height;
         VkDeviceSize bufSize = (VkDeviceSize)rw * rh * 4;
 
-        if (!createBuffer(bufSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                          tempStaging, tempStagingMem)) return;
+        bool tmpOk = createBuffer(bufSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                  VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                                  tempStaging, tempStagingMem);
+        if (!tmpOk) {
+            tmpOk = createBuffer(bufSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                 tempStaging, tempStagingMem);
+        }
+        if (!tmpOk) return;
 
         VkCommandBuffer cmd = beginOneTimeCmd();
         VkImageMemoryBarrier b1 = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };

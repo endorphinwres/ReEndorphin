@@ -17,6 +17,7 @@
 #include "movie_res_hook.h"
 #include "karma_solver_opt.h"
 #include "getting_started_hook.h"
+#include "discord_rpc.h"
 
 namespace EndorphinOpts {
 
@@ -458,6 +459,9 @@ static void install() {
 
     // 7. Custom ReEndorphin Getting Started dialog (runtime HTML + external default-browser links)
     EndorphinSplash::install(g_selfDll);
+
+    // 8. Discord Rich Presence ("Playing Endorphin" + ReEndorphin logo over local IPC pipe)
+    EndorphinDiscord::install(g_selfDll);
 }
 
 static inline void formatDiagSummary(char* buf, size_t cap) {
@@ -496,6 +500,7 @@ static void initDiagPath(HMODULE selfDll) {
 }
 
 static void shutdown(bool processTerminating) {
+    EndorphinDiscord::shutdown(processTerminating);
     EndorphinKarmaOpt::shutdown(processTerminating);
     EndorphinSplash::shutdown(processTerminating);
     EndorphinMeshCol::shutdown(processTerminating);
@@ -530,6 +535,9 @@ static void flushDiagLog() {
     char splashBuf[256];
     EndorphinSplash::formatDiagSummary(splashBuf, sizeof(splashBuf));
     fprintf(fp, "%s\n", splashBuf);
+    char discordBuf[256];
+    EndorphinDiscord::formatDiagSummary(discordBuf, sizeof(discordBuf));
+    fprintf(fp, "%s\n", discordBuf);
     fclose(fp);
 }
 

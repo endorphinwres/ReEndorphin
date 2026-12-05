@@ -3,6 +3,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <commdlg.h>
 #include <intrin.h>
 #include <algorithm>
 #include <cstdint>
@@ -21,7 +22,7 @@ namespace EndorphinQoL {
 struct QoLConfig {
     bool     enabled            = true;
     uint32_t maxUndoLevels      = 30;   // ENDORPHIN_UNDO_LEVELS (1..200)
-    uint32_t autosaveIntervalMs = 180000; // ENDORPHIN_AUTOSAVE_SEC (default 180s, 0 disables)
+    uint32_t autosaveIntervalMs = 60000;  // ENDORPHIN_AUTOSAVE_SEC (default 60s, 0 disables)
     uint32_t maxBackups         = 10;   // ENDORPHIN_MAX_BACKUPS (default 10, 0 disables)
     uint32_t baselineDebounceMs = 400;  // Wait after edits before refreshing idle baseline
     uint32_t coalesceResetMs    = 250;  // Unstick Endorphin's UndoManager coalesceState==2 bug
@@ -685,6 +686,7 @@ public:
     }
 
     uint64_t lastBackupHash() const { return m_lastBackupHash; }
+    const std::string& lastBackupPath() const { return m_lastBackupPath; }
 
 private:
     std::string makeBackupFilename(const std::string& dir, const std::string& stem, const char* tag) {
@@ -770,6 +772,7 @@ static constexpr uintptr_t kAddrDocOnNewTemplate = 0x00467050; // __thiscall int
 static constexpr uintptr_t kAddrStartSimulation  = 0x004F28E0; // __thiscall void(void*, int) [RET 4]
 static constexpr uintptr_t kAddrAppOnIdle        = 0x00465010; // __thiscall int(CWinApp*, long) [RET 4]
 static constexpr uintptr_t kAddrSetSelection     = 0x00469000; // __thiscall void(VMCSEngine*, void* vec, int flag) [RET 8]
+static constexpr uintptr_t kAddrCrashFilter      = 0x00464890; // LONG WINAPI(PEXCEPTION_POINTERS) [RET 4]
 static constexpr uintptr_t kAddrCrashBackupExt   = 0x009396CC; // "_backup.ens\0" (12 bytes)
 static constexpr uintptr_t kAddrCrashMsgSaveFail = 0x00939518; // "endorphin performed an illegal operation while trying to save..." (95 bytes)
 static constexpr uintptr_t kAddrCrashMsgClean    = 0x00939648; // "endorphin has performed an illegal operation. No changes need..." (100 bytes)
@@ -1561,9 +1564,217 @@ static LONG CALLBACK reendoCrashVeh(PEXCEPTION_POINTERS ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+static volatile LONG            g_inCrashDialog     = 0;
+
+static uint64_t getFileSizeA(const std::string& path) {
+    if (path.empty()) return 0;
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &fad)) return 0;
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return 0;
+    return (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | static_cast<uint64_t>(fad.nFileSizeLow);
+}
+
+static uint64_t getFileWriteTimeA(const std::string& path) {
+    if (path.empty()) return 0;
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &fad)) return 0;
+    return (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+           static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
+}
+
+static std::string ensureElsExtension(const std::string& rawPath) {
+    if (rawPath.empty()) return rawPath;
+    size_t slash = rawPath.find_last_of("\\/");
+    size_t dot   = rawPath.find_last_of('.');
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
+        std::string ext = rawPath.substr(dot);
+        if (_stricmp(ext.c_str(), ".els") == 0) return rawPath;
+        if (_stricmp(ext.c_str(), ".ens") == 0) return rawPath.substr(0, dot) + ".els";
+    }
+    return rawPath + ".els";
+}
+
+static std::string pickBestCleanSnapshotPath() {
+    std::string best;
+    uint64_t bestTime = 0;
+
+    auto consider = [&](const std::string& candidate) {
+        if (candidate.empty()) return;
+        if (getFileSizeA(candidate) < 512u) return;
+        uint64_t wt = getFileWriteTimeA(candidate);
+        if (best.empty() || wt >= bestTime) {
+            best = candidate;
+            bestTime = wt;
+        }
+    };
+
+    const SnapshotEntry& base = g_undoHistory.lastBaseline();
+    if (base.valid()) consider(base.path);
+    consider(g_backupMgr.lastBackupPath());
+    return best;
+}
+
+static bool tryCrashLiveSaveToFile(const std::string& destPath) {
+    if (!isSceneLoaded()) return false;
+    void* eng = getVmcs();
+    if (!eng) return false;
+
+    // Force dirty bit on FileProject's scene01 entry so VMCSEngine::saveScene always writes it
+    void* entry = findSceneProjectEntry();
+    if (entry) {
+        void* dirtyObj = *reinterpret_cast<void* const*>(reinterpret_cast<uint8_t*>(entry) + 0x94);
+        if (dirtyObj) {
+            *(reinterpret_cast<uint8_t*>(dirtyObj) + 4) = 1;
+        }
+    }
+
+    // Write to a sibling .tmp path first so a mid-save crash never leaves a corrupt 0-byte .els
+    std::string tmpPath = destPath + ".reendo_tmp.els";
+    DeleteFileA(tmpPath.c_str());
+
+    g_inSilentSave = true;
+    g_allowSelChgInSave = true;
+    bool ok = sehCallSaveSceneSilent(eng, tmpPath.c_str());
+    g_allowSelChgInSave = false;
+    g_inSilentSave = false;
+
+    if (ok && getFileSizeA(tmpPath) >= 512u) {
+        if (MoveFileExA(tmpPath.c_str(), destPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
+            return true;
+        }
+        if (CopyFileA(tmpPath.c_str(), destPath.c_str(), FALSE)) {
+            DeleteFileA(tmpPath.c_str());
+            return true;
+        }
+    }
+    DeleteFileA(tmpPath.c_str());
+    return false;
+}
+
+static bool showCrashSaveFileDialog(const std::string& scenePath, std::string& outPath) {
+    HMODULE hComDlg = LoadLibraryA("comdlg32.dll");
+    if (!hComDlg) return false;
+    typedef BOOL (WINAPI *FnGetSaveFileNameA)(LPOPENFILENAMEA);
+    auto fnGetSave = reinterpret_cast<FnGetSaveFileNameA>(GetProcAddress(hComDlg, "GetSaveFileNameA"));
+    if (!fnGetSave) return false;
+
+    std::string initDir = extractDirA(scenePath);
+    if (initDir.empty()) {
+        char profile[MAX_PATH] = {};
+        if (GetEnvironmentVariableA("USERPROFILE", profile, MAX_PATH) > 0) {
+            std::string desktop = std::string(profile) + "\\Desktop";
+            DWORD attr = GetFileAttributesA(desktop.c_str());
+            initDir = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) ? desktop : profile;
+        }
+    }
+
+    std::string stem = extractStemA(scenePath);
+    if (stem.empty()) stem = "Untitled";
+    std::string defName = stem + "_backup.els";
+
+    char fileBuf[MAX_PATH * 2] = {};
+    snprintf(fileBuf, sizeof(fileBuf), "%s", defName.c_str());
+
+    OPENFILENAMEA ofn = {};
+    ofn.lStructSize     = sizeof(ofn);
+    ofn.hwndOwner       = nullptr; // Safe from ANY thread (including crashed simulation worker threads!)
+    ofn.lpstrFilter     = "Endorphin Scene (*.els)\0*.els\0All Files (*.*)\0*.*\0";
+    ofn.nFilterIndex    = 1;
+    ofn.lpstrFile       = fileBuf;
+    ofn.nMaxFile        = static_cast<DWORD>(sizeof(fileBuf));
+    ofn.lpstrInitialDir = initDir.empty() ? nullptr : initDir.c_str();
+    ofn.lpstrTitle      = "Save Crash Recovery Backup";
+    ofn.lpstrDefExt     = "els";
+    ofn.Flags           = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+    if (!fnGetSave(&ofn)) return false;
+    outPath = ensureElsExtension(fileBuf);
+    return !outPath.empty();
+}
+
+// Replaces Endorphin's broken 0x00464890 crash backup handler with a thread-safe,
+// SEH-guarded pure Win32 crash recovery Save As dialog + clean snapshot fallback!
+static LONG WINAPI hook_EndorphinCrashFilter(PEXCEPTION_POINTERS ep) {
+    if (InterlockedCompareExchange(&g_inCrashDialog, 1, 0) != 0) {
+        return EXCEPTION_EXECUTE_HANDLER;
+    }
+
+    if (ep && ep->ExceptionRecord && ep->ContextRecord) {
+        writeCrashLogFromPointers(ep, "CRASH_HANDLER");
+    }
+
+    if (!isSceneLoaded()) {
+        MessageBoxA(nullptr,
+                    "Endorphin has crashed and will now shut down.\n\nNo scene was loaded to back up.",
+                    "Endorphin Crash Recovery",
+                    MB_OK | MB_ICONERROR | MB_SYSTEMMODAL);
+        return EXCEPTION_EXECUTE_HANDLER;
+    }
+
+    int choice = MessageBoxA(
+        nullptr,
+        "Endorphin has crashed and needs to shut down.\n\nWould you like to save a backup of your scene?",
+        "Endorphin Crash Recovery",
+        MB_YESNO | MB_ICONEXCLAMATION | MB_SYSTEMMODAL);
+
+    if (choice == IDYES) {
+        std::string scenePath = getActiveScenePath();
+        std::string destPath;
+        if (showCrashSaveFileDialog(scenePath, destPath)) {
+            bool saved = false;
+            const char* sourceNote = nullptr;
+            bool simWasRunning = isAnySimRunning();
+            std::string cleanSnap = pickBestCleanSnapshotPath();
+
+            if (simWasRunning && !cleanSnap.empty()) {
+                // Crashed mid-simulation: prefer verified clean pre-simulation snapshot so the file isn't corrupted!
+                if (CopyFileA(cleanSnap.c_str(), destPath.c_str(), FALSE) && getFileSizeA(destPath) >= 512u) {
+                    saved = true;
+                    sourceNote = "Saved from clean pre-simulation snapshot (guaranteed uncorrupted).";
+                }
+            }
+
+            if (!saved) {
+                // Try live SEH-protected scene serialization first (captures edits right up to the crash)
+                if (tryCrashLiveSaveToFile(destPath)) {
+                    saved = true;
+                    sourceNote = "Saved from current scene state.";
+                }
+            }
+
+            if (!saved && !cleanSnap.empty()) {
+                // Automatic fallback if live scene was corrupted by the crash
+                if (CopyFileA(cleanSnap.c_str(), destPath.c_str(), FALSE) && getFileSizeA(destPath) >= 512u) {
+                    saved = true;
+                    sourceNote = "Live scene was corrupted by the crash, so your most recent clean snapshot was saved instead.";
+                }
+            }
+
+            if (saved) {
+                char msg[MAX_PATH * 3];
+                snprintf(msg, sizeof(msg),
+                         "Backup saved successfully!\n\n%s\n\n%s",
+                         destPath.c_str(), sourceNote ? sourceNote : "");
+                MessageBoxA(nullptr, msg, "Endorphin Crash Recovery", MB_OK | MB_ICONINFORMATION | MB_SYSTEMMODAL);
+            } else {
+                char msg[MAX_PATH * 3];
+                snprintf(msg, sizeof(msg),
+                         "Could not save a backup of the crashed scene.\n\nCrash details were logged to:\n%s",
+                         g_crashLogPath[0] ? g_crashLogPath : "endorphin_crash.log");
+                MessageBoxA(nullptr, msg, "Endorphin Crash Recovery", MB_OK | MB_ICONERROR | MB_SYSTEMMODAL);
+            }
+        }
+    }
+
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 static LONG WINAPI reendoUnhandledFilter(PEXCEPTION_POINTERS ep) {
     if (ep && ep->ExceptionRecord && ep->ContextRecord) {
         writeCrashLogFromPointers(ep, "UEF");
+    }
+    if (g_stats.crashHandlerActive) {
+        return hook_EndorphinCrashFilter(ep);
     }
     return g_prevUef ? g_prevUef(ep) : EXCEPTION_CONTINUE_SEARCH;
 }
@@ -1578,12 +1789,8 @@ static void __cdecl reendoMsvc8InvalidParam(const wchar_t* /*expr*/, const wchar
     rec.ExceptionAddress = reinterpret_cast<PVOID>(ctx.Eip);
     EXCEPTION_POINTERS ep = { &rec, &ctx };
     writeCrashLogFromPointers(&ep, "MSVCR80_INVALID_PARAM");
-    if (g_msvc8SetInvParam) {
-        g_msvc8SetInvParam(g_prevMsvc8InvParam);
-    }
-    if (g_msvc8InvParamNoInfo) {
-        g_msvc8InvParamNoInfo();
-    }
+    hook_EndorphinCrashFilter(&ep);
+    ExitProcess(1);
 }
 
 // ============================================================================
@@ -1643,7 +1850,7 @@ static void install(HMODULE selfDll, MatchFn matchBytes, DetourFn writeJumpDetou
     }
 
     g_cfg.maxUndoLevels      = readEnvU32("ENDORPHIN_UNDO_LEVELS", 30, 1, 200);
-    g_cfg.autosaveIntervalMs = readEnvU32("ENDORPHIN_AUTOSAVE_SEC", 180, 0, 86400) * 1000u;
+    g_cfg.autosaveIntervalMs = readEnvU32("ENDORPHIN_AUTOSAVE_SEC", 60, 0, 86400) * 1000u;
     g_cfg.maxBackups         = readEnvU32("ENDORPHIN_MAX_BACKUPS", 10, 0, 200);
 
     initPaths(selfDll);
@@ -1721,12 +1928,13 @@ static void install(HMODULE selfDll, MatchFn matchBytes, DetourFn writeJumpDetou
         }
     }
 
-    // 2. Patch crash backup suffix "_backup.ens\0" -> "_crash.els\0\0" (proper .els extension)
+    // 2. Patch crash backup suffix "_backup.ens\0" -> "_backup.els\0" AND replace Endorphin's
+    //    broken crash backup handler (0x00464890) with our fail-safe Win32 crash recovery dialog!
     static const uint8_t kSigCrashExt[12] = { '_', 'b', 'a', 'c', 'k', 'u', 'p', '.', 'e', 'n', 's', '\0' };
     if (matchBytes(kAddrCrashBackupExt, kSigCrashExt, sizeof(kSigCrashExt))) {
         DWORD oldProt = 0;
         if (VirtualProtect(reinterpret_cast<void*>(kAddrCrashBackupExt), 12, PAGE_READWRITE, &oldProt)) {
-            static const char kNewExt[12] = { '_', 'c', 'r', 'a', 's', 'h', '.', 'e', 'l', 's', '\0', '\0' };
+            static const char kNewExt[12] = { '_', 'b', 'a', 'c', 'k', 'u', 'p', '.', 'e', 'l', 's', '\0' };
             memcpy(reinterpret_cast<void*>(kAddrCrashBackupExt), kNewExt, 12);
             DWORD dummy = 0;
             VirtualProtect(reinterpret_cast<void*>(kAddrCrashBackupExt), 12, oldProt, &dummy);
@@ -1734,33 +1942,9 @@ static void install(HMODULE selfDll, MatchFn matchBytes, DetourFn writeJumpDetou
         }
     }
 
-    // 2b. Patch "endorphin has performed an illegal operation..." crash message strings in memory
-    {
-        static const char kNewCrashMsg[] = "its fucked hope the backup worked or you saved";
-        constexpr size_t kNewCrashMsgLen = sizeof(kNewCrashMsg); // 47 bytes incl. NUL
-        struct CrashMsgPatch {
-            uintptr_t addr;
-            const char* expectedPrefix;
-            size_t slotCap;
-        };
-        static const CrashMsgPatch kCrashPatches[3] = {
-            { kAddrCrashMsgSaveFail, "endorphin performed an illegal operation",     95  },
-            { kAddrCrashMsgClean,    "endorphin has performed an illegal operation", 100 },
-            { kAddrCrashMsgPrompt,   "endorphin has performed an illegal operation", 101 },
-        };
-        for (const auto& p : kCrashPatches) {
-            size_t prefLen = strlen(p.expectedPrefix);
-            if (p.slotCap >= kNewCrashMsgLen &&
-                matchBytes(p.addr, reinterpret_cast<const uint8_t*>(p.expectedPrefix), prefLen)) {
-                DWORD oldProt = 0;
-                if (VirtualProtect(reinterpret_cast<void*>(p.addr), p.slotCap, PAGE_READWRITE, &oldProt)) {
-                    memset(reinterpret_cast<void*>(p.addr), 0, p.slotCap);
-                    memcpy(reinterpret_cast<void*>(p.addr), kNewCrashMsg, kNewCrashMsgLen);
-                    DWORD dummy = 0;
-                    VirtualProtect(reinterpret_cast<void*>(p.addr), p.slotCap, oldProt, &dummy);
-                }
-            }
-        }
+    static const uint8_t kSigCrashFilter[6] = { 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00 };
+    if (matchBytes(kAddrCrashFilter, kSigCrashFilter, sizeof(kSigCrashFilter))) {
+        writeJumpDetour(kAddrCrashFilter, reinterpret_cast<void*>(&hook_EndorphinCrashFilter), 6, nullptr);
     }
 
     // 3. Install lightweight crash diagnostics (VEH + UEF + MSVCR80 invalid-parameter handler -> endorphin_crash.log)

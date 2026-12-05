@@ -101,7 +101,8 @@ jobs:
           - Fast `.obj` 3D model loading, direct-to-VRAM baking, and automatic Karma physics collision
           - Uniform `Scale` + `Scale X / Y / Z` controls in the Property Editor for imported 3D models
           - Fast hardware-accelerated H.264 `.mp4` movie export (up to 4K) with live frame-by-frame viewport preview, progress bar, FPS/ETA, and Cancel
-          - Multi-level Undo/Redo, rolling clean backups, crash diagnostics, and Scene Tree performance optimizations
+          - Reliable Win32 crash-recovery Save As backup dialog (with automatic clean snapshot fallback), multi-level Undo/Redo, and Scene Tree performance optimizations
+          - Built-in Discord Rich Presence ("Endorphin" + ReEndorphin logo)
           '@
           $notes = $notesTemplate.Replace('__TAG__', $tag)
           $notesFile = Join-Path $env:RUNNER_TEMP 'release_notes.md'

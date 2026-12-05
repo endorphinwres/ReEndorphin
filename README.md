@@ -1,4 +1,4 @@
-# ReEndo
+# ReEndorphin
 
 **ReEndo** is a drop-in 32-bit native **Vulkan viewport renderer** and **in-memory performance patch** (`opengl32.dll`) for **NaturalMotion Endorphin Learning Edition 2.7.1 (build 7332)** on modern Windows.
 

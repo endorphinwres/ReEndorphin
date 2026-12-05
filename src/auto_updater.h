@@ -406,31 +406,71 @@ static bool downloadFileHttps(WinHttpApi& api, const std::string& urlAnsi,
     return ok;
 }
 
-static bool isDirWritable(const std::string& dir) {
-    std::string probe = dir + "\\.reendo_upd_probe.tmp";
-    HANDLE h = CreateFileA(probe.c_str(), GENERIC_WRITE, 0, nullptr,
-                           CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    CloseHandle(h);
-    return true;
+static bool isProcessElevated() {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok) || !tok) return false;
+    TOKEN_ELEVATION elev = {};
+    DWORD sz = 0;
+    bool elevated = GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &sz) && elev.TokenIsElevated != 0;
+    CloseHandle(tok);
+    return elevated;
 }
 
-static HWND findEndorphinMainWindow() {
-    struct FindCtx { DWORD pid; HWND found; } ctx = { GetCurrentProcessId(), nullptr };
+static bool pathStartsWithEnvDir(const std::string& path, const char* envVar) {
+    char envBuf[MAX_PATH] = {};
+    DWORD n = GetEnvironmentVariableA(envVar, envBuf, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return false;
+    size_t len = strlen(envBuf);
+    if (path.size() < len) return false;
+    if (_strnicmp(path.c_str(), envBuf, len) != 0) return false;
+    return (path.size() == len || path[len] == '\\' || path[len] == '/');
+}
+
+static bool needsAdminElevation(const std::string& binDir) {
+    if (isProcessElevated()) return false;
+    // 32-bit Endorphin has no UAC manifest, so Windows VirtualStore silently redirects
+    // CreateFileA writes inside Program Files and fools a write-probe! Always elevate there.
+    if (pathStartsWithEnvDir(binDir, "ProgramFiles") ||
+        pathStartsWithEnvDir(binDir, "ProgramFiles(x86)") ||
+        pathStartsWithEnvDir(binDir, "ProgramW6432")) {
+        return true;
+    }
+    std::string probe = binDir + "\\.reendo_upd_probe.tmp";
+    HANDLE h = CreateFileA(probe.c_str(), GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return true;
+    CloseHandle(h);
+    return false;
+}
+
+static void closeEndorphinGracefully() {
+    struct CloseCtx { DWORD pid; HWND mainWnd; } ctx = { GetCurrentProcessId(), nullptr };
+    // 1. First dismiss any owned modal dialogs (like "Getting Started") that block main WM_CLOSE
     EnumWindows([](HWND h, LPARAM lp) -> BOOL {
-        auto* c = reinterpret_cast<FindCtx*>(lp);
+        auto* c = reinterpret_cast<CloseCtx*>(lp);
         DWORD pid = 0;
         GetWindowThreadProcessId(h, &pid);
-        if (pid != c->pid || !IsWindowVisible(h) || GetWindow(h, GW_OWNER) != nullptr) return TRUE;
-        char title[128] = {};
-        GetWindowTextA(h, title, sizeof(title));
-        if (strstr(title, "endorphin") || strstr(title, "Endorphin")) {
-            c->found = h;
-            return FALSE;
+        if (pid != c->pid || !IsWindowVisible(h)) return TRUE;
+        if (GetWindow(h, GW_OWNER) != nullptr) {
+            char title[128] = {};
+            GetWindowTextA(h, title, sizeof(title));
+            if (strstr(title, "Getting Started") || strstr(title, "ReEndorphin")) {
+                PostMessageA(h, WM_CLOSE, 0, 0);
+            }
+        } else {
+            char title[128] = {};
+            GetWindowTextA(h, title, sizeof(title));
+            if (strstr(title, "endorphin") || strstr(title, "Endorphin")) {
+                c->mainWnd = h;
+            }
         }
         return TRUE;
     }, reinterpret_cast<LPARAM>(&ctx));
-    return ctx.found;
+
+    if (ctx.mainWnd) {
+        Sleep(150);
+        PostMessageA(ctx.mainWnd, WM_CLOSE, 0, 0);
+    }
 }
 
 static bool launchPostExitUpdater(const std::string& zipPath, const std::string& binDir, const std::string& exePath) {
@@ -460,16 +500,42 @@ static bool launchPostExitUpdater(const std::string& zipPath, const std::string&
     script += "$zipPath   = " + psQuote(zipPath) + "\r\n";
     script += "$binDir    = " + psQuote(binDir) + "\r\n";
     script += "$exePath   = " + psQuote(exePath) + "\r\n";
-    script += "$stageDir  = " + psQuote(workDir + "\\extracted") + "\r\n";
+    script += "$stageDir  = Join-Path " + psQuote(workDir) + " ('stage_' + [guid]::NewGuid().ToString('N'))\r\n";
     script += "try {\r\n";
-    script += "  Wait-Process -Id $targetPid -Timeout 60 -ErrorAction SilentlyContinue\r\n";
-    script += "  Start-Sleep -Milliseconds 400\r\n";
-    script += "  if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force }\r\n";
-    script += "  Expand-Archive -Path $zipPath -DestinationPath $stageDir -Force\r\n";
+    // Wait until Endorphin actually exits (prompt user if still open after 15s)
+    script += "  $waited = 0\r\n";
+    script += "  while (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) {\r\n";
+    script += "    Start-Sleep -Milliseconds 300\r\n";
+    script += "    $waited += 300\r\n";
+    script += "    if ($waited -ge 15000) {\r\n";
+    script += "      Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue\r\n";
+    script += "      Start-Sleep -Milliseconds 500\r\n";
+    script += "      break\r\n";
+    script += "    }\r\n";
+    script += "  }\r\n";
+    script += "  Start-Sleep -Milliseconds 500\r\n";
+    // Extract using .NET ZipFile with explicit overwrite=$true into a fresh unique folder (avoids Expand-Archive ExtractToFile bug)
+    script += "  New-Item -ItemType Directory -Path $stageDir -Force | Out-Null\r\n";
+    script += "  Add-Type -AssemblyName System.IO.Compression.FileSystem\r\n";
+    script += "  $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)\r\n";
+    script += "  try {\r\n";
+    script += "    foreach ($entry in $zip.Entries) {\r\n";
+    script += "      if ([string]::IsNullOrEmpty($entry.Name)) { continue }\r\n";
+    script += "      $dst = Join-Path $stageDir $entry.Name\r\n";
+    script += "      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dst, $true)\r\n";
+    script += "    }\r\n";
+    script += "  } finally { $zip.Dispose() }\r\n";
+    // Copy with retry in case antivirus or Windows briefly holds opengl32.dll handle
     script += "  $files = @('opengl32.dll','ReEndo_GettingStarted.html','ReEndo_Logo.png','ReEndo.ico')\r\n";
     script += "  foreach ($f in $files) {\r\n";
     script += "    $src = Join-Path $stageDir $f\r\n";
-    script += "    if (Test-Path $src) { Copy-Item $src (Join-Path $binDir $f) -Force }\r\n";
+    script += "    if (-not (Test-Path $src)) { continue }\r\n";
+    script += "    $dst = Join-Path $binDir $f\r\n";
+    script += "    $copied = $false\r\n";
+    script += "    for ($try = 0; $try -lt 12; $try++) {\r\n";
+    script += "      try { Copy-Item $src $dst -Force; $copied = $true; break } catch { Start-Sleep -Milliseconds 400 }\r\n";
+    script += "    }\r\n";
+    script += "    if (-not $copied) { Copy-Item $src $dst -Force }\r\n";
     script += "  }\r\n";
     script += "  Start-Process -FilePath $exePath -WorkingDirectory $binDir\r\n";
     script += "} catch {\r\n";
@@ -486,7 +552,7 @@ static bool launchPostExitUpdater(const std::string& zipPath, const std::string&
     fclose(fp);
 
     std::string params = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + scriptPath + "\"";
-    const char* verb = isDirWritable(binDir) ? "open" : "runas";
+    const char* verb = needsAdminElevation(binDir) ? "runas" : "open";
     HINSTANCE res = ShellExecuteA(nullptr, verb, "powershell.exe", params.c_str(), workDir.c_str(), SW_HIDE);
     return reinterpret_cast<intptr_t>(res) > 32;
 }
@@ -555,11 +621,8 @@ static DWORD WINAPI updaterThreadProc(LPVOID) {
     }
 
     InterlockedIncrement(&g_stats.updateApplied);
-    HWND mainWnd = findEndorphinMainWindow();
-    if (mainWnd) {
-        // Gracefully close Endorphin so it can prompt to save any unsaved work!
-        PostMessageA(mainWnd, WM_CLOSE, 0, 0);
-    }
+    // Dismiss Getting Started if open, then gracefully close Endorphin
+    closeEndorphinGracefully();
     return 0;
 }
 

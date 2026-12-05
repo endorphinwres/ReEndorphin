@@ -13,6 +13,10 @@
 #include <cstring>
 #include <string>
 
+#ifndef REENDO_VERSION
+#define REENDO_VERSION "1.0.9"
+#endif
+
 namespace EndorphinSplash {
 
 struct SplashStats {
@@ -186,6 +190,26 @@ static bool buildSiblingPath(HMODULE selfDll, const WCHAR* fileName, WCHAR* outP
     return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0);
 }
 
+static std::wstring encodeLocalPathToFileUrl(const WCHAR* path) {
+    std::wstring url = L"file:///";
+    for (const WCHAR* p = path; *p; ++p) {
+        if (*p == L'\\')      url += L'/';
+        else if (*p == L' ')  url += L"%20";
+        else if (*p == L'#')  url += L"%23";
+        else                  url += *p;
+    }
+    return url;
+}
+
+static std::string wideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int needed = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), &out[0], needed, nullptr, nullptr);
+    return out;
+}
+
 static bool buildLocalFileUrl(HMODULE selfDll, std::wstring& outUrl) {
     outUrl.clear();
     WCHAR htmlPath[MAX_PATH * 2] = {};
@@ -193,15 +217,57 @@ static bool buildLocalFileUrl(HMODULE selfDll, std::wstring& outUrl) {
         return false;
     }
 
-    // Encode local Windows path as file:///C:/... with spaces & '#' percent-encoded
-    std::wstring url = L"file:///";
-    for (const WCHAR* p = htmlPath; *p; ++p) {
-        if (*p == L'\\')      url += L'/';
-        else if (*p == L' ')  url += L"%20";
-        else if (*p == L'#')  url += L"%23";
-        else                  url += *p;
+    // Default fallback URL (the original file in bin\)
+    outUrl = encodeLocalPathToFileUrl(htmlPath);
+
+    // Stamp the compiled REENDO_VERSION into a live temp copy with <base href="...">
+    // so the version badge always reflects the running DLL without needing JavaScript.
+    FILE* inFp = nullptr;
+    if (_wfopen_s(&inFp, htmlPath, L"rb") != 0 || !inFp) {
+        return true;
     }
-    outUrl = url;
+    fseek(inFp, 0, SEEK_END);
+    long sz = ftell(inFp);
+    fseek(inFp, 0, SEEK_SET);
+    std::string html;
+    if (sz > 0 && sz < 512 * 1024) {
+        html.resize(static_cast<size_t>(sz));
+        size_t got = fread(&html[0], 1, html.size(), inFp);
+        html.resize(got);
+    }
+    fclose(inFp);
+    if (html.empty()) return true;
+
+    const std::string verStart = "<!--VER-->";
+    const std::string verEnd   = "<!--/VER-->";
+    size_t p1 = html.find(verStart);
+    size_t p2 = (p1 != std::string::npos) ? html.find(verEnd, p1 + verStart.size()) : std::string::npos;
+    if (p1 != std::string::npos && p2 != std::string::npos) {
+        html.replace(p1 + verStart.size(), p2 - (p1 + verStart.size()), REENDO_VERSION);
+    }
+
+    // Build <base href="file:///.../bin/"> so relative assets like ReEndo_Logo.png resolve
+    std::wstring dirPath(htmlPath);
+    size_t sl = dirPath.find_last_of(L"\\/");
+    if (sl != std::wstring::npos) {
+        dirPath.resize(sl + 1);
+        std::string baseTag = "\r\n<base href=\"" + wideToUtf8(encodeLocalPathToFileUrl(dirPath.c_str())) + "\" />";
+        size_t headPos = html.find("<head>");
+        if (headPos != std::string::npos) {
+            html.insert(headPos + 6, baseTag);
+        }
+    }
+
+    WCHAR tempDir[MAX_PATH] = {};
+    if (GetTempPathW(MAX_PATH, tempDir) > 0) {
+        std::wstring livePath = std::wstring(tempDir) + L"ReEndo_GettingStarted_live.html";
+        FILE* outFp = nullptr;
+        if (_wfopen_s(&outFp, livePath.c_str(), L"wb") == 0 && outFp) {
+            fwrite(html.data(), 1, html.size(), outFp);
+            fclose(outFp);
+            outUrl = encodeLocalPathToFileUrl(livePath.c_str());
+        }
+    }
     return true;
 }
 

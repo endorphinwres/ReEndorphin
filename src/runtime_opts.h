@@ -13,6 +13,8 @@
 #include "qol_hooks.h"
 #include "mesh_collision.h"
 #include "mesh_fast_opt.h"
+#include "mesh_scale_prop.h"
+#include "movie_res_hook.h"
 #include "getting_started_hook.h"
 
 namespace EndorphinOpts {
@@ -444,6 +446,12 @@ static void install() {
     // 6. Fast native OBJ importer + direct Vulkan Mesh::draw VRAM baker (50-100x faster on 500k+ tri models)
     EndorphinMeshFast::install(matchBytes, writeJumpDetour);
 
+    // 6b. Expose Scale X/Y/Z in the Property Editor for imported 3D models (MeshType)
+    EndorphinMeshScaleProp::install(matchBytes, writeJumpDetour);
+
+    // 6c. Export Movie resolution selector + native Vulkan offscreen high-res rendering
+    EndorphinMovieRes::install(matchBytes, writeJumpDetour);
+
     // 7. Custom ReEndorphin Getting Started dialog (runtime HTML + external default-browser links)
     EndorphinSplash::install(g_selfDll);
 }
@@ -505,6 +513,12 @@ static void flushDiagLog() {
     char fastBuf[512];
     EndorphinMeshFast::formatDiagSummary(fastBuf, sizeof(fastBuf));
     fprintf(fp, "%s\n", fastBuf);
+    char scalePropBuf[256];
+    EndorphinMeshScaleProp::formatDiagSummary(scalePropBuf, sizeof(scalePropBuf));
+    fprintf(fp, "%s\n", scalePropBuf);
+    char movieResBuf[256];
+    EndorphinMovieRes::formatDiagSummary(movieResBuf, sizeof(movieResBuf));
+    fprintf(fp, "%s\n", movieResBuf);
     char splashBuf[256];
     EndorphinSplash::formatDiagSummary(splashBuf, sizeof(splashBuf));
     fprintf(fp, "%s\n", splashBuf);

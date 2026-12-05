@@ -88,6 +88,8 @@ build.bat test
 | `ENDORPHIN_NO_QOL=1` | Disables multi-level Undo/Redo, rolling backups, and crash logger. |
 | `ENDORPHIN_NO_MESH_COLLISION=1` | Disables automatic Karma `McdTriangleList` collision on imported `.obj` models. |
 | `ENDORPHIN_NO_FAST_MESH=1` | Disables fast `.obj` parsing and direct-to-VRAM `Primitives::Mesh::draw` baking. |
+| `ENDORPHIN_NO_MESH_SCALE_PROP=1` | Disables exposing `Scale` / `Scale X` / `Scale Y` / `Scale Z` in the Property Editor for imported `.obj` models. |
+| `ENDORPHIN_NO_MOVIE_RES=1` | Disables H.264 `.mp4` export, the resolution selector, and offscreen high-res rendering in Export Movie. |
 | `ENDORPHIN_NO_CUSTOM_SPLASH=1` | Disables the custom ReEndorphin Getting Started dialog override. |
 | `ENDORPHIN_UNDO_LEVELS` | Max snapshot Undo levels (default `30`, range `1`–`200`). |
 | `ENDORPHIN_AUTOSAVE_SEC` | Clean idle autosave interval in seconds (default `180`, `0` disables). |
@@ -117,6 +119,7 @@ Diagnostic counters are written next to `opengl32.dll` as `endorphin_vk_diag.log
 │   ├── qol_hooks.h           # Multi-level Undo/Redo, clean rolling backups & crash logger
 │   ├── mesh_collision.h      # BVH-backed Karma McdTriangleList collision for imported 3D models
 │   ├── mesh_fast_opt.h       # Fast Wavefront .obj importer & direct-to-VRAM Mesh::draw hook
+│   ├── mesh_scale_prop.h     # Exposes Scale X/Y/Z in Property Editor for imported .obj models
 │   ├── getting_started_hook.h # Runtime Getting Started dialog HTML/logo/link override
 │   ├── profiler.h            # Opt-in read-only sampling profiler
 │   ├── opengl32.def          # 123 Win32 OpenGL/WGL exports

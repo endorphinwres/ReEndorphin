@@ -1,0 +1,608 @@
+#pragma once
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+namespace EndorphinMeshScaleProp {
+
+struct MeshScalePropStats {
+    bool active = false;
+    bool setParamHooksActive = false;
+    bool uniformScaleHookActive = false;
+    volatile LONG totalCalls = 0;
+    volatile LONG graphicVisits = 0;
+    volatile LONG geometryVisits = 0;
+    volatile LONG geomInjected = 0;
+    volatile LONG scaleRowsAdded = 0;
+    volatile LONG scaleEditsApplied = 0;
+    volatile LONG uniformEditsApplied = 0;
+    uint32_t templateValKind = 12;
+    uint32_t appliedStepMode = 1;
+    double   appliedStepVal  = 0.01;
+};
+
+static MeshScalePropStats g_stats;
+
+// Verified Endorphin 2.7.1.7332 PropertyManager, AttributeDef & Geometry addresses
+static constexpr uintptr_t kAddrPropMgrPopulateChildren = 0x00676EC0; // __thiscall void(PropMgr*, SchemaNode*, void* iterType, void* objPtr, void* parentUi, void* parentIterPtr) [RET 0x14]
+static constexpr uintptr_t kAddrPropMgrAddPropertyRow   = 0x006768F0; // __thiscall void*(PropMgr*, AttrDef*, ValPtr*, void* parentUi, PropIter* curIt, PropIter* parIt, const msvc8_str* label) [RET 0x18]
+static constexpr uintptr_t kAddrSchemaDbFindByName      = 0x0067A050; // __thiscall void*(SchemaDb*, const msvc8_str*) [RET 4]
+static constexpr uintptr_t kAddrAttrDefCtor             = 0x00689E20; // __thiscall void*(void* self, uint32_t a, uint32_t b) [RET 8], sizeof = 0x158
+static constexpr uintptr_t kAddrIterIsNull              = 0x006616B0; // __thiscall uint8_t(PropIter*)
+static constexpr uintptr_t kAddrIterGetSource           = 0x006616C0; // __thiscall void*(PropIter*)
+static constexpr uintptr_t kAddrIterGetAttrVal          = 0x00661740; // __thiscall ValPtr*(PropIter*, ValPtr* out, void* attrDef) [RET 8]
+static constexpr uintptr_t kAddrIterGetSubSource        = 0x00661840; // __thiscall PropIter*(PropIter*, PropIter* out, uint32_t propId) [RET 8]
+static constexpr uintptr_t kAddrGeomSetParam0           = 0x005B1BE0; // __thiscall void(Geometry*, float) [RET 4]
+static constexpr uintptr_t kAddrGeomSetParam1           = 0x005B1CA0; // __thiscall void(Geometry*, float) [RET 4]
+static constexpr uintptr_t kAddrGeomSetParam2           = 0x005B1D60; // __thiscall void(Geometry*, float) [RET 4]
+static constexpr uintptr_t kAddrExeNew                  = 0x006A5C62; // __cdecl void*(size_t)
+static constexpr uintptr_t kPtrNullValType              = 0x00B599BC; // global sentinel for empty ValuePtr.type
+
+static constexpr uintptr_t kVtblGeometry                = 0x0095F88C; // Geometry::vftable
+static constexpr uintptr_t kVtblGraphicData             = 0x0095AC64; // NMData::GraphicData::vftable
+static constexpr uintptr_t kVtblParam0RW                = 0x0095FFD4; // ReadWriteMethodType<Geometry, param0> vftable (48 slots)
+static constexpr uintptr_t kVtblSlotMeshTypeGetProp     = 0x009608A4; // MeshType::vftable[0x48] -> 0x005B43B0
+static constexpr uintptr_t kAddrOrigMeshTypeGetProp     = 0x005B43B0; // __thiscall ValPtr*(MeshType*, ValPtr* out, uint32_t propId, void* geom) [RET 0xC]
+
+// Verified Property IDs in Endorphin's global table (0x00A9ECE8)
+static constexpr uint32_t kPropIdGeometry = 0x09C; // "Geometry"
+static constexpr uint32_t kPropIdGraphic  = 0x0A3; // "Graphic" ("Graphical Object")
+static constexpr uint32_t kPropIdHeight   = 0x271; // "height"
+static constexpr uint32_t kPropIdLength   = 0x29E; // "length"
+static constexpr uint32_t kPropIdRadius   = 0x2F7; // "radius"
+static constexpr uint32_t kPropIdScale    = 0x317; // "scale"  -> Uniform Scale (X, Y, Z proportionally)
+static constexpr uint32_t kPropIdScale0   = 0x318; // "scale0" -> MeshType::param0 (X)
+static constexpr uint32_t kPropIdScale1   = 0x319; // "scale1" -> MeshType::param1 (Y)
+static constexpr uint32_t kPropIdScale2   = 0x31A; // "scale2" -> MeshType::param2 (Z)
+static constexpr uint32_t kPropIdWidth    = 0x37E; // "width"
+
+// Endorphin's MSVCP80 std::string IAT slots
+static constexpr uintptr_t kIatMsvc8StrCtorCStr = 0x00924FE4;
+static constexpr uintptr_t kIatMsvc8StrCtorDef  = 0x00924FE8;
+static constexpr uintptr_t kIatMsvc8StrAssign   = 0x00924FDC;
+static constexpr uintptr_t kIatMsvc8StrCStr     = 0x00924FF0;
+static constexpr uintptr_t kIatMsvc8StrDtor     = 0x00924FF4;
+
+struct PropIter {
+    void* iterType;
+    void* objPtr;
+};
+
+struct ValPtr {
+    void* data;
+    void* type;
+};
+
+typedef void    (__fastcall *FnPopulateChildren)(void* propMgr, void* edx,
+                                                 void* schemaNode,
+                                                 void* iterType, void* objPtr,
+                                                 void* parentUiItem, void* parentIterPtr);
+typedef void*   (__fastcall *FnAddPropertyRow)(void* propMgr, void* edx,
+                                               void* attrDef, ValPtr* valPtr,
+                                               void* parentUiItem, PropIter* curIt,
+                                               PropIter* parIt, const void* customLabelStr);
+typedef void*   (__fastcall *FnSchemaFindByName)(void* schemaDb, void* edx, const void* msvc8Str);
+typedef void*   (__fastcall *FnAttrDefCtor)(void* self, void* edx, uint32_t a, uint32_t b);
+typedef uint8_t (__fastcall *FnIterIsNull)(PropIter* it, void* edx);
+typedef void*   (__fastcall *FnIterGetSource)(PropIter* it, void* edx);
+typedef ValPtr* (__fastcall *FnIterGetAttrVal)(PropIter* it, void* edx, ValPtr* out, void* attrDef);
+typedef PropIter* (__fastcall *FnIterGetSubSource)(PropIter* it, void* edx, PropIter* out, uint32_t propId);
+typedef ValPtr* (__fastcall *FnMeshTypeGetProp)(void* meshType, void* edx, ValPtr* out, uint32_t propId, void* geom);
+typedef float   (__fastcall *FnValGetFloat)(void* valType, void* edx, ValPtr* vp);
+typedef void    (__fastcall *FnValRelease)(void* valType, void* edx, ValPtr* vp);
+typedef void    (__fastcall *FnGeomSetParam)(void* geom, void* edx, float val);
+typedef void    (__fastcall *FnPrimSetSize)(void* vpPrim, void* edx, const float* size4);
+typedef void*   (__cdecl    *FnExeNew)(size_t sz);
+
+typedef void*       (__fastcall *FnMsvc8Ctor)(void* str, void* edx, const char* s);
+typedef void*       (__fastcall *FnMsvc8CtorDef)(void* str, void* edx);
+typedef void*       (__fastcall *FnMsvc8Assign)(void* str, void* edx, const void* other);
+typedef const char* (__fastcall *FnMsvc8CStr)(const void* str, void* edx);
+typedef void        (__fastcall *FnMsvc8Dtor)(void* str, void* edx);
+
+static FnPopulateChildren g_origPopulateChildren = nullptr;
+static FnMeshTypeGetProp  g_origMeshTypeGetProp  = nullptr;
+static FnGeomSetParam     g_origSetParam0        = nullptr;
+static FnGeomSetParam     g_origSetParam1        = nullptr;
+static FnGeomSetParam     g_origSetParam2        = nullptr;
+
+// Persistent synthetic AttributeDef descriptors: [0]=Scale (uniform), [1]=Scale X, [2]=Scale Y, [3]=Scale Z
+static uint8_t* g_scaleAttrDefs[4] = { nullptr, nullptr, nullptr, nullptr };
+
+// Custom ValueType singleton for Uniform Scale (clones param0_RW vtable, overrides setValue [0xA4])
+static void*  g_uniformScaleVtbl[48] = {};
+static void*  g_uniformScaleTypeObj  = nullptr;
+static bool   g_uniformVtblInit      = false;
+
+static void notifyGraphicViewportPrimIfMesh(void* geom);
+static inline float sanitizeScaleForMesh(void* geom, float val);
+
+static void __fastcall uniformScale_setValue(void* /*valType*/, void* /*edx*/, ValPtr* dst, ValPtr* src) {
+    if (!dst || !dst->data || !src || !src->type) return;
+    void* geom = dst->data;
+    uint8_t* g = reinterpret_cast<uint8_t*>(geom);
+    if (*reinterpret_cast<const uintptr_t*>(g) != kVtblGeometry) return;
+
+    void** srcVtbl = *reinterpret_cast<void***>(src->type);
+    if (!srcVtbl || !srcVtbl[1]) return;
+    float newScale = reinterpret_cast<FnValGetFloat>(srcVtbl[1])(src->type, nullptr, src);
+    newScale = sanitizeScaleForMesh(geom, newScale);
+
+    float sx = *reinterpret_cast<const float*>(g + 0x10);
+    float sy = *reinterpret_cast<const float*>(g + 0x14);
+    float sz = *reinterpret_cast<const float*>(g + 0x18);
+
+    float nx = newScale;
+    float ny = newScale;
+    float nz = newScale;
+    if (fabsf(sx) > 1e-5f) {
+        const float eps = 1e-4f * (fabsf(sx) > 1.0f ? fabsf(sx) : 1.0f);
+        const double ratio = static_cast<double>(newScale) / static_cast<double>(sx);
+        if (fabsf(sy - sx) > eps) {
+            ny = sanitizeScaleForMesh(geom, static_cast<float>(static_cast<double>(sy) * ratio));
+        }
+        if (fabsf(sz - sx) > eps) {
+            nz = sanitizeScaleForMesh(geom, static_cast<float>(static_cast<double>(sz) * ratio));
+        }
+    }
+
+    if (g_origSetParam0) g_origSetParam0(geom, nullptr, nx);
+    if (g_origSetParam1) g_origSetParam1(geom, nullptr, ny);
+    if (g_origSetParam2) g_origSetParam2(geom, nullptr, nz);
+    notifyGraphicViewportPrimIfMesh(geom);
+    InterlockedIncrement(&g_stats.uniformEditsApplied);
+}
+
+static void ensureUniformScaleVtbl() {
+    if (g_uniformVtblInit) return;
+    memcpy(g_uniformScaleVtbl, reinterpret_cast<const void*>(kVtblParam0RW), sizeof(g_uniformScaleVtbl));
+    g_uniformScaleVtbl[0xA4 / 4] = reinterpret_cast<void*>(&uniformScale_setValue);
+    g_uniformScaleTypeObj = g_uniformScaleVtbl;
+    g_uniformVtblInit = true;
+}
+
+static ValPtr* __fastcall hook_MeshTypeGetProp(void* meshType, void* /*edx*/,
+                                               ValPtr* out, uint32_t propId, void* geom) {
+    if (propId == kPropIdScale && out && geom) {
+        ensureUniformScaleVtbl();
+        out->data = geom;
+        out->type = &g_uniformScaleTypeObj;
+        return out;
+    }
+    return g_origMeshTypeGetProp(meshType, nullptr, out, propId, geom);
+}
+
+static void setMsvc8String(void* dstStrObj, const char* text) {
+    if (!dstStrObj || !text) return;
+    auto fnCStr   = *reinterpret_cast<FnMsvc8CStr const*>(kIatMsvc8StrCStr);
+    auto fnCtor   = *reinterpret_cast<FnMsvc8Ctor const*>(kIatMsvc8StrCtorCStr);
+    auto fnAssign = *reinterpret_cast<FnMsvc8Assign const*>(kIatMsvc8StrAssign);
+    auto fnDtor   = *reinterpret_cast<FnMsvc8Dtor const*>(kIatMsvc8StrDtor);
+    if (!fnCStr || !fnCtor || !fnAssign || !fnDtor) return;
+
+    const char* cur = fnCStr(dstStrObj, nullptr);
+    if (cur && strcmp(cur, text) == 0) return;
+
+    alignas(8) uint8_t tmp[64];
+    memset(tmp, 0, sizeof(tmp));
+    fnCtor(tmp, nullptr, text);
+    fnAssign(dstStrObj, nullptr, tmp);
+    fnDtor(tmp, nullptr);
+}
+
+static uint8_t* findSchemaNodeByName(void* schemaDb, const char* name) {
+    if (!schemaDb || !name || !name[0]) return nullptr;
+    auto fnCtor = *reinterpret_cast<FnMsvc8Ctor const*>(kIatMsvc8StrCtorCStr);
+    auto fnDtor = *reinterpret_cast<FnMsvc8Dtor const*>(kIatMsvc8StrDtor);
+    if (!fnCtor || !fnDtor) return nullptr;
+
+    alignas(8) uint8_t tmp[64];
+    memset(tmp, 0, sizeof(tmp));
+    fnCtor(tmp, nullptr, name);
+    void* node = reinterpret_cast<FnSchemaFindByName>(kAddrSchemaDbFindByName)(schemaDb, nullptr, tmp);
+    fnDtor(tmp, nullptr);
+    return reinterpret_cast<uint8_t*>(node);
+}
+
+static uint32_t detectFloatValKindFromSchema(const uint8_t* geomSchema) {
+    if (!geomSchema) return 12;
+    const uint8_t* begin = *reinterpret_cast<const uint8_t* const*>(geomSchema + 0x144);
+    const uint8_t* end   = *reinterpret_cast<const uint8_t* const*>(geomSchema + 0x148);
+    if (!begin || end <= begin) return 12;
+    size_t bytes = static_cast<size_t>(end - begin);
+    if ((bytes % 0x24u) != 0 || (bytes / 0x24u) > 256u) return 12;
+    for (const uint8_t* p = begin; p < end; p += 0x24u) {
+        const uint8_t* attrDef = *reinterpret_cast<const uint8_t* const*>(p);
+        if (!attrDef) continue;
+        uint32_t pid = *reinterpret_cast<const uint32_t*>(attrDef + 0x4C);
+        if (pid == kPropIdWidth || pid == kPropIdHeight || pid == kPropIdLength || pid == kPropIdRadius) {
+            uint32_t vk = *reinterpret_cast<const uint32_t*>(attrDef + 0x48);
+            // Only accept float kinds (11 or 12; 7/8 are integer spinboxes per 0x00448F63!)
+            if (vk == 11 || vk == 12) {
+                return vk;
+            }
+        }
+    }
+    return 12; // Verified float spinbox (0x0041F9BA -> 0x00448DD0)
+}
+
+// Configure smooth, fine-precision spinbox step matching Geometry's native Scale / lengthScale (0x00448BF0)
+static void applyFineSpinStep(uint8_t* attrDef, const uint8_t* geomSchema, void* schemaDb) {
+    if (!attrDef) return;
+    // Default: fixed 0.01 step (1% increments: 1.000 -> 1.010 -> 1.020)
+    uint32_t stepMode = 1;
+    double   stepVal  = 0.01;
+
+    // 1. Prefer Geometry's own native "scale" (0x317) attribute step spec if it defines one
+    bool foundNative = false;
+    if (geomSchema) {
+        const uint8_t* begin = *reinterpret_cast<const uint8_t* const*>(geomSchema + 0x144);
+        const uint8_t* end   = *reinterpret_cast<const uint8_t* const*>(geomSchema + 0x148);
+        if (begin && end > begin) {
+            size_t bytes = static_cast<size_t>(end - begin);
+            if ((bytes % 0x24u) == 0 && (bytes / 0x24u) <= 256u) {
+                for (const uint8_t* p = begin; p < end; p += 0x24u) {
+                    const uint8_t* ad = *reinterpret_cast<const uint8_t* const*>(p);
+                    if (ad && *reinterpret_cast<const uint32_t*>(ad + 0x4C) == kPropIdScale) {
+                        uint32_t m = *reinterpret_cast<const uint32_t*>(ad + 0xFC);
+                        double   v = *reinterpret_cast<const double*>(ad + 0x128);
+                        if ((m == 1 || m == 2 || m == 3) && v > 1e-6 && v <= 0.1) {
+                            stepMode = m;
+                            stepVal  = v;
+                            foundNative = true;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Otherwise adopt Endorphin's "lengthScale" schema attribute step if present
+    if (!foundNative && schemaDb) {
+        uint8_t* ls = findSchemaNodeByName(schemaDb, "lengthScale");
+        if (ls) {
+            uint32_t lsMode = *reinterpret_cast<const uint32_t*>(ls + 0xFC);
+            double   lsVal  = *reinterpret_cast<const double*>(ls + 0x128);
+            if ((lsMode == 1 || lsMode == 2) && lsVal > 1e-6 && lsVal <= 0.1) {
+                stepMode = lsMode;
+                stepVal  = lsVal;
+            }
+        }
+    }
+
+    *reinterpret_cast<uint32_t*>(attrDef + 0xFC)  = stepMode;
+    *reinterpret_cast<double*>(attrDef + 0x128)   = stepVal;
+    g_stats.appliedStepMode = stepMode;
+    g_stats.appliedStepVal  = stepVal;
+}
+
+static bool schemaHasAttrPropId(const uint8_t* schemaNode, uint32_t targetId) {
+    const uint8_t* begin = *reinterpret_cast<const uint8_t* const*>(schemaNode + 0x144);
+    const uint8_t* end   = *reinterpret_cast<const uint8_t* const*>(schemaNode + 0x148);
+    if (!begin || end <= begin) return false;
+    size_t bytes = static_cast<size_t>(end - begin);
+    if ((bytes % 0x24u) != 0 || (bytes / 0x24u) > 256u) return false;
+    for (const uint8_t* p = begin; p < end; p += 0x24u) {
+        const uint8_t* attrDef = *reinterpret_cast<const uint8_t* const*>(p);
+        if (attrDef && *reinterpret_cast<const uint32_t*>(attrDef + 0x4C) == targetId) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool schemaHasChildPropId(const uint8_t* schemaNode, uint32_t targetId) {
+    const uint8_t* begin = *reinterpret_cast<const uint8_t* const*>(schemaNode + 0x134);
+    const uint8_t* end   = *reinterpret_cast<const uint8_t* const*>(schemaNode + 0x138);
+    if (!begin || end <= begin) return false;
+    size_t bytes = static_cast<size_t>(end - begin);
+    if ((bytes % 0x2Cu) != 0 || (bytes / 0x2Cu) > 256u) return false;
+    for (const uint8_t* p = begin; p < end; p += 0x2Cu) {
+        const uint8_t* childDef = *reinterpret_cast<const uint8_t* const*>(p);
+        if (childDef && *reinterpret_cast<const uint32_t*>(childDef + 0x4C) == targetId) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool ensureScaleAttrDefs(const uint8_t* geomSchema, void* schemaDb) {
+    if (g_scaleAttrDefs[0] && g_scaleAttrDefs[1] && g_scaleAttrDefs[2] && g_scaleAttrDefs[3]) return true;
+
+    uint32_t floatKind = detectFloatValKindFromSchema(geomSchema);
+    g_stats.templateValKind = floatKind;
+
+    static const uint32_t kIds[4]    = { kPropIdScale, kPropIdScale0, kPropIdScale1, kPropIdScale2 };
+    static const char*    kXml[4]    = { "scale", "scale0", "scale1", "scale2" };
+    static const char*    kLabels[4] = { "Scale", "Scale X", "Scale Y", "Scale Z" };
+    static const char*    kDescs[4]  = {
+        "Uniform scale factor of the 3D model across X, Y, and Z axes.",
+        "Scale factor of the 3D model along the X axis.",
+        "Scale factor of the 3D model along the Y axis.",
+        "Scale factor of the 3D model along the Z axis."
+    };
+
+    auto exeNew   = reinterpret_cast<FnExeNew>(kAddrExeNew);
+    auto attrCtor = reinterpret_cast<FnAttrDefCtor>(kAddrAttrDefCtor);
+
+    for (int i = 0; i < 4; ++i) {
+        if (g_scaleAttrDefs[i]) continue;
+        void* mem = exeNew(0x158);
+        if (!mem) return false;
+        attrCtor(mem, nullptr, 0, 0);
+        uint8_t* def = reinterpret_cast<uint8_t*>(mem);
+        setMsvc8String(def + 0x10, kXml[i]);     // m_xmlName
+        setMsvc8String(def + 0x54, kLabels[i]);  // m_displayName
+        setMsvc8String(def + 0x78, kDescs[i]);   // m_description (bottom help box)
+        *reinterpret_cast<uint32_t*>(def + 0x48) = floatKind; // float spinbox (12)
+        *reinterpret_cast<uint32_t*>(def + 0x4C) = kIds[i];   // 0x317 / 0x318 / 0x319 / 0x31A
+        def[0xB1] = 1; // visible in Property Editor
+        def[0xBB] = 1; // editable
+        applyFineSpinStep(def, geomSchema, schemaDb);
+        g_scaleAttrDefs[i] = def;
+    }
+    return true;
+}
+
+static void exposeExistingScaleAttrs(uint8_t* schemaNode, void* schemaDb) {
+    if (!schemaNode) return;
+    const uint8_t* begin = *reinterpret_cast<const uint8_t* const*>(schemaNode + 0x144);
+    const uint8_t* end   = *reinterpret_cast<const uint8_t* const*>(schemaNode + 0x148);
+    if (!begin || end <= begin) return;
+    size_t bytes = static_cast<size_t>(end - begin);
+    if ((bytes % 0x24u) != 0 || (bytes / 0x24u) > 256u) return;
+    for (const uint8_t* p = begin; p < end; p += 0x24u) {
+        uint8_t* attrDef = *reinterpret_cast<uint8_t* const*>(p);
+        if (!attrDef) continue;
+        uint32_t pid = *reinterpret_cast<const uint32_t*>(attrDef + 0x4C);
+        const char* lbl = nullptr;
+        if (pid == kPropIdScale)       lbl = "Scale";
+        else if (pid == kPropIdScale0) lbl = "Scale X";
+        else if (pid == kPropIdScale1) lbl = "Scale Y";
+        else if (pid == kPropIdScale2) lbl = "Scale Z";
+        if (lbl) {
+            attrDef[0xB1] = 1;
+            attrDef[0xBB] = 1;
+            uint32_t& vk = *reinterpret_cast<uint32_t*>(attrDef + 0x48);
+            if (vk != 11 && vk != 12) vk = 12;
+            uint32_t curStepMode = *reinterpret_cast<const uint32_t*>(attrDef + 0xFC);
+            if (curStepMode == 0) {
+                applyFineSpinStep(attrDef, schemaNode, schemaDb);
+            }
+            if (pid != kPropIdScale) {
+                setMsvc8String(attrDef + 0x54, lbl);
+            }
+        }
+    }
+}
+
+static void addScaleRowsToGeomUi(void* propMgr, const uint8_t* geomSchema, void* schemaDb,
+                                 void* geomPropItem, PropIter* geomIter, PropIter* parentIter,
+                                 bool includeUniform, bool includeAxes) {
+    if (!propMgr || !geomSchema || !geomPropItem || !geomIter || !parentIter) return;
+    if (!includeUniform && !includeAxes) return;
+    if (!ensureScaleAttrDefs(geomSchema, schemaDb)) return;
+
+    auto fnCtorDef = *reinterpret_cast<FnMsvc8CtorDef const*>(kIatMsvc8StrCtorDef);
+    auto fnDtor    = *reinterpret_cast<FnMsvc8Dtor const*>(kIatMsvc8StrDtor);
+    if (!fnCtorDef || !fnDtor) return;
+
+    alignas(8) uint8_t emptyStr[64];
+    memset(emptyStr, 0, sizeof(emptyStr));
+    fnCtorDef(emptyStr, nullptr);
+
+    void* nullValType = *reinterpret_cast<void* const*>(kPtrNullValType);
+    auto fnGetAttrVal = reinterpret_cast<FnIterGetAttrVal>(kAddrIterGetAttrVal);
+    auto fnAddRow     = reinterpret_cast<FnAddPropertyRow>(kAddrPropMgrAddPropertyRow);
+
+    int startIdx = includeUniform ? 0 : 1;
+    int endIdx   = includeAxes ? 4 : 1;
+    for (int i = startIdx; i < endIdx; ++i) {
+        uint8_t* def = g_scaleAttrDefs[i];
+        if (!def) continue;
+
+        ValPtr vp = { nullptr, nullptr };
+        fnGetAttrVal(geomIter, nullptr, &vp, def);
+        if (vp.type && vp.type != nullValType) {
+            fnAddRow(propMgr, nullptr, def, &vp, geomPropItem, geomIter, parentIter, emptyStr);
+            InterlockedIncrement(&g_stats.scaleRowsAdded);
+        }
+        if (vp.type) {
+            void** vtbl = *reinterpret_cast<void***>(vp.type);
+            if (vtbl && vtbl[0x78 / 4]) {
+                reinterpret_cast<FnValRelease>(vtbl[0x78 / 4])(vp.type, nullptr, &vp);
+            }
+        }
+    }
+
+    fnDtor(emptyStr, nullptr);
+}
+
+// ---- Hook 1: PropertyManager::populateChildren (0x00676EC0) ----
+static void __fastcall hook_PopulateChildren(void* propMgr, void* /*edx*/,
+                                             void* schemaNode,
+                                             void* iterType, void* objPtr,
+                                             void* parentUiItem, void* parentIterPtr) {
+    InterlockedIncrement(&g_stats.totalCalls);
+    uint8_t* sNode = reinterpret_cast<uint8_t*>(schemaNode);
+    uint32_t nodePropId = sNode ? *reinterpret_cast<const uint32_t*>(sNode + 0x4C) : 0;
+    void* schemaDb = propMgr ? *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(propMgr) + 0x08) : nullptr;
+    if (sNode && nodePropId == kPropIdGeometry) {
+        InterlockedIncrement(&g_stats.geometryVisits);
+        exposeExistingScaleAttrs(sNode, schemaDb);
+    }
+
+    uint8_t* listHead = nullptr;
+    uint8_t* prevTail = nullptr;
+    const bool isGraphic = (sNode && nodePropId == kPropIdGraphic);
+    if (isGraphic && propMgr) {
+        InterlockedIncrement(&g_stats.graphicVisits);
+        listHead = *reinterpret_cast<uint8_t* const*>(reinterpret_cast<const uint8_t*>(propMgr) + 0x18);
+        if (listHead) {
+            prevTail = *reinterpret_cast<uint8_t* const*>(listHead + 4); // head->_Prev
+        }
+    }
+
+    g_origPopulateChildren(propMgr, nullptr, schemaNode, iterType, objPtr, parentUiItem, parentIterPtr);
+
+    if (isGraphic && propMgr && listHead && prevTail && !schemaHasChildPropId(sNode, kPropIdGeometry)) {
+        uint8_t* firstNewNode = *reinterpret_cast<uint8_t* const*>(prevTail); // prevTail->_Next
+        void* graphicPropItem = (firstNewNode && firstNewNode != listHead) ? (firstNewNode + 8) : nullptr;
+        if (!graphicPropItem) return;
+
+        PropIter srcIter = { iterType, objPtr };
+        PropIter geomIter = { nullptr, nullptr };
+        reinterpret_cast<FnIterGetSubSource>(kAddrIterGetSubSource)(&srcIter, nullptr, &geomIter, kPropIdGeometry);
+        if (!geomIter.iterType || reinterpret_cast<FnIterIsNull>(kAddrIterIsNull)(&geomIter, nullptr) != 0) {
+            return;
+        }
+
+        void* geomSrc = reinterpret_cast<FnIterGetSource>(kAddrIterGetSource)(&geomIter, nullptr);
+        if (geomSrc && *reinterpret_cast<const uintptr_t*>(geomSrc) == kVtblGeometry) {
+            int geomTypeId = *reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(geomSrc) + 0x08);
+            if (geomTypeId != 15) {
+                return;
+            }
+        }
+
+        uint8_t* geomSchema = findSchemaNodeByName(schemaDb, "Geometry");
+        if (!geomSchema) return;
+
+        exposeExistingScaleAttrs(geomSchema, schemaDb);
+
+        uint8_t* prevGeomTail = *reinterpret_cast<uint8_t* const*>(listHead + 4);
+        InterlockedIncrement(&g_stats.geomInjected);
+        g_origPopulateChildren(propMgr, nullptr, geomSchema,
+                               geomIter.iterType, geomIter.objPtr,
+                               graphicPropItem, &srcIter);
+
+        uint8_t* geomListNode = *reinterpret_cast<uint8_t* const*>(prevGeomTail);
+        void* geomPropItem = (geomListNode && geomListNode != listHead) ? (geomListNode + 8) : graphicPropItem;
+        bool needUniform = !schemaHasAttrPropId(geomSchema, kPropIdScale);
+        bool needAxes    = !schemaHasAttrPropId(geomSchema, kPropIdScale0);
+        addScaleRowsToGeomUi(propMgr, geomSchema, schemaDb, geomPropItem, &geomIter, &srcIter,
+                             needUniform, needAxes);
+    }
+}
+
+// ---- Hooks 2-4: Geometry::setParam0/1/2 -> ensure live viewport Primitives::Mesh rebuild ----
+static void notifyGraphicViewportPrimIfMesh(void* geom) {
+    if (!geom) return;
+    uint8_t* g = reinterpret_cast<uint8_t*>(geom);
+    if (*reinterpret_cast<const uintptr_t*>(g) != kVtblGeometry) return;
+    int geomTypeId = *reinterpret_cast<const int*>(g + 0x08);
+    if (geomTypeId != 15) return; // MeshType only
+
+    uint8_t* gd = g - 0x154;
+    if (*reinterpret_cast<const uintptr_t*>(gd) != kVtblGraphicData) return;
+    void* vpPrim = *reinterpret_cast<void* const*>(gd + 0x10);
+    if (!vpPrim) return;
+
+    void** vtbl = *reinterpret_cast<void***>(vpPrim);
+    if (vtbl && vtbl[0x34 / 4]) {
+        float scale4[4] = {
+            *reinterpret_cast<const float*>(g + 0x10),
+            *reinterpret_cast<const float*>(g + 0x14),
+            *reinterpret_cast<const float*>(g + 0x18),
+            0.0f
+        };
+        reinterpret_cast<FnPrimSetSize>(vtbl[0x34 / 4])(vpPrim, nullptr, scale4);
+        InterlockedIncrement(&g_stats.scaleEditsApplied);
+    }
+}
+
+static inline float sanitizeScaleForMesh(void* geom, float val) {
+    if (geom && *reinterpret_cast<const uintptr_t*>(geom) == kVtblGeometry &&
+        *reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(geom) + 0x08) == 15) {
+        if (fabsf(val) < 1e-4f) return (val < 0.0f) ? -0.001f : 0.001f;
+    }
+    return val;
+}
+
+static void __fastcall hook_GeomSetParam0(void* geom, void* /*edx*/, float val) {
+    g_origSetParam0(geom, nullptr, sanitizeScaleForMesh(geom, val));
+    notifyGraphicViewportPrimIfMesh(geom);
+}
+
+static void __fastcall hook_GeomSetParam1(void* geom, void* /*edx*/, float val) {
+    g_origSetParam1(geom, nullptr, sanitizeScaleForMesh(geom, val));
+    notifyGraphicViewportPrimIfMesh(geom);
+}
+
+static void __fastcall hook_GeomSetParam2(void* geom, void* /*edx*/, float val) {
+    g_origSetParam2(geom, nullptr, sanitizeScaleForMesh(geom, val));
+    notifyGraphicViewportPrimIfMesh(geom);
+}
+
+template <typename MatchFn, typename DetourFn>
+static void install(MatchFn matchBytes, DetourFn writeJumpDetour) {
+    if (GetEnvironmentVariableA("ENDORPHIN_NO_MESH_SCALE_PROP", nullptr, 0) > 0) {
+        return;
+    }
+
+    static const uint8_t kSigPopulate[7] = { 0x6A, 0xFF, 0x68, 0xBD, 0x46, 0x8B, 0x00 };
+    if (matchBytes(kAddrPropMgrPopulateChildren, kSigPopulate, sizeof(kSigPopulate))) {
+        void* tr = nullptr;
+        bool ok = writeJumpDetour(kAddrPropMgrPopulateChildren,
+                                  reinterpret_cast<void*>(&hook_PopulateChildren),
+                                  7, &tr);
+        g_origPopulateChildren = reinterpret_cast<FnPopulateChildren>(tr);
+        g_stats.active = ok;
+    }
+
+    static const uint8_t kSigSetParam[7] = { 0x6A, 0xFF, 0x68, 0xC8, 0x33, 0x8A, 0x00 };
+    if (g_stats.active &&
+        matchBytes(kAddrGeomSetParam0, kSigSetParam, sizeof(kSigSetParam)) &&
+        matchBytes(kAddrGeomSetParam1, kSigSetParam, sizeof(kSigSetParam)) &&
+        matchBytes(kAddrGeomSetParam2, kSigSetParam, sizeof(kSigSetParam))) {
+        void *tr0 = nullptr, *tr1 = nullptr, *tr2 = nullptr;
+        bool ok0 = writeJumpDetour(kAddrGeomSetParam0, reinterpret_cast<void*>(&hook_GeomSetParam0), 7, &tr0);
+        bool ok1 = writeJumpDetour(kAddrGeomSetParam1, reinterpret_cast<void*>(&hook_GeomSetParam1), 7, &tr1);
+        bool ok2 = writeJumpDetour(kAddrGeomSetParam2, reinterpret_cast<void*>(&hook_GeomSetParam2), 7, &tr2);
+        g_origSetParam0 = reinterpret_cast<FnGeomSetParam>(tr0);
+        g_origSetParam1 = reinterpret_cast<FnGeomSetParam>(tr1);
+        g_origSetParam2 = reinterpret_cast<FnGeomSetParam>(tr2);
+        g_stats.setParamHooksActive = (ok0 && ok1 && ok2);
+    }
+
+    // Vtable hook on MeshType::vftable[0x48] (0x009608A4) to serve uniform Scale (0x317)
+    if (g_stats.active && g_stats.setParamHooksActive) {
+        auto* slot = reinterpret_cast<uintptr_t*>(kVtblSlotMeshTypeGetProp);
+        if (*slot == kAddrOrigMeshTypeGetProp) {
+            DWORD oldProt = 0, dummy = 0;
+            if (VirtualProtect(slot, sizeof(uintptr_t), PAGE_READWRITE, &oldProt)) {
+                g_origMeshTypeGetProp = reinterpret_cast<FnMeshTypeGetProp>(*slot);
+                *slot = reinterpret_cast<uintptr_t>(&hook_MeshTypeGetProp);
+                VirtualProtect(slot, sizeof(uintptr_t), oldProt, &dummy);
+                g_stats.uniformScaleHookActive = true;
+            }
+        }
+    }
+}
+
+static inline void formatDiagSummary(char* buf, size_t cap) {
+    snprintf(buf, cap,
+             "meshScalePropActive=%d setHooks=%d uniformHook=%d calls=%ld graphic=%ld geom=%ld "
+             "injected=%ld rowsAdded=%ld edits=%ld uniEdits=%ld valKind=%u stepMode=%u stepVal=%.4f",
+             g_stats.active ? 1 : 0,
+             g_stats.setParamHooksActive ? 1 : 0,
+             g_stats.uniformScaleHookActive ? 1 : 0,
+             g_stats.totalCalls,
+             g_stats.graphicVisits,
+             g_stats.geometryVisits,
+             g_stats.geomInjected,
+             g_stats.scaleRowsAdded,
+             g_stats.scaleEditsApplied,
+             g_stats.uniformEditsApplied,
+             g_stats.templateValKind,
+             g_stats.appliedStepMode,
+             g_stats.appliedStepVal);
+}
+
+} // namespace EndorphinMeshScaleProp

@@ -51,6 +51,8 @@ if /i "%~1"=="test" (
     if errorlevel 1 exit /b 1
     cl /nologo /O2 /MT /EHsc /W3 /std:c++17 "%ROOT%tests\test_fast_obj.cpp" /Fo"%BUILD%\\" /Fe"%BUILD%\test_fast_obj.exe"
     if errorlevel 1 exit /b 1
+    cl /nologo /O2 /MT /EHsc /W3 /std:c++17 /I"%ROOT%src" "%ROOT%tests\test_mp4_export.cpp" /Fo"%BUILD%\\" /Fe"%BUILD%\test_mp4_export.exe"
+    if errorlevel 1 exit /b 1
     cl /nologo /O2 /MT "%ROOT%tests\test_large_scene.c" /Fo"%BUILD%\\" /Fe"%BUILD%\test_large_scene.exe" user32.lib gdi32.lib opengl32.lib
     if errorlevel 1 exit /b 1
     cl /nologo /O2 /MT "%ROOT%tests\test_fixes.c" /Fo"%BUILD%\\" /Fe"%BUILD%\test_fixes.exe" user32.lib gdi32.lib opengl32.lib
@@ -67,6 +69,8 @@ if /i "%~1"=="test" (
     .\test_mesh_collision.exe
     if errorlevel 1 (popd & exit /b 1)
     .\test_fast_obj.exe
+    if errorlevel 1 (popd & exit /b 1)
+    .\test_mp4_export.exe
     if errorlevel 1 (popd & exit /b 1)
     .\test_large_scene.exe
     if errorlevel 1 (popd & exit /b 1)

@@ -192,8 +192,15 @@ public:
     bool isInitialized() const { return m_initialized; }
     const char* rendererString() const { return m_rendererStr.c_str(); }
 
-    uint32_t width() const { return m_extent.width; }
-    uint32_t height() const { return m_extent.height; }
+    uint32_t width() const { return m_offscreenActive ? m_offscreenExtent.width : m_extent.width; }
+    uint32_t height() const { return m_offscreenActive ? m_offscreenExtent.height : m_extent.height; }
+    uint32_t swapchainWidth() const { return m_extent.width; }
+    uint32_t swapchainHeight() const { return m_extent.height; }
+    uint32_t maxOffscreenDim() const { return m_limits.maxImageDimension2D ? m_limits.maxImageDimension2D : 4096u; }
+    bool beginOffscreenCapture(uint32_t w, uint32_t h);
+    void suspendOffscreenCapture();
+    void destroyOffscreenCapture();
+    bool isOffscreenCaptureActive() const { return m_offscreenActive; }
     VkDiagStats& diagStats() { return m_diag; }
     void flushDiagLog();
 
@@ -254,6 +261,9 @@ private:
     bool createSwapchainAndDepth();
     void destroySwapchainAndDepth();
     bool recreateSwapchain();
+    bool ensureOffscreenTarget(uint32_t w, uint32_t h);
+    inline VkExtent2D activeExtent() const { return m_frameIsOffscreen ? m_offscreenExtent : m_extent; }
+    inline VkFramebuffer activeFramebuffer() const { return m_frameIsOffscreen ? m_offscreenFB : m_framebuffers[m_curImageIdx]; }
     bool createDescriptorResources();
     bool createFrameResources();
     bool createShaderModules();
@@ -313,8 +323,24 @@ private:
     int m_curFrame = 0;
     uint32_t m_curImageIdx = 0;
     bool m_frameActive = false;
+    bool m_frameIsOffscreen = false;
+    bool m_offscreenActive = false;
     bool m_swapchainDirty = false;
     bool m_canTransferSrc = false;
+
+    // Reusable offscreen target + persistently-mapped readback staging for high-res movie export
+    VkExtent2D m_offscreenExtent = {0, 0};
+    VkImage m_offscreenColorImg = VK_NULL_HANDLE;
+    VkDeviceMemory m_offscreenColorMem = VK_NULL_HANDLE;
+    VkImageView m_offscreenColorView = VK_NULL_HANDLE;
+    VkImage m_offscreenDepthImg = VK_NULL_HANDLE;
+    VkDeviceMemory m_offscreenDepthMem = VK_NULL_HANDLE;
+    VkImageView m_offscreenDepthView = VK_NULL_HANDLE;
+    VkFramebuffer m_offscreenFB = VK_NULL_HANDLE;
+    VkBuffer m_offscreenStaging = VK_NULL_HANDLE;
+    VkDeviceMemory m_offscreenStagingMem = VK_NULL_HANDLE;
+    uint8_t* m_offscreenStagingMapped = nullptr;
+    VkDeviceSize m_offscreenStagingSize = 0;
 
     std::unordered_map<uint32_t, VkTextureObj> m_textures;
     uint32_t m_nextInternalTexId = 0x40000000u;

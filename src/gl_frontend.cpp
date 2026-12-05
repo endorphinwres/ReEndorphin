@@ -999,6 +999,10 @@ struct GlContext {
 static CRITICAL_SECTION g_cs;
 static bool g_csInit = false;
 static GlContext* g_curCtx = nullptr;
+static bool g_movieCaptureActive = false;
+static uint32_t g_movieCaptureW = 0;
+static uint32_t g_movieCaptureH = 0;
+static int g_movieSavedVp[4] = { 0, 0, 800, 600 };
 static std::unordered_map<HGLRC, GlContext*> g_contexts;
 static std::unordered_map<HWND, int> g_pixelFormats;
 static uintptr_t g_nextHglrc = 0x1001;
@@ -1789,6 +1793,14 @@ BOOL APIENTRY vk_wglMakeCurrent(HDC hdc, HGLRC hglrc) {
     if (hdc) {
         g_curCtx->boundDC = hdc;
         g_curCtx->initBackendIfNeeded(hdc);
+    }
+    if (g_movieCaptureActive && g_curCtx && g_curCtx->vk.isInitialized()) {
+        g_curCtx->vk.beginOffscreenCapture(g_movieCaptureW, g_movieCaptureH);
+        g_curCtx->vpX = 0;
+        g_curCtx->vpY = 0;
+        g_curCtx->vpW = (int)g_movieCaptureW;
+        g_curCtx->vpH = (int)g_movieCaptureH;
+        g_curCtx->vpExplicit = true;
     }
     return TRUE;
 }
@@ -2878,6 +2890,96 @@ static bool reendoDirectBakeMesh(const float* verts, size_t vCount,
     if (outTriCount) *outTriCount = totalTris;
     return true;
 }
+
+namespace ReEndoMovieBridge {
+
+bool beginCapture(uint32_t w, uint32_t h) {
+    ScopedLock lk;
+    GlContext* ctx = g_curCtx;
+    if (!ctx) {
+        for (auto& kv : g_contexts) {
+            if (kv.second && kv.second->vk.isInitialized()) {
+                ctx = kv.second;
+                break;
+            }
+        }
+    }
+    if (!ctx || !ctx->vk.isInitialized()) return false;
+    ctx->flushBatch();
+    if (!ctx->vk.beginOffscreenCapture(w, h)) return false;
+    g_movieSavedVp[0] = ctx->vpX;
+    g_movieSavedVp[1] = ctx->vpY;
+    g_movieSavedVp[2] = ctx->vpW;
+    g_movieSavedVp[3] = ctx->vpH;
+    g_movieCaptureW = w;
+    g_movieCaptureH = h;
+    g_movieCaptureActive = true;
+    ctx->vpX = 0;
+    ctx->vpY = 0;
+    ctx->vpW = (int)w;
+    ctx->vpH = (int)h;
+    ctx->vpExplicit = true;
+    return true;
+}
+
+void suspendCapture() {
+    ScopedLock lk;
+    g_movieCaptureActive = false;
+    for (auto& kv : g_contexts) {
+        GlContext* ctx = kv.second;
+        if (!ctx) continue;
+        if (ctx->vk.isOffscreenCaptureActive()) {
+            ctx->flushBatch();
+            ctx->vk.suspendOffscreenCapture();
+            ctx->vpX = g_movieSavedVp[0];
+            ctx->vpY = g_movieSavedVp[1];
+            ctx->vpW = g_movieSavedVp[2];
+            ctx->vpH = g_movieSavedVp[3];
+        }
+    }
+}
+
+void endCapture() {
+    ScopedLock lk;
+    g_movieCaptureActive = false;
+    g_movieCaptureW = 0;
+    g_movieCaptureH = 0;
+    for (auto& kv : g_contexts) {
+        GlContext* ctx = kv.second;
+        if (!ctx) continue;
+        if (ctx->vk.isInitialized()) {
+            ctx->flushBatch();
+            ctx->vk.destroyOffscreenCapture();
+        }
+    }
+}
+
+void getViewportSize(uint32_t& outW, uint32_t& outH, uint32_t& outMaxDim) {
+    ScopedLock lk;
+    outW = 0;
+    outH = 0;
+    outMaxDim = 4096u;
+    GlContext* ctx = g_curCtx;
+    if (!ctx) {
+        for (auto& kv : g_contexts) {
+            if (kv.second && kv.second->vk.isInitialized()) {
+                ctx = kv.second;
+                break;
+            }
+        }
+    }
+    if (ctx && ctx->vk.isInitialized()) {
+        outW = ctx->vk.swapchainWidth();
+        outH = ctx->vk.swapchainHeight();
+        uint32_t m = ctx->vk.maxOffscreenDim();
+        outMaxDim = (m > 4096u) ? 4096u : m;
+    } else if (ctx) {
+        outW = (ctx->vpW > 0) ? (uint32_t)ctx->vpW : 0u;
+        outH = (ctx->vpH > 0) ? (uint32_t)ctx->vpH : 0u;
+    }
+}
+
+} // namespace ReEndoMovieBridge
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     (void)hinst; (void)reserved;

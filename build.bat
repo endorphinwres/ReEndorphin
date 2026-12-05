@@ -1,0 +1,66 @@
+@echo off
+setlocal enabledelayedexpansion
+
+set "ROOT=%~dp0"
+set "BUILD=%ROOT%build"
+set "VK_INC=%ROOT%third_party\vulkan\include"
+if defined VULKAN_SDK (
+    if exist "%VULKAN_SDK%\Include\vulkan\vulkan.h" set "VK_INC=%VULKAN_SDK%\Include"
+)
+
+:: Locate Visual Studio 32-bit (x86) developer environment via vswhere
+set "VCVARS="
+set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+if exist "%VSWHERE%" (
+    for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do (
+        if exist "%%i\VC\Auxiliary\Build\vcvars32.bat" set "VCVARS=%%i\VC\Auxiliary\Build\vcvars32.bat"
+    )
+)
+if not defined VCVARS (
+    echo [ERROR] Could not find Visual Studio with x86 C++ build tools.
+    echo Run this script from an x86 Native Tools Command Prompt or install MSVC x86 tools.
+    exit /b 1
+)
+
+call "%VCVARS%" >nul
+if errorlevel 1 exit /b 1
+
+if not exist "%BUILD%" mkdir "%BUILD%"
+
+echo [ReEndo] Building 32-bit opengl32.dll...
+cl /nologo /O2 /MT /EHsc /W3 /std:c++17 ^
+    /I"%VK_INC%" /I"%ROOT%src" ^
+    /Fo"%BUILD%\\" /Fe"%BUILD%\opengl32.dll" ^
+    "%ROOT%src\vk_backend.cpp" "%ROOT%src\gl_frontend.cpp" ^
+    /LD /link /DEF:"%ROOT%src\opengl32.def" user32.lib gdi32.lib
+if errorlevel 1 exit /b 1
+
+echo [ReEndo] Built: %BUILD%\opengl32.dll
+
+if /i "%~1"=="test" (
+    echo [ReEndo] Building and running verification tests...
+    cl /nologo /O2 /MT /EHsc /std:c++17 "%ROOT%tests\test_tree_opts.cpp" /Fo"%BUILD%\\" /Fe"%BUILD%\test_tree_opts.exe"
+    if errorlevel 1 exit /b 1
+    cl /nologo /O2 /MT "%ROOT%tests\test_large_scene.c" /Fo"%BUILD%\\" /Fe"%BUILD%\test_large_scene.exe" user32.lib gdi32.lib opengl32.lib
+    if errorlevel 1 exit /b 1
+    cl /nologo /O2 /MT "%ROOT%tests\test_fixes.c" /Fo"%BUILD%\\" /Fe"%BUILD%\test_fixes.exe" user32.lib gdi32.lib opengl32.lib
+    if errorlevel 1 exit /b 1
+    cl /nologo /O2 /MT "%ROOT%tests\test_endorphin_vk.c" /Fo"%BUILD%\\" /Fe"%BUILD%\test_endorphin_vk.exe" user32.lib gdi32.lib opengl32.lib glu32.lib
+    if errorlevel 1 exit /b 1
+    cl /nologo /O2 /MT "%ROOT%tests\bench_vram_dl.c" /Fo"%BUILD%\\" /Fe"%BUILD%\bench_vram_dl.exe" user32.lib gdi32.lib opengl32.lib
+    if errorlevel 1 exit /b 1
+    pushd "%BUILD%"
+    .\test_tree_opts.exe
+    if errorlevel 1 (popd & exit /b 1)
+    .\test_large_scene.exe
+    if errorlevel 1 (popd & exit /b 1)
+    .\test_fixes.exe
+    if errorlevel 1 (popd & exit /b 1)
+    .\test_endorphin_vk.exe
+    if errorlevel 1 (popd & exit /b 1)
+    .\bench_vram_dl.exe
+    if errorlevel 1 (popd & exit /b 1)
+    popd
+    echo [ReEndo] All tests passed!
+)
+endlocal

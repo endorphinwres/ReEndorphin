@@ -1,0 +1,18 @@
+# Build artifacts
+build/
+*.obj
+*.exp
+*.lib
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.log
+
+# Editor / IDE
+.vs/
+.vscode/
+*.user
+*.suo
+*.sln
+*.vcxproj*

@@ -27,6 +27,29 @@ Strictly gated by PE signature + prologue verification so hooks only activate on
 - **Prevents simulation thread priority starvation**: Stops `SetThreadPriority` from demoting foreground simulation ticker threads to `BELOW_NORMAL (-1)` and background simulation threads to `LOWEST (-2)`.
 - **Low-Fragmentation Heap (LFH)**: Enables Windows LFH on process heaps.
 
+### 3. Quality-of-Life: Multi-Level Undo/Redo & Clean Rolling Backups (`qol_hooks.h`)
+Fixes Endorphin's notoriously limited single-step undo and broken crash-time `.els_backup.ens` saves:
+- **True Multi-Level Undo / Redo (`Ctrl+Z` / `Ctrl+Y`, default 30 steps)**:
+  - Fixes Endorphin's built-in `UndoManager` coalesce-stuck-at-2 bug (`FUN_00666210`) that silently overwrote the top undo slot.
+  - Stops pure timeline scrubbing/seeking (`FUN_004f4810`–`004f4ab0`) from wiping the undo stack.
+  - Adds a transparent hybrid snapshot stack (`%TEMP%\ReEndo_Undo_<pid>\`) whenever scene-mutating edits (adding/deleting objects, viewport gizmo drags, poses, constraints) wipe Endorphin's native undo history — preserving your scene path, dirty flag, and full `Ctrl+Z` / `Ctrl+Y` menu & toolbar state.
+- **Clean Rolling Backups (`ReEndo_Backups\`)**:
+  - Endorphin only writes a backup *after* crashing (serializing corrupted mid-simulation state into `*.els_backup.ens`).
+  - ReEndo automatically saves **clean, hash-deduplicated `.els` backups** into `ReEndo_Backups\` next to your scene (or `%LOCALAPPDATA%\ReEndo\Backups\` for untitled scenes):
+    - **Pre-simulation** right before clicking Simulate (while the scene is still 100% clean)
+    - **Pre-save** before overwriting an existing `.els` file on disk
+    - **Periodic autosave** every 3 minutes while idle with unsaved changes
+  - Automatically prunes old backups beyond `ENDORPHIN_MAX_BACKUPS` (default 10 per scene).
+  - Patches Endorphin's built-in crash-save extension from `_backup.ens` to `_crash.els` and logs fatal crash addresses/stacks to `endorphin_crash.log`.
+
+### 4. Automatic Karma Physics Collision & Fast Large-Model Imports (`mesh_collision.h`, `mesh_fast_opt.h`)
+Gives imported `.obj` 3D models (`NMData::GraphicData` / `Geometry::MeshType`) fast loading, smooth viewport display, and real triangle-accurate static collision inside Endorphin's MathEngine Karma physics engine:
+- **Fast zero-allocation Wavefront `.obj` importer (`mesh_fast_opt.h`)**: Hooks `OBJIO::loadGeometryFromFile` (`0x005746E0`) and `OBJIO::parseObjStream` (`0x00573EB0`) to read `.obj` files in a single sequential pass with a locale-independent ASCII parser and exact-size single allocations (parsing a 28.2 MB / 575k-triangle `.obj` in ~235 ms instead of multi-second `std::stringstream` parsing).
+- **Direct-to-VRAM mesh display-list baking**: Hooks `Primitives::Mesh::draw` (`0x0053E2E0`) to stream triangles straight from `Geometry::MeshType` into GPU `DEVICE_LOCAL` VRAM in 12.5 MB chunks — bypassing millions of immediate-mode OpenGL calls and avoiding 32-bit VA spikes.
+- **Zero-copy Karma `McdTriangleList` integration**: Hooks `World::incarnate` (`0x00596f00`) and `MainPhysicsAdapter::shutdown` (`0x006488a0`) to inject a Karma `McdTriangleList` static collider for every imported `.obj` mesh in the scene (skipping meshes inside dynamic rigged `MetaBodyData` limbs).
+- **Compact cached BVH & branch-and-bound queries**: Uses a 52-byte `ColTriangle` layout, caches built BVHs across repeated simulations (0 ms rebuild when the mesh hasn't moved), performs near-child-first branch-and-bound sphere queries, applies quantized vertex welding & outward-normal/concave-edge conditioning, and adapts narrowphase triangle caps for ultra-dense meshes (`>50k` triangles).
+- **Materials & opt-out**: Automatically uses Endorphin's scene `"default"` friction material (matching native ground/boxes). Prefix a mesh name with `mat_<MaterialName>_` (e.g. `mat_Wood_Table`) to bind any scene material, or `nocol_` (e.g. `nocol_Crowd`) to skip collision on decorative background meshes.
+
 ---
 
 ## Installation
@@ -61,17 +84,28 @@ build.bat test
 
 | Variable | Effect |
 |---|---|
-| `ENDORPHIN_NO_OPTS=1` | Disables in-memory `endorphin.exe` runtime hooks (Vulkan viewport only). |
+| `ENDORPHIN_NO_OPTS=1` | Disables performance hooks (Vulkan viewport + QoL still active). |
+| `ENDORPHIN_NO_QOL=1` | Disables multi-level Undo/Redo, rolling backups, and crash logger. |
+| `ENDORPHIN_NO_MESH_COLLISION=1` | Disables automatic Karma `McdTriangleList` collision on imported `.obj` models. |
+| `ENDORPHIN_NO_FAST_MESH=1` | Disables fast `.obj` parsing and direct-to-VRAM `Primitives::Mesh::draw` baking. |
+| `ENDORPHIN_NO_CUSTOM_SPLASH=1` | Disables the custom ReEndorphin Getting Started dialog override. |
+| `ENDORPHIN_UNDO_LEVELS` | Max snapshot Undo levels (default `30`, range `1`–`200`). |
+| `ENDORPHIN_AUTOSAVE_SEC` | Clean idle autosave interval in seconds (default `180`, `0` disables). |
+| `ENDORPHIN_MAX_BACKUPS` | Rolling clean `.els` backups kept per scene (default `10`, `0` disables). |
 | `ENDORPHIN_PROFILE=1` | Enables the read-only sampling profiler (`endorphin_profile.log` next to `opengl32.dll`). |
 | `VK_LOADER_LAYERS_DISABLE` | Defaults to `~implicit~` if unset to avoid slow/broken overlay layers. |
 
-Diagnostic counters are written next to `opengl32.dll` as `endorphin_vk_diag.log` and `endorphin_opts_diag.log`.
+Diagnostic counters are written next to `opengl32.dll` as `endorphin_vk_diag.log`, `endorphin_opts_diag.log`, and (if a fatal crash occurs) `endorphin_crash.log`.
 
 ---
 
 ## Repository Layout
 
 ```text
+├── assets/
+│   ├── ReEndo_GettingStarted.html # Custom runtime Getting Started dialog HTML
+│   ├── ReEndo_Logo.png            # ReEndorphin logo asset
+│   └── ReEndo.ico                 # Multi-resolution 32-bit RGBA window/taskbar icon
 ├── build.bat                 # MSVC x86 build & test script
 ├── shaders/
 │   ├── viewport.vert         # GLSL 450 vertex shader
@@ -80,6 +114,10 @@ Diagnostic counters are written next to `opengl32.dll` as `endorphin_vk_diag.log
 │   ├── gl_frontend.cpp       # OpenGL 1.1 + GL_ARB_imaging + WGL frontend & display-list baker
 │   ├── vk_backend.h/.cpp     # Native Vulkan 1.1+ backend (VRAM slabs, batched uploads, mid-frame flush)
 │   ├── runtime_opts.h        # Endorphin 2.7.1.7332 in-memory performance hooks
+│   ├── qol_hooks.h           # Multi-level Undo/Redo, clean rolling backups & crash logger
+│   ├── mesh_collision.h      # BVH-backed Karma McdTriangleList collision for imported 3D models
+│   ├── mesh_fast_opt.h       # Fast Wavefront .obj importer & direct-to-VRAM Mesh::draw hook
+│   ├── getting_started_hook.h # Runtime Getting Started dialog HTML/logo/link override
 │   ├── profiler.h            # Opt-in read-only sampling profiler
 │   ├── opengl32.def          # 123 Win32 OpenGL/WGL exports
 │   └── viewport_*_spv.h      # Precompiled SPIR-V shader bytecode headers
@@ -88,6 +126,9 @@ Diagnostic counters are written next to `opengl32.dll` as `endorphin_vk_diag.log
 │   ├── test_fixes.c          # Nested display lists & 3,000-draw UBO deduplication
 │   ├── test_large_scene.c    # 600k-vert VRAM baking, mid-frame flush, VRAM reuse, AABB picking
 │   ├── test_tree_opts.cpp    # Win32 SysTreeView32 O(1)/O(N) lookup & prune verification
+│   ├── test_qol.cpp          # Multi-level Undo/Redo, rolling backups & pruning verification
+│   ├── test_mesh_collision.cpp # 20k-triangle BVH exactness, ABI & speed benchmark
+│   ├── test_fast_obj.cpp       # Fast Wavefront .obj parser correctness & throughput benchmark
 │   └── bench_vram_dl.c       # 700k verts/frame VRAM display-list benchmark
 └── third_party/vulkan/       # Khronos Vulkan C headers (Apache-2.0)
 ```

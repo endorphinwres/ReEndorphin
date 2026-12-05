@@ -10,6 +10,10 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "qol_hooks.h"
+#include "mesh_collision.h"
+#include "mesh_fast_opt.h"
+#include "getting_started_hook.h"
 
 namespace EndorphinOpts {
 
@@ -31,6 +35,7 @@ struct OptStats {
 };
 
 static OptStats g_stats;
+static HMODULE  g_selfDll = nullptr;
 
 // ---- Endorphin 2.7.1.7332 (PE TimeDateStamp 0x475FEDD8) verified addresses ----
 static constexpr uintptr_t kExeExpectedBase   = 0x00400000;
@@ -371,66 +376,76 @@ static bool verifyEndorphin271Binary() {
 }
 
 static void install() {
-    if (GetEnvironmentVariableA("ENDORPHIN_NO_OPTS", nullptr, 0) > 0) {
-        return;
-    }
-
     enableProcessLfh();
 
     if (!verifyEndorphin271Binary()) {
         return;
     }
 
-    g_stats.active = true;
+    if (GetEnvironmentVariableA("ENDORPHIN_NO_OPTS", nullptr, 0) == 0) {
+        g_stats.active = true;
 
-    // 1. Skip dead 2007 port-80 update check (FUN_00461c70: 6A FF 68 6B 07 88 00)
-    static const uint8_t kSigUpdate[7] = { 0x6A, 0xFF, 0x68, 0x6B, 0x07, 0x88, 0x00 };
-    if (matchBytes(kAddrUpdateCheck, kSigUpdate, sizeof(kSigUpdate))) {
-        g_stats.updateHooked = writeJumpDetour(kAddrUpdateCheck, reinterpret_cast<void*>(&hook_UpdateCheck), 7, nullptr);
-    }
-
-    // 2. TreeCtrl O(N^2) -> O(N) & WM_SETREDRAW hooks (install all 5 atomically only if all signatures match)
-    static const uint8_t kSigFindChild[7]    = { 0x6A, 0xFF, 0x68, 0xEA, 0xF7, 0x87, 0x00 };
-    static const uint8_t kSigPrune[7]        = { 0x6A, 0xFF, 0x68, 0x1A, 0xF8, 0x87, 0x00 };
-    static const uint8_t kSigFindOrInsert[7] = { 0x6A, 0xFF, 0x68, 0xF9, 0x56, 0x8B, 0x00 };
-    static const uint8_t kSigRefreshAll[8]   = { 0x56, 0x8B, 0xF1, 0xE8, 0x88, 0xE0, 0xFF, 0xFF };
-    static const uint8_t kSigRefreshSub[5]   = { 0x8B, 0x44, 0x24, 0x08, 0x56 };
-
-    if (matchBytes(kAddrTreeFindChild, kSigFindChild, sizeof(kSigFindChild)) &&
-        matchBytes(kAddrTreePrune, kSigPrune, sizeof(kSigPrune)) &&
-        matchBytes(kAddrTreeFindOrInsert, kSigFindOrInsert, sizeof(kSigFindOrInsert)) &&
-        matchBytes(kAddrTreeRefreshAll, kSigRefreshAll, sizeof(kSigRefreshAll)) &&
-        matchBytes(kAddrTreeRefreshSub, kSigRefreshSub, sizeof(kSigRefreshSub))) {
-        void* trampInsert = nullptr;
-        void* trampSub    = nullptr;
-        bool ok1 = writeJumpDetour(kAddrTreeFindOrInsert, reinterpret_cast<void*>(&hook_TreeFindOrInsert), 7, &trampInsert);
-        bool ok2 = writeJumpDetour(kAddrTreeRefreshSub, reinterpret_cast<void*>(&hook_TreeRefreshSub), 5, &trampSub);
-        g_origTreeFindOrInsert = reinterpret_cast<FnTreeFindOrInsert>(trampInsert);
-        g_origTreeRefreshSub   = reinterpret_cast<FnTreeRefreshSub>(trampSub);
-        if (ok1 && ok2) {
-            bool ok3 = writeJumpDetour(kAddrTreeFindChild, reinterpret_cast<void*>(&hook_TreeFindChild), 7, nullptr);
-            bool ok4 = writeJumpDetour(kAddrTreePrune, reinterpret_cast<void*>(&hook_TreePrune), 7, nullptr);
-            bool ok5 = writeJumpDetour(kAddrTreeRefreshAll, reinterpret_cast<void*>(&hook_TreeRefreshAll), 8, nullptr);
-            g_stats.treeHooksActive = (ok3 && ok4 && ok5);
+        // 1. Skip dead 2007 port-80 update check (FUN_00461c70: 6A FF 68 6B 07 88 00)
+        static const uint8_t kSigUpdate[7] = { 0x6A, 0xFF, 0x68, 0x6B, 0x07, 0x88, 0x00 };
+        if (matchBytes(kAddrUpdateCheck, kSigUpdate, sizeof(kSigUpdate))) {
+            g_stats.updateHooked = writeJumpDetour(kAddrUpdateCheck, reinterpret_cast<void*>(&hook_UpdateCheck), 7, nullptr);
         }
-    }
 
-    // 3. IAT hook on kernel32!SetThreadPriority (0x00924288) to stop prio -1/-2 demotion of sim threads
-    HMODULE k32 = GetModuleHandleA("kernel32.dll");
-    FARPROC realSetPrio = k32 ? GetProcAddress(k32, "SetThreadPriority") : nullptr;
-    if (realSetPrio) {
-        auto* iatSlot = reinterpret_cast<void**>(kIatSetThreadPriority);
-        if (*iatSlot == reinterpret_cast<void*>(realSetPrio)) {
-            DWORD oldProt = 0;
-            if (VirtualProtect(iatSlot, sizeof(void*), PAGE_READWRITE, &oldProt)) {
-                g_origSetThreadPriority = reinterpret_cast<FnSetThreadPriority>(*iatSlot);
-                *iatSlot = reinterpret_cast<void*>(&hook_SetThreadPriority);
-                DWORD dummy = 0;
-                VirtualProtect(iatSlot, sizeof(void*), oldProt, &dummy);
-                g_stats.prioHooked = true;
+        // 2. TreeCtrl O(N^2) -> O(N) & WM_SETREDRAW hooks (install all 5 atomically only if all signatures match)
+        static const uint8_t kSigFindChild[7]    = { 0x6A, 0xFF, 0x68, 0xEA, 0xF7, 0x87, 0x00 };
+        static const uint8_t kSigPrune[7]        = { 0x6A, 0xFF, 0x68, 0x1A, 0xF8, 0x87, 0x00 };
+        static const uint8_t kSigFindOrInsert[7] = { 0x6A, 0xFF, 0x68, 0xF9, 0x56, 0x8B, 0x00 };
+        static const uint8_t kSigRefreshAll[8]   = { 0x56, 0x8B, 0xF1, 0xE8, 0x88, 0xE0, 0xFF, 0xFF };
+        static const uint8_t kSigRefreshSub[5]   = { 0x8B, 0x44, 0x24, 0x08, 0x56 };
+
+        if (matchBytes(kAddrTreeFindChild, kSigFindChild, sizeof(kSigFindChild)) &&
+            matchBytes(kAddrTreePrune, kSigPrune, sizeof(kSigPrune)) &&
+            matchBytes(kAddrTreeFindOrInsert, kSigFindOrInsert, sizeof(kSigFindOrInsert)) &&
+            matchBytes(kAddrTreeRefreshAll, kSigRefreshAll, sizeof(kSigRefreshAll)) &&
+            matchBytes(kAddrTreeRefreshSub, kSigRefreshSub, sizeof(kSigRefreshSub))) {
+            void* trampInsert = nullptr;
+            void* trampSub    = nullptr;
+            bool ok1 = writeJumpDetour(kAddrTreeFindOrInsert, reinterpret_cast<void*>(&hook_TreeFindOrInsert), 7, &trampInsert);
+            bool ok2 = writeJumpDetour(kAddrTreeRefreshSub, reinterpret_cast<void*>(&hook_TreeRefreshSub), 5, &trampSub);
+            g_origTreeFindOrInsert = reinterpret_cast<FnTreeFindOrInsert>(trampInsert);
+            g_origTreeRefreshSub   = reinterpret_cast<FnTreeRefreshSub>(trampSub);
+            if (ok1 && ok2) {
+                bool ok3 = writeJumpDetour(kAddrTreeFindChild, reinterpret_cast<void*>(&hook_TreeFindChild), 7, nullptr);
+                bool ok4 = writeJumpDetour(kAddrTreePrune, reinterpret_cast<void*>(&hook_TreePrune), 7, nullptr);
+                bool ok5 = writeJumpDetour(kAddrTreeRefreshAll, reinterpret_cast<void*>(&hook_TreeRefreshAll), 8, nullptr);
+                g_stats.treeHooksActive = (ok3 && ok4 && ok5);
+            }
+        }
+
+        // 3. IAT hook on kernel32!SetThreadPriority (0x00924288) to stop prio -1/-2 demotion of sim threads
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        FARPROC realSetPrio = k32 ? GetProcAddress(k32, "SetThreadPriority") : nullptr;
+        if (realSetPrio) {
+            auto* iatSlot = reinterpret_cast<void**>(kIatSetThreadPriority);
+            if (*iatSlot == reinterpret_cast<void*>(realSetPrio)) {
+                DWORD oldProt = 0;
+                if (VirtualProtect(iatSlot, sizeof(void*), PAGE_READWRITE, &oldProt)) {
+                    g_origSetThreadPriority = reinterpret_cast<FnSetThreadPriority>(*iatSlot);
+                    *iatSlot = reinterpret_cast<void*>(&hook_SetThreadPriority);
+                    DWORD dummy = 0;
+                    VirtualProtect(iatSlot, sizeof(void*), oldProt, &dummy);
+                    g_stats.prioHooked = true;
+                }
             }
         }
     }
+
+    // 4. Quality-of-Life hooks: multi-level Undo/Redo, clean rolling backups, crash diagnostics
+    EndorphinQoL::install(g_selfDll, matchBytes, writeJumpDetour);
+
+    // 5. Karma McdTriangleList static collision for imported 3D models (GraphicData MeshType)
+    EndorphinMeshCol::install(matchBytes, writeJumpDetour);
+
+    // 6. Fast native OBJ importer + direct Vulkan Mesh::draw VRAM baker (50-100x faster on 500k+ tri models)
+    EndorphinMeshFast::install(matchBytes, writeJumpDetour);
+
+    // 7. Custom ReEndorphin Getting Started dialog (runtime HTML + external default-browser links)
+    EndorphinSplash::install(g_selfDll);
 }
 
 static inline void formatDiagSummary(char* buf, size_t cap) {
@@ -457,6 +472,7 @@ static inline void formatDiagSummary(char* buf, size_t cap) {
 static WCHAR g_diagPath[MAX_PATH * 2] = {};
 
 static void initDiagPath(HMODULE selfDll) {
+    g_selfDll = selfDll;
     WCHAR path[MAX_PATH * 2] = {};
     DWORD len = GetModuleFileNameW(selfDll, path, MAX_PATH * 2);
     if (len > 0 && len < MAX_PATH * 2 - 40) {
@@ -467,13 +483,31 @@ static void initDiagPath(HMODULE selfDll) {
     }
 }
 
+static void shutdown(bool processTerminating) {
+    EndorphinSplash::shutdown(processTerminating);
+    EndorphinMeshCol::shutdown(processTerminating);
+    EndorphinQoL::shutdown(processTerminating);
+}
+
 static void flushDiagLog() {
-    if (!g_stats.active || !g_diagPath[0]) return;
+    if ((!g_stats.active && !EndorphinQoL::g_stats.active && !EndorphinMeshCol::g_stats.active) || !g_diagPath[0]) return;
     FILE* fp = nullptr;
     if (_wfopen_s(&fp, g_diagPath, L"w") != 0 || !fp) return;
     char buf[512];
     formatDiagSummary(buf, sizeof(buf));
     fprintf(fp, "%s\n", buf);
+    char qolBuf[512];
+    EndorphinQoL::formatDiagSummary(qolBuf, sizeof(qolBuf));
+    fprintf(fp, "%s\n", qolBuf);
+    char meshBuf[512];
+    EndorphinMeshCol::formatDiagSummary(meshBuf, sizeof(meshBuf));
+    fprintf(fp, "%s\n", meshBuf);
+    char fastBuf[512];
+    EndorphinMeshFast::formatDiagSummary(fastBuf, sizeof(fastBuf));
+    fprintf(fp, "%s\n", fastBuf);
+    char splashBuf[256];
+    EndorphinSplash::formatDiagSummary(splashBuf, sizeof(splashBuf));
+    fprintf(fp, "%s\n", splashBuf);
     fclose(fp);
 }
 

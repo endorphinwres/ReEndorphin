@@ -1,0 +1,275 @@
+#pragma once
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <objbase.h>
+#include <shellapi.h>
+#include <exdisp.h>
+#include <oleauto.h>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+namespace EndorphinSplash {
+
+struct SplashStats {
+    bool active = false;
+    bool htmlFound = false;
+    bool iconLoaded = false;
+    volatile LONG dialogsCustomized = 0;
+    volatile LONG externalLinksOpened = 0;
+    volatile LONG windowsIconApplied = 0;
+};
+
+static SplashStats g_stats;
+
+// Verified Endorphin 2.7.1.7332 GettingStartedDialog vtable slots (vtable base = 0x0092D5C4)
+static constexpr uintptr_t kVtblSlotOnInitDialog     = 0x0092D714; // GettingStartedDialog::OnInitDialog (0x0041B210)
+static constexpr uintptr_t kVtblSlotOnBeforeNavigate = 0x0092D72C; // CDHtmlDialog::OnBeforeNavigate     (0x006A6268)
+static constexpr uintptr_t kAddrOrigOnInitDialog     = 0x0041B210;
+static constexpr uintptr_t kAddrOrigOnBeforeNavigate = 0x006A6268;
+
+// Verified MFC 8.0 CWnd / CDHtmlDialog offsets (from MFC80.DLL ord 604 / 4579)
+static constexpr size_t kOffWndHwnd     = 0x20; // HWND CWnd::m_hWnd
+static constexpr size_t kOffCurrentUrl  = 0x7C; // CString CDHtmlDialog::m_strCurrentUrl
+static constexpr size_t kOffHtmlResStr  = 0x80; // LPCTSTR CDHtmlDialog::m_szHtmlResID
+static constexpr size_t kOffHtmlResId   = 0x84; // UINT CDHtmlDialog::m_nHtmlResID (0x9E = #158)
+static constexpr size_t kOffBrowserApp  = 0x88; // CComPtr<IWebBrowser2> CDHtmlDialog::m_pBrowserApp
+
+typedef int  (__fastcall *FnOnInitDialog)(void* dlg, void* edx);
+typedef void (__fastcall *FnOnBeforeNavigate)(void* dlg, void* edx, void* pDisp, const char* szUrl);
+
+static FnOnInitDialog     g_origOnInitDialog     = nullptr;
+static FnOnBeforeNavigate g_origOnBeforeNavigate = nullptr;
+static std::wstring       g_htmlFileUrl;
+static HICON              g_hIconSmall           = nullptr;
+static HICON              g_hIconBig             = nullptr;
+static bool               g_localPageNavigated   = false;
+
+static bool buildSiblingPath(HMODULE selfDll, const WCHAR* fileName, WCHAR* outPath, size_t outCap) {
+    if (!outPath || outCap < 64) return false;
+    outPath[0] = L'\0';
+    DWORD len = GetModuleFileNameW(selfDll, outPath, static_cast<DWORD>(outCap));
+    if (len == 0 || len + wcslen(fileName) + 2 >= outCap) return false;
+
+    WCHAR* slash = outPath;
+    for (WCHAR* p = outPath; *p; ++p) {
+        if (*p == L'\\' || *p == L'/') slash = p;
+    }
+    wcscpy_s(slash + 1, outCap - static_cast<size_t>((slash + 1) - outPath), fileName);
+
+    DWORD attr = GetFileAttributesW(outPath);
+    return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0);
+}
+
+static bool buildLocalFileUrl(HMODULE selfDll, std::wstring& outUrl) {
+    outUrl.clear();
+    WCHAR htmlPath[MAX_PATH * 2] = {};
+    if (!buildSiblingPath(selfDll, L"ReEndo_GettingStarted.html", htmlPath, MAX_PATH * 2)) {
+        return false;
+    }
+
+    // Encode local Windows path as file:///C:/... with spaces & '#' percent-encoded
+    std::wstring url = L"file:///";
+    for (const WCHAR* p = htmlPath; *p; ++p) {
+        if (*p == L'\\')      url += L'/';
+        else if (*p == L' ')  url += L"%20";
+        else if (*p == L'#')  url += L"%23";
+        else                  url += *p;
+    }
+    outUrl = url;
+    return true;
+}
+
+static void loadAppIcons(HMODULE selfDll) {
+    WCHAR icoPath[MAX_PATH * 2] = {};
+    if (!buildSiblingPath(selfDll, L"ReEndo.ico", icoPath, MAX_PATH * 2)) {
+        if (!buildSiblingPath(selfDll, L"endorphin.ico", icoPath, MAX_PATH * 2)) {
+            return;
+        }
+    }
+
+    int smX = GetSystemMetrics(SM_CXSMICON); if (smX <= 0) smX = 16;
+    int smY = GetSystemMetrics(SM_CYSMICON); if (smY <= 0) smY = 16;
+    int lgX = GetSystemMetrics(SM_CXICON);   if (lgX <= 0) lgX = 32;
+    int lgY = GetSystemMetrics(SM_CYICON);   if (lgY <= 0) lgY = 32;
+
+    g_hIconSmall = reinterpret_cast<HICON>(LoadImageW(nullptr, icoPath, IMAGE_ICON, smX, smY, LR_LOADFROMFILE));
+    g_hIconBig   = reinterpret_cast<HICON>(LoadImageW(nullptr, icoPath, IMAGE_ICON, lgX, lgY, LR_LOADFROMFILE));
+    if (!g_hIconSmall && g_hIconBig) g_hIconSmall = g_hIconBig;
+    if (!g_hIconBig && g_hIconSmall) g_hIconBig   = g_hIconSmall;
+    g_stats.iconLoaded = (g_hIconSmall != nullptr || g_hIconBig != nullptr);
+}
+
+static void applyAppIconToWindow(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd) || (!g_hIconSmall && !g_hIconBig)) return;
+    if (g_hIconSmall) {
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(g_hIconSmall));
+        SetClassLongPtrW(hwnd, GCLP_HICONSM, reinterpret_cast<LONG_PTR>(g_hIconSmall));
+    }
+    if (g_hIconBig) {
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(g_hIconBig));
+        SetClassLongPtrW(hwnd, GCLP_HICON, reinterpret_cast<LONG_PTR>(g_hIconBig));
+    }
+    InterlockedIncrement(&g_stats.windowsIconApplied);
+}
+
+static void applyAppIconToRootOf(HWND childOrTop) {
+    if (!childOrTop || (!g_hIconSmall && !g_hIconBig)) return;
+    HWND root = GetAncestor(childOrTop, GA_ROOT);
+    if (root) {
+        applyAppIconToWindow(root);
+        HWND owner = GetWindow(root, GW_OWNER);
+        if (owner) applyAppIconToWindow(owner);
+    }
+}
+
+static bool navigateBrowserToLocalHtml(void* dlg) {
+    if (!dlg || g_htmlFileUrl.empty()) return false;
+    auto* browser = *reinterpret_cast<IWebBrowser2* const*>(reinterpret_cast<const uint8_t*>(dlg) + kOffBrowserApp);
+    if (!browser) return false;
+
+    BSTR bstrUrl = SysAllocString(g_htmlFileUrl.c_str());
+    if (!bstrUrl) return false;
+
+    VARIANT vFlags, vEmpty;
+    VariantInit(&vFlags);
+    VariantInit(&vEmpty);
+    vFlags.vt = VT_I4;
+    vFlags.lVal = 0x02; // navNoHistory only (avoid cache-busting flags that stall local PNG loads in MSHTML)
+
+    HRESULT hr = browser->Navigate(bstrUrl, &vFlags, &vEmpty, &vEmpty, &vEmpty);
+    SysFreeString(bstrUrl);
+    return SUCCEEDED(hr);
+}
+
+static bool isExternalHttpUrl(const char* url) {
+    if (!url) return false;
+    const char* host = nullptr;
+    if (_strnicmp(url, "http://", 7) == 0) host = url + 7;
+    else if (_strnicmp(url, "https://", 8) == 0) host = url + 8;
+    else return false;
+    // Require a real non-empty hostname (rejects IE's synthetic "http:///" from Navigate(""))
+    unsigned char ch = static_cast<unsigned char>(*host);
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9');
+}
+
+static int __fastcall hook_GettingStartedOnInitDialog(void* dlg, void* /*edx*/) {
+    void* savedUrlPtr = nullptr;
+    bool suppressedInitNav = false;
+    if (dlg && !g_htmlFileUrl.empty()) {
+        // Suppress all three CDHtmlDialog::OnInitDialog auto-nav paths (m_nHtmlResID, m_szHtmlResID, m_strCurrentUrl)
+        // so the stock #158 page never flashes AND empty CString m_strCurrentUrl never triggers Navigate("") -> "http:///"!
+        uint8_t* d = reinterpret_cast<uint8_t*>(dlg);
+        *reinterpret_cast<uint32_t*>(d + kOffHtmlResId) = 0;
+        *reinterpret_cast<void**>(d + kOffHtmlResStr)   = nullptr;
+        savedUrlPtr = *reinterpret_cast<void**>(d + kOffCurrentUrl);
+        *reinterpret_cast<void**>(d + kOffCurrentUrl)   = nullptr;
+        suppressedInitNav = true;
+        g_localPageNavigated = false;
+    }
+
+    int res = g_origOnInitDialog ? g_origOnInitDialog(dlg, nullptr) : 1;
+
+    if (dlg) {
+        if (suppressedInitNav) {
+            *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(dlg) + kOffCurrentUrl) = savedUrlPtr;
+        }
+        HWND dlgHwnd = *reinterpret_cast<HWND const*>(reinterpret_cast<const uint8_t*>(dlg) + kOffWndHwnd);
+        if (dlgHwnd) {
+            applyAppIconToWindow(dlgHwnd);
+            HWND owner = GetWindow(dlgHwnd, GW_OWNER);
+            if (owner) applyAppIconToWindow(owner);
+            HWND parent = GetParent(dlgHwnd);
+            if (parent) applyAppIconToRootOf(parent);
+        }
+        if (!g_htmlFileUrl.empty() && navigateBrowserToLocalHtml(dlg)) {
+            InterlockedIncrement(&g_stats.dialogsCustomized);
+        }
+    }
+    return res;
+}
+
+static void __fastcall hook_GettingStartedOnBeforeNavigate(void* dlg, void* /*edx*/, void* pDisp, const char* szUrl) {
+    if (g_origOnBeforeNavigate) {
+        g_origOnBeforeNavigate(dlg, nullptr, pDisp, szUrl);
+    }
+
+    if (szUrl && _strnicmp(szUrl, "file://", 7) == 0) {
+        g_localPageNavigated = true;
+        return;
+    }
+
+    if (dlg && g_localPageNavigated && isExternalHttpUrl(szUrl)) {
+        // Open user-clicked external links in the real default browser instead of legacy MSHTML
+        ShellExecuteA(nullptr, "open", szUrl, nullptr, nullptr, SW_SHOWNORMAL);
+        InterlockedIncrement(&g_stats.externalLinksOpened);
+
+        // Keep the Getting Started dialog parked on our local ReEndorphin page
+        auto* browser = *reinterpret_cast<IWebBrowser2* const*>(reinterpret_cast<const uint8_t*>(dlg) + kOffBrowserApp);
+        if (browser) {
+            browser->Stop();
+        }
+        navigateBrowserToLocalHtml(dlg);
+    }
+}
+
+static void install(HMODULE selfDll) {
+    if (GetEnvironmentVariableA("ENDORPHIN_NO_CUSTOM_SPLASH", nullptr, 0) > 0) {
+        return;
+    }
+
+    loadAppIcons(selfDll);
+    g_stats.htmlFound = buildLocalFileUrl(selfDll, g_htmlFileUrl);
+    if (!g_stats.htmlFound && !g_stats.iconLoaded) {
+        return;
+    }
+
+    auto* slotInit = reinterpret_cast<uintptr_t*>(kVtblSlotOnInitDialog);
+    auto* slotNav  = reinterpret_cast<uintptr_t*>(kVtblSlotOnBeforeNavigate);
+    if (*slotInit != kAddrOrigOnInitDialog || *slotNav != kAddrOrigOnBeforeNavigate) {
+        return;
+    }
+
+    DWORD oldProt1 = 0, oldProt2 = 0, dummy = 0;
+    if (VirtualProtect(slotInit, sizeof(uintptr_t), PAGE_READWRITE, &oldProt1)) {
+        g_origOnInitDialog = reinterpret_cast<FnOnInitDialog>(*slotInit);
+        *slotInit = reinterpret_cast<uintptr_t>(&hook_GettingStartedOnInitDialog);
+        VirtualProtect(slotInit, sizeof(uintptr_t), oldProt1, &dummy);
+
+        if (g_stats.htmlFound && VirtualProtect(slotNav, sizeof(uintptr_t), PAGE_READWRITE, &oldProt2)) {
+            g_origOnBeforeNavigate = reinterpret_cast<FnOnBeforeNavigate>(*slotNav);
+            *slotNav = reinterpret_cast<uintptr_t>(&hook_GettingStartedOnBeforeNavigate);
+            VirtualProtect(slotNav, sizeof(uintptr_t), oldProt2, &dummy);
+        }
+        g_stats.active = true;
+    }
+}
+
+static void shutdown(bool processTerminating) {
+    if (!processTerminating) {
+        if (g_hIconBig && g_hIconBig != g_hIconSmall) {
+            DestroyIcon(g_hIconBig);
+        }
+        if (g_hIconSmall) {
+            DestroyIcon(g_hIconSmall);
+        }
+        g_hIconBig = nullptr;
+        g_hIconSmall = nullptr;
+    }
+}
+
+static inline void formatDiagSummary(char* buf, size_t cap) {
+    snprintf(buf, cap,
+             "splashActive=%d htmlFound=%d iconLoaded=%d customized=%ld extLinks=%ld winIcons=%ld",
+             g_stats.active ? 1 : 0,
+             g_stats.htmlFound ? 1 : 0,
+             g_stats.iconLoaded ? 1 : 0,
+             g_stats.dialogsCustomized,
+             g_stats.externalLinksOpened,
+             g_stats.windowsIconApplied);
+}
+
+} // namespace EndorphinSplash

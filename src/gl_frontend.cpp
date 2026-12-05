@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <vector>
+#include <deque>
 #include <unordered_map>
 #include <string>
 #include <algorithm>
@@ -158,11 +159,13 @@ enum class DLCmdType : uint8_t {
     PushName, PopName, CallList, EdgeFlag, FontGlyph
 };
 
+// Compact 24-byte display list command (was 76 bytes!) so 500k+ triangle .obj models never OOM 32-bit VA space.
+// LoadMatrix / MultMatrix store their 16 floats in DisplayListObj::matrices[u0].
 struct DLCmd {
     DLCmdType type;
     uint32_t u0 = 0;
     uint32_t u1 = 0;
-    float f[16] = {};
+    float f[4] = {};
 };
 
 struct FontGlyphInfo {
@@ -199,7 +202,8 @@ struct DisplayListObj {
     Mat4 netMatrix = Mat4::identity();
     FontGlyphInfo glyph;
     std::vector<BakedSubDraw> bakedDraws;
-    std::vector<DLCmd> cmds;
+    std::deque<DLCmd> cmds;      // Chunked storage: zero huge contiguous reallocations in 32-bit VA space
+    std::vector<Mat4> matrices;  // Side storage for LoadMatrix / MultMatrix commands (indexed by cmd.u0)
 };
 
 // ============================================================================
@@ -503,6 +507,7 @@ struct GlContext {
         HWND w = hdc ? WindowFromDC(hdc) : nullptr;
         if (w) {
             hwnd = w;
+            EndorphinSplash::applyAppIconToRootOf(w);
             vk.init(w);
             if (!vpExplicit && vk.isInitialized()) {
                 vpX = 0; vpY = 0;
@@ -1005,6 +1010,17 @@ struct ScopedLock {
 
 static inline bool isRecording() { return g_curCtx && g_curCtx->compilingList != 0; }
 static inline bool shouldExec() { return g_curCtx && (g_curCtx->compilingList == 0 || g_curCtx->compileMode == GL_COMPILE_AND_EXECUTE); }
+static inline void recMatrixCmd(DLCmdType type, const GLfloat* m) {
+    if (g_curCtx && g_curCtx->compilingList != 0 && m) {
+        auto& obj = g_curCtx->lists[g_curCtx->compilingList];
+        Mat4 mat;
+        memcpy(mat.m, m, 64);
+        uint32_t idx = static_cast<uint32_t>(obj.matrices.size());
+        obj.matrices.push_back(mat);
+        obj.cmds.push_back({type, idx, 0});
+    }
+}
+
 static inline void recCmd(const DLCmd& c) {
     if (g_curCtx && g_curCtx->compilingList != 0) {
         g_curCtx->lists[g_curCtx->compilingList].cmds.push_back(c);
@@ -1263,37 +1279,92 @@ void GlContext::bakeDisplayList(DisplayListObj& obj) {
     };
     std::vector<BakeAttribFrame> attrStack;
 
-    struct PendingSub {
-        uint8_t topo;
-        float lineWidth;
-        bool useCallerColor;
-        int8_t cullEnable;
-        int8_t cullMode;
-        int8_t polyMode;
-        int8_t frontFace;
-        int8_t lighting;
-        std::vector<VkVert> verts;
+    // Stream baked geometry into VRAM in <= 262,140-vertex chunks (~12.5 MB each, multiple of 6)
+    // so ultra-dense meshes (500k+ tris) never allocate a giant contiguous 150 MB CPU vector in 32-bit VA!
+    constexpr uint32_t kMaxBakeChunk = (262144u / 6u) * 6u;
+    struct StreamState {
+        bool valid = false;
+        uint8_t topo = 0;
+        float lineWidth = -1.0f;
+        bool useCallerColor = true;
+        int8_t cullEnable = -1;
+        int8_t cullMode = -1;
+        int8_t polyMode = -1;
+        int8_t frontFace = -1;
+        int8_t lighting = -1;
+    } curStream;
+    std::vector<VkVert> chunkVerts;
+    std::vector<BakedSubDraw> baked;
+    bool uploadFailed = false;
+
+    auto flushChunkToVram = [&]() {
+        if (chunkVerts.empty() || uploadFailed) {
+            chunkVerts.clear();
+            return;
+        }
+        size_t total = chunkVerts.size();
+        size_t off = 0;
+        while (off < total) {
+            uint32_t chunk = (uint32_t)std::min<size_t>(total - off, kMaxBakeChunk);
+            StaticVramSlice slice = {};
+            if (!vk.uploadStaticVerts(chunkVerts.data() + off, chunk, slice)) {
+                uploadFailed = true;
+                break;
+            }
+            BakedSubDraw b;
+            b.slice = slice;
+            b.topo = curStream.topo;
+            b.lineWidth = curStream.lineWidth;
+            b.useCallerColor = curStream.useCallerColor;
+            b.cullEnableOverride = curStream.cullEnable;
+            b.cullModeOverride = curStream.cullMode;
+            b.polyModeOverride = curStream.polyMode;
+            b.frontFaceOverride = curStream.frontFace;
+            b.lightingOverride = curStream.lighting;
+            if (chunk > 20000u) {
+                b.pickIsAABB = true;
+                buildAABBTriangles(chunkVerts.data() + off, chunk, b.pickPos);
+            } else {
+                b.pickIsAABB = false;
+                b.pickPos.resize((size_t)chunk * 3);
+                for (uint32_t i = 0; i < chunk; ++i) {
+                    const VkVert& vt = chunkVerts[off + i];
+                    b.pickPos[i * 3 + 0] = vt.pos[0];
+                    b.pickPos[i * 3 + 1] = vt.pos[1];
+                    b.pickPos[i * 3 + 2] = vt.pos[2];
+                }
+            }
+            baked.push_back(std::move(b));
+            off += chunk;
+        }
+        chunkVerts.clear();
     };
-    std::vector<PendingSub> subs;
+
     std::vector<VkVert> pVerts;
     GLenum bMode = GL_TRIANGLES;
 
     auto emitLocal = [&](uint8_t topo, const VkVert* vs, size_t cnt) {
-        if (cnt == 0) return;
+        if (cnt == 0 || uploadFailed) return;
         bool useCaller = !hasOwnColor;
-        if (subs.empty() ||
-            subs.back().topo != topo ||
-            subs.back().lineWidth != curLW ||
-            subs.back().useCallerColor != useCaller ||
-            subs.back().cullEnable != curCullEnable ||
-            subs.back().cullMode != curCullMode ||
-            subs.back().polyMode != curPolyMode ||
-            subs.back().frontFace != curFrontFace ||
-            subs.back().lighting != curLighting) {
-            subs.push_back({ topo, curLW, useCaller, curCullEnable, curCullMode, curPolyMode, curFrontFace, curLighting, {} });
+        if (!curStream.valid ||
+            curStream.topo != topo ||
+            curStream.lineWidth != curLW ||
+            curStream.useCallerColor != useCaller ||
+            curStream.cullEnable != curCullEnable ||
+            curStream.cullMode != curCullMode ||
+            curStream.polyMode != curPolyMode ||
+            curStream.frontFace != curFrontFace ||
+            curStream.lighting != curLighting) {
+            flushChunkToVram();
+            curStream = { true, topo, curLW, useCaller, curCullEnable, curCullMode, curPolyMode, curFrontFace, curLighting };
         }
-        auto& dst = subs.back().verts;
-        dst.insert(dst.end(), vs, vs + cnt);
+        if (chunkVerts.size() + cnt > kMaxBakeChunk && !chunkVerts.empty()) {
+            flushChunkToVram();
+        }
+        chunkVerts.insert(chunkVerts.end(), vs, vs + cnt);
+        if (chunkVerts.size() >= kMaxBakeChunk) {
+            flushChunkToVram();
+        }
     };
 
     auto flushLocalPrim = [&]() {
@@ -1357,7 +1428,13 @@ void GlContext::bakeDisplayList(DisplayListObj& obj) {
             }
             case DLCmdType::PushMatrix: if (localStack.size() < 64) localStack.push_back(localStack.back()); break;
             case DLCmdType::PopMatrix: if (localStack.size() > 1) { localStack.pop_back(); localN3Dirty = true; } break;
-            case DLCmdType::MultMatrix: { Mat4 mm; memcpy(mm.m, cmd.f, 64); localStack.back() = matMul(localStack.back(), mm); localN3Dirty = true; break; }
+            case DLCmdType::MultMatrix: {
+                if (cmd.u0 < obj.matrices.size()) {
+                    localStack.back() = matMul(localStack.back(), obj.matrices[cmd.u0]);
+                    localN3Dirty = true;
+                }
+                break;
+            }
             case DLCmdType::Translate: { Mat4 t = Mat4::identity(); t.m[12]=cmd.f[0]; t.m[13]=cmd.f[1]; t.m[14]=cmd.f[2]; localStack.back() = matMul(localStack.back(), t); localN3Dirty = true; break; }
             case DLCmdType::Scale: { Mat4 s = Mat4::identity(); s.m[0]=cmd.f[0]; s.m[5]=cmd.f[1]; s.m[10]=cmd.f[2]; localStack.back() = matMul(localStack.back(), s); localN3Dirty = true; break; }
             case DLCmdType::Rotate: {
@@ -1444,6 +1521,7 @@ void GlContext::bakeDisplayList(DisplayListObj& obj) {
     // Reject only if raster/lighting state leaked unbalanced out of the display list
     if (curCullEnable != -1 || curCullMode != -1 || curPolyMode != -1 ||
         curFrontFace != -1 || curLighting != -1) {
+        for (const auto& prev : baked) vk.freeStaticVerts(prev.slice);
         if (vertCmdCount >= 10) {
             vk.diagStats().bakeRejected++;
             vk.diagStats().lastRejectedCmd = 0xFFFF0001u;
@@ -1451,55 +1529,19 @@ void GlContext::bakeDisplayList(DisplayListObj& obj) {
         return;
     }
 
-    if (subs.empty()) return;
+    // Flush final partial chunk into VRAM
+    flushChunkToVram();
 
-    // Upload each baked sub-draw in <= 524,286-vertex chunks (multiple of 6) into DEVICE_LOCAL VRAM!
-    constexpr uint32_t kMaxBakeChunk = (524288u / 6u) * 6u;
-    std::vector<BakedSubDraw> baked;
-    baked.reserve(subs.size());
-    for (auto& s : subs) {
-        if (s.verts.empty()) continue;
-        size_t total = s.verts.size();
-        size_t off = 0;
-        while (off < total) {
-            uint32_t chunk = (uint32_t)std::min<size_t>(total - off, kMaxBakeChunk);
-            StaticVramSlice slice = {};
-            if (!vk.uploadStaticVerts(s.verts.data() + off, chunk, slice)) {
-                for (const auto& prev : baked) vk.freeStaticVerts(prev.slice);
-                if (vertCmdCount >= 10) {
-                    vk.diagStats().bakeRejected++;
-                    vk.diagStats().lastRejectedCmd = 0xFFFF0002u; // VRAM upload failed
-                }
-                return;
-            }
-            BakedSubDraw b;
-            b.slice = slice;
-            b.topo = s.topo;
-            b.lineWidth = s.lineWidth;
-            b.useCallerColor = s.useCallerColor;
-            b.cullEnableOverride = s.cullEnable;
-            b.cullModeOverride = s.cullMode;
-            b.polyModeOverride = s.polyMode;
-            b.frontFaceOverride = s.frontFace;
-            b.lightingOverride = s.lighting;
-            if (chunk > 20000u) {
-                // Save 32-bit process VA space on giant props/environments via exact 12-triangle AABB picking
-                b.pickIsAABB = true;
-                buildAABBTriangles(s.verts.data() + off, chunk, b.pickPos);
-            } else {
-                b.pickIsAABB = false;
-                b.pickPos.resize((size_t)chunk * 3);
-                for (uint32_t i = 0; i < chunk; ++i) {
-                    const VkVert& vt = s.verts[off + i];
-                    b.pickPos[i * 3 + 0] = vt.pos[0];
-                    b.pickPos[i * 3 + 1] = vt.pos[1];
-                    b.pickPos[i * 3 + 2] = vt.pos[2];
-                }
-            }
-            baked.push_back(std::move(b));
-            off += chunk;
+    if (uploadFailed) {
+        for (const auto& prev : baked) vk.freeStaticVerts(prev.slice);
+        if (vertCmdCount >= 10) {
+            vk.diagStats().bakeRejected++;
+            vk.diagStats().lastRejectedCmd = 0xFFFF0002u; // VRAM upload failed
         }
+        return;
     }
+
+    if (baked.empty()) return;
 
     Mat4 idM = Mat4::identity();
     bool isId = true;
@@ -1510,9 +1552,11 @@ void GlContext::bakeDisplayList(DisplayListObj& obj) {
     obj.netMatrix = localStack.back();
     obj.bakedDraws = std::move(baked);
     obj.isBaked = true;
-    // Free bulky DLCmd array to save 32-bit process RAM!
+    // Free bulky DLCmd deque & matrix side buffer to save 32-bit process RAM!
     obj.cmds.clear();
     obj.cmds.shrink_to_fit();
+    obj.matrices.clear();
+    obj.matrices.shrink_to_fit();
 }
 
 void GlContext::replayDisplayList(GLuint id, int depth) {
@@ -1615,8 +1659,18 @@ void GlContext::replayDisplayList(GLuint id, int depth) {
             case DLCmdType::PushMatrix: { auto& st = activeStack(); if (st.size() < 64) st.push_back(st.back()); break; }
             case DLCmdType::PopMatrix: { auto& st = activeStack(); if (st.size() > 1) st.pop_back(); if (matrixMode == GL_MODELVIEW) normalMatDirty = true; break; }
             case DLCmdType::LoadIdentity: activeStack().back() = Mat4::identity(); if (matrixMode == GL_MODELVIEW) normalMatDirty = true; break;
-            case DLCmdType::LoadMatrix: memcpy(activeStack().back().m, cmd.f, 64); if (matrixMode == GL_MODELVIEW) normalMatDirty = true; break;
-            case DLCmdType::MultMatrix: { Mat4 mm; memcpy(mm.m, cmd.f, 64); activeStack().back() = matMul(activeStack().back(), mm); if (matrixMode == GL_MODELVIEW) normalMatDirty = true; break; }
+            case DLCmdType::LoadMatrix:
+                if (cmd.u0 < obj.matrices.size()) {
+                    memcpy(activeStack().back().m, obj.matrices[cmd.u0].m, 64);
+                    if (matrixMode == GL_MODELVIEW) normalMatDirty = true;
+                }
+                break;
+            case DLCmdType::MultMatrix:
+                if (cmd.u0 < obj.matrices.size()) {
+                    activeStack().back() = matMul(activeStack().back(), obj.matrices[cmd.u0]);
+                    if (matrixMode == GL_MODELVIEW) normalMatDirty = true;
+                }
+                break;
             case DLCmdType::MatrixMode: matrixMode = cmd.u0; break;
             case DLCmdType::Translate: implTranslate(this, cmd.f[0], cmd.f[1], cmd.f[2]); break;
             case DLCmdType::Rotate: implRotate(this, cmd.f[0], cmd.f[1], cmd.f[2], cmd.f[3]); break;
@@ -2088,7 +2142,7 @@ void APIENTRY vk_glPopMatrix(void) {
 void APIENTRY vk_glLoadMatrixf(const GLfloat* m) {
     ScopedLock lk;
     if (!g_curCtx || !m) return;
-    if (isRecording()) { DLCmd c{DLCmdType::LoadMatrix}; memcpy(c.f, m, 64); recCmd(c); }
+    if (isRecording()) recMatrixCmd(DLCmdType::LoadMatrix, m);
     if (shouldExec()) {
         memcpy(g_curCtx->activeStack().back().m, m, 64);
         if (g_curCtx->matrixMode == GL_MODELVIEW) g_curCtx->normalMatDirty = true;
@@ -2105,7 +2159,7 @@ void APIENTRY vk_glLoadMatrixd(const GLdouble* m) {
 void APIENTRY vk_glMultMatrixf(const GLfloat* m) {
     ScopedLock lk;
     if (!g_curCtx || !m) return;
-    if (isRecording()) { DLCmd c{DLCmdType::MultMatrix}; memcpy(c.f, m, 64); recCmd(c); }
+    if (isRecording()) recMatrixCmd(DLCmdType::MultMatrix, m);
     if (shouldExec()) {
         Mat4 mm; memcpy(mm.m, m, 64);
         auto& st = g_curCtx->activeStack();
@@ -2328,6 +2382,7 @@ void APIENTRY vk_glNewList(GLuint list, GLenum mode) {
     obj.isFontGlyph = false;
     obj.hasNetMatrix = false;
     obj.cmds.clear();
+    obj.matrices.clear();
 }
 
 void APIENTRY vk_glEndList(void) {
@@ -2342,7 +2397,7 @@ void APIENTRY vk_glEndList(void) {
     g_curCtx->compileMode = 0;
     if (finishedId != 0) {
         auto it = g_curCtx->lists.find(finishedId);
-        if (it != g_curCtx->lists.end()) {
+        if (it != g_curCtx->lists.end() && !it->second.isBaked) {
             g_curCtx->bakeDisplayList(it->second);
         }
     }
@@ -2637,6 +2692,193 @@ void APIENTRY vk_glEvalPoint2(GLint a, GLint b) { (void)a;(void)b; }
 
 } // extern "C"
 
+// Direct Vulkan display-list baker called from EndorphinMeshFast::hook_PrimMeshDraw (bypasses 4M+ GL calls & 108 MB DLCmd!)
+static bool reendoDirectBakeMesh(const float* verts, size_t vCount,
+                                 const float* norms, size_t nCount,
+                                 const float* uvs,   size_t uvCount,
+                                 const uint8_t* facesBegin, size_t fCount,
+                                 const float scale[3],
+                                 size_t* outTriCount) {
+    if (!verts || !facesBegin || vCount < 3 || fCount == 0) return false;
+    ScopedLock lk;
+    GlContext* ctx = g_curCtx;
+    if (!ctx || !ctx->vk.isInitialized() || ctx->compilingList == 0) return false;
+    auto& obj = ctx->lists[ctx->compilingList];
+    // Only take the direct-bake fast path when this display list has no prior recorded commands
+    if (!obj.cmds.empty() || obj.isFontGlyph) return false;
+
+    const float sx = (scale && fabsf(scale[0]) > 1e-7f) ? scale[0] : 1.0f;
+    const float sy = (scale && fabsf(scale[1]) > 1e-7f) ? scale[1] : 1.0f;
+    const float sz = (scale && fabsf(scale[2]) > 1e-7f) ? scale[2] : 1.0f;
+    const float invSx = 1.0f / sx;
+    const float invSy = 1.0f / sy;
+    const float invSz = 1.0f / sz;
+
+    constexpr uint32_t kMaxBakeChunk = (262144u / 6u) * 6u;
+    std::vector<VkVert> chunkVerts;
+    std::vector<BakedSubDraw> baked;
+    size_t totalTris = 0;
+    bool uploadFailed = false;
+
+    auto flushChunk = [&]() {
+        if (chunkVerts.empty() || uploadFailed) {
+            chunkVerts.clear();
+            return;
+        }
+        uint32_t cnt = static_cast<uint32_t>(chunkVerts.size());
+        StaticVramSlice slice = {};
+        if (!ctx->vk.uploadStaticVerts(chunkVerts.data(), cnt, slice)) {
+            uploadFailed = true;
+            chunkVerts.clear();
+            return;
+        }
+        BakedSubDraw b;
+        b.slice = slice;
+        b.topo = 0; // triangles
+        b.lineWidth = -1.0f;
+        b.useCallerColor = true;
+        b.cullEnableOverride = -1;
+        b.cullModeOverride = -1;
+        b.polyModeOverride = -1;
+        b.frontFaceOverride = -1;
+        b.lightingOverride = -1;
+        if (cnt > 20000u) {
+            b.pickIsAABB = true;
+            buildAABBTriangles(chunkVerts.data(), cnt, b.pickPos);
+        } else {
+            b.pickIsAABB = false;
+            b.pickPos.resize(static_cast<size_t>(cnt) * 3);
+            for (uint32_t i = 0; i < cnt; ++i) {
+                b.pickPos[i * 3 + 0] = chunkVerts[i].pos[0];
+                b.pickPos[i * 3 + 1] = chunkVerts[i].pos[1];
+                b.pickPos[i * 3 + 2] = chunkVerts[i].pos[2];
+            }
+        }
+        baked.push_back(std::move(b));
+        chunkVerts.clear();
+    };
+
+    try {
+        chunkVerts.reserve(std::min<size_t>(fCount * 6, kMaxBakeChunk));
+        std::vector<VkVert> polyBuf;
+        polyBuf.reserve(8);
+
+        for (size_t f = 0; f < fCount && !uploadFailed; ++f) {
+            const uint8_t* face = facesBegin + f * 0x30;
+            const int* viBeg  = *reinterpret_cast<const int* const*>(face + 0x04);
+            const int* viEnd  = *reinterpret_cast<const int* const*>(face + 0x08);
+            const int* vtiBeg = *reinterpret_cast<const int* const*>(face + 0x14);
+            const int* vtiEnd = *reinterpret_cast<const int* const*>(face + 0x18);
+            const int* vniBeg = *reinterpret_cast<const int* const*>(face + 0x24);
+            const int* vniEnd = *reinterpret_cast<const int* const*>(face + 0x28);
+
+            if (!viBeg || !viEnd || viEnd <= viBeg) continue;
+            size_t nv = static_cast<size_t>(viEnd - viBeg);
+            if (nv < 3 || nv > 1024) continue;
+            size_t nvt = (vtiBeg && vtiEnd > vtiBeg) ? static_cast<size_t>(vtiEnd - vtiBeg) : 0;
+            size_t nvn = (vniBeg && vniEnd > vniBeg) ? static_cast<size_t>(vniEnd - vniBeg) : 0;
+
+            polyBuf.clear();
+            bool faceValid = true;
+            for (size_t k = 0; k < nv; ++k) {
+                int vi = viBeg[k];
+                if (vi < 0 || static_cast<size_t>(vi) >= vCount) { faceValid = false; break; }
+                VkVert v = {};
+                v.pos[0] = verts[vi * 3 + 0] * sx;
+                v.pos[1] = verts[vi * 3 + 1] * sy;
+                v.pos[2] = verts[vi * 3 + 2] * sz;
+
+                if (k < nvn && norms) {
+                    int ni = vniBeg[k];
+                    if (ni >= 0 && static_cast<size_t>(ni) < nCount) {
+                        float nx = norms[ni * 3 + 0] * invSx;
+                        float ny = norms[ni * 3 + 1] * invSy;
+                        float nz = norms[ni * 3 + 2] * invSz;
+                        float l2 = nx * nx + ny * ny + nz * nz;
+                        if (l2 > 1e-12f) {
+                            float il = 1.0f / sqrtf(l2);
+                            v.normal[0] = nx * il;
+                            v.normal[1] = ny * il;
+                            v.normal[2] = nz * il;
+                        } else {
+                            v.normal[2] = 1.0f;
+                        }
+                    } else {
+                        v.normal[2] = 1.0f;
+                    }
+                } else {
+                    v.normal[2] = 1.0f;
+                }
+
+                if (k < nvt && uvs) {
+                    int ti = vtiBeg[k];
+                    if (ti >= 0 && static_cast<size_t>(ti) < uvCount) {
+                        v.uv[0] = uvs[ti * 3 + 0];
+                        v.uv[1] = uvs[ti * 3 + 1];
+                    }
+                }
+                v.color[0] = v.color[1] = v.color[2] = v.color[3] = 1.0f;
+                polyBuf.push_back(v);
+            }
+            if (!faceValid || polyBuf.size() < 3) continue;
+
+            // Compute flat geometric normal if face lacked vertex normals
+            if (nvn == 0) {
+                float e1x = polyBuf[1].pos[0] - polyBuf[0].pos[0];
+                float e1y = polyBuf[1].pos[1] - polyBuf[0].pos[1];
+                float e1z = polyBuf[1].pos[2] - polyBuf[0].pos[2];
+                float e2x = polyBuf[2].pos[0] - polyBuf[0].pos[0];
+                float e2y = polyBuf[2].pos[1] - polyBuf[0].pos[1];
+                float e2z = polyBuf[2].pos[2] - polyBuf[0].pos[2];
+                float nx = e1y * e2z - e1z * e2y;
+                float ny = e1z * e2x - e1x * e2z;
+                float nz = e1x * e2y - e1y * e2x;
+                float l2 = nx * nx + ny * ny + nz * nz;
+                if (l2 > 1e-12f) {
+                    float il = 1.0f / sqrtf(l2);
+                    nx *= il; ny *= il; nz *= il;
+                    for (auto& pv : polyBuf) { pv.normal[0] = nx; pv.normal[1] = ny; pv.normal[2] = nz; }
+                }
+            }
+
+            size_t trisInFace = polyBuf.size() - 2;
+            if (chunkVerts.size() + trisInFace * 3 > kMaxBakeChunk && !chunkVerts.empty()) {
+                flushChunk();
+                if (uploadFailed) break;
+            }
+            for (size_t k = 1; k + 1 < polyBuf.size(); ++k) {
+                chunkVerts.push_back(polyBuf[0]);
+                chunkVerts.push_back(polyBuf[k]);
+                chunkVerts.push_back(polyBuf[k + 1]);
+            }
+            totalTris += trisInFace;
+        }
+        flushChunk();
+    } catch (...) {
+        uploadFailed = true;
+    }
+
+    if (uploadFailed || baked.empty()) {
+        for (const auto& prev : baked) ctx->vk.freeStaticVerts(prev.slice);
+        return false;
+    }
+
+    obj.hasNetMatrix = false;
+    obj.netMatrix = Mat4::identity();
+    obj.bakedDraws = std::move(baked);
+    obj.isBaked = true;
+    obj.cmds.clear();
+    obj.matrices.clear();
+
+    // If GL_COMPILE_AND_EXECUTE, replay straight from the freshly uploaded GPU VRAM slices (0 ms CPU cost!)
+    if (ctx->compileMode == GL_COMPILE_AND_EXECUTE) {
+        ctx->replayDisplayList(ctx->compilingList);
+    }
+
+    if (outTriCount) *outTriCount = totalTris;
+    return true;
+}
+
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     (void)hinst; (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
@@ -2646,13 +2888,15 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         InitializeCriticalSection(&g_cs);
         g_csInit = true;
         DisableThreadLibraryCalls(hinst);
+        EndorphinMeshFast::setDirectBakeCallback(&reendoDirectBakeMesh);
         EndorphinOpts::initDiagPath(hinst);
         EndorphinOpts::install();
         EndorphinOpts::flushDiagLog();
         EndorphinProf::start(hinst);
     } else if (reason == DLL_PROCESS_DETACH) {
+        EndorphinOpts::flushDiagLog();
+        EndorphinOpts::shutdown(reserved != nullptr);
         if (!reserved) {
-            EndorphinOpts::flushDiagLog();
             EndorphinProf::stop();
             for (auto& kv : g_contexts) delete kv.second;
             g_contexts.clear();

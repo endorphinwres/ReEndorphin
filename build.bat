@@ -32,14 +32,24 @@ cl /nologo /O2 /MT /EHsc /W3 /std:c++17 ^
     /I"%VK_INC%" /I"%ROOT%src" ^
     /Fo"%BUILD%\\" /Fe"%BUILD%\opengl32.dll" ^
     "%ROOT%src\vk_backend.cpp" "%ROOT%src\gl_frontend.cpp" ^
-    /LD /link /DEF:"%ROOT%src\opengl32.def" user32.lib gdi32.lib
+    /LD /link /DEF:"%ROOT%src\opengl32.def" user32.lib gdi32.lib shell32.lib oleaut32.lib
 if errorlevel 1 exit /b 1
+
+if exist "%ROOT%assets\ReEndo_GettingStarted.html" copy /y "%ROOT%assets\ReEndo_GettingStarted.html" "%BUILD%\" >nul
+if exist "%ROOT%assets\ReEndo_Logo.png" copy /y "%ROOT%assets\ReEndo_Logo.png" "%BUILD%\" >nul
+if exist "%ROOT%assets\ReEndo.ico" copy /y "%ROOT%assets\ReEndo.ico" "%BUILD%\" >nul
 
 echo [ReEndo] Built: %BUILD%\opengl32.dll
 
 if /i "%~1"=="test" (
     echo [ReEndo] Building and running verification tests...
     cl /nologo /O2 /MT /EHsc /std:c++17 "%ROOT%tests\test_tree_opts.cpp" /Fo"%BUILD%\\" /Fe"%BUILD%\test_tree_opts.exe"
+    if errorlevel 1 exit /b 1
+    cl /nologo /O2 /MT /EHsc /W3 /std:c++17 "%ROOT%tests\test_qol.cpp" /Fo"%BUILD%\\" /Fe"%BUILD%\test_qol.exe"
+    if errorlevel 1 exit /b 1
+    cl /nologo /O2 /MT /EHsc /W3 /std:c++17 "%ROOT%tests\test_mesh_collision.cpp" /Fo"%BUILD%\\" /Fe"%BUILD%\test_mesh_collision.exe"
+    if errorlevel 1 exit /b 1
+    cl /nologo /O2 /MT /EHsc /W3 /std:c++17 "%ROOT%tests\test_fast_obj.cpp" /Fo"%BUILD%\\" /Fe"%BUILD%\test_fast_obj.exe"
     if errorlevel 1 exit /b 1
     cl /nologo /O2 /MT "%ROOT%tests\test_large_scene.c" /Fo"%BUILD%\\" /Fe"%BUILD%\test_large_scene.exe" user32.lib gdi32.lib opengl32.lib
     if errorlevel 1 exit /b 1
@@ -51,6 +61,12 @@ if /i "%~1"=="test" (
     if errorlevel 1 exit /b 1
     pushd "%BUILD%"
     .\test_tree_opts.exe
+    if errorlevel 1 (popd & exit /b 1)
+    .\test_qol.exe
+    if errorlevel 1 (popd & exit /b 1)
+    .\test_mesh_collision.exe
+    if errorlevel 1 (popd & exit /b 1)
+    .\test_fast_obj.exe
     if errorlevel 1 (popd & exit /b 1)
     .\test_large_scene.exe
     if errorlevel 1 (popd & exit /b 1)

@@ -19,6 +19,7 @@
 #include "getting_started_hook.h"
 #include "discord_rpc.h"
 #include "auto_updater.h"
+#include "dock_drag_fix.h"
 
 namespace EndorphinOpts {
 
@@ -466,6 +467,9 @@ static void install() {
 
     // 9. Non-blocking GitHub Releases auto-updater (checks on startup, downloads & applies on exit)
     EndorphinUpdater::install(g_selfDll);
+
+    // 10. Multi-monitor DWM fix for MFC80 docking pane drag-rect ghosting/artifacts
+    EndorphinDockFix::install();
 }
 
 static inline void formatDiagSummary(char* buf, size_t cap) {
@@ -504,6 +508,7 @@ static void initDiagPath(HMODULE selfDll) {
 }
 
 static void shutdown(bool processTerminating) {
+    EndorphinDockFix::shutdown(processTerminating);
     EndorphinUpdater::shutdown(processTerminating);
     EndorphinDiscord::shutdown(processTerminating);
     EndorphinKarmaOpt::shutdown(processTerminating);
@@ -546,6 +551,9 @@ static void flushDiagLog() {
     char updaterBuf[256];
     EndorphinUpdater::formatDiagSummary(updaterBuf, sizeof(updaterBuf));
     fprintf(fp, "%s\n", updaterBuf);
+    char dockBuf[256];
+    EndorphinDockFix::formatDiagSummary(dockBuf, sizeof(dockBuf));
+    fprintf(fp, "%s\n", dockBuf);
     fclose(fp);
 }
 

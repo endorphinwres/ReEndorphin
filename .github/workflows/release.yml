@@ -107,6 +107,7 @@ jobs:
           - Fast hardware-accelerated H.264 `.mp4` movie export (up to 4K) with live frame-by-frame viewport preview, progress bar, FPS/ETA, and Cancel
           - Reliable Win32 crash-recovery Save As backup dialog (with automatic clean snapshot fallback), multi-level Undo/Redo, and Scene Tree performance optimizations
           - Built-in Discord Rich Presence ("Endorphin" + ReEndorphin logo)
+          - Multi-monitor DWM fix for MFC docking-pane drag artifacts (replaces desktop-DC XOR trails with a clean layered preview overlay)
           - Automatic GitHub update checker & one-click updater (downloads latest release and restarts Endorphin cleanly)
           '@
           $notes = $notesTemplate.Replace('__TAG__', $tag)

@@ -22,8 +22,12 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Build 32-bit opengl32.dll
-        shell: cmd
-        run: build.bat
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $env:REENDO_VERSION = $tag.TrimStart('v', 'V')
+          cmd /c build.bat
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package ReEndorphin-Release.zip
         shell: pwsh
@@ -103,6 +107,7 @@ jobs:
           - Fast hardware-accelerated H.264 `.mp4` movie export (up to 4K) with live frame-by-frame viewport preview, progress bar, FPS/ETA, and Cancel
           - Reliable Win32 crash-recovery Save As backup dialog (with automatic clean snapshot fallback), multi-level Undo/Redo, and Scene Tree performance optimizations
           - Built-in Discord Rich Presence ("Endorphin" + ReEndorphin logo)
+          - Automatic GitHub update checker & one-click updater (downloads latest release and restarts Endorphin cleanly)
           '@
           $notes = $notesTemplate.Replace('__TAG__', $tag)
           $notesFile = Join-Path $env:RUNNER_TEMP 'release_notes.md'

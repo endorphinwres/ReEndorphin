@@ -18,6 +18,7 @@
 #include "karma_solver_opt.h"
 #include "getting_started_hook.h"
 #include "discord_rpc.h"
+#include "auto_updater.h"
 
 namespace EndorphinOpts {
 
@@ -462,6 +463,9 @@ static void install() {
 
     // 8. Discord Rich Presence ("Playing Endorphin" + ReEndorphin logo over local IPC pipe)
     EndorphinDiscord::install(g_selfDll);
+
+    // 9. Non-blocking GitHub Releases auto-updater (checks on startup, downloads & applies on exit)
+    EndorphinUpdater::install(g_selfDll);
 }
 
 static inline void formatDiagSummary(char* buf, size_t cap) {
@@ -500,6 +504,7 @@ static void initDiagPath(HMODULE selfDll) {
 }
 
 static void shutdown(bool processTerminating) {
+    EndorphinUpdater::shutdown(processTerminating);
     EndorphinDiscord::shutdown(processTerminating);
     EndorphinKarmaOpt::shutdown(processTerminating);
     EndorphinSplash::shutdown(processTerminating);
@@ -538,6 +543,9 @@ static void flushDiagLog() {
     char discordBuf[256];
     EndorphinDiscord::formatDiagSummary(discordBuf, sizeof(discordBuf));
     fprintf(fp, "%s\n", discordBuf);
+    char updaterBuf[256];
+    EndorphinUpdater::formatDiagSummary(updaterBuf, sizeof(updaterBuf));
+    fprintf(fp, "%s\n", updaterBuf);
     fclose(fp);
 }
 

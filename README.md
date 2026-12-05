@@ -102,6 +102,7 @@ build.bat test
 | `ENDORPHIN_NO_KARMA_MT=1` | Keeps AVX2+FMA3 Karma solver enabled but disables multi-core giant-island thread-pool splitting. |
 | `ENDORPHIN_NO_CUSTOM_SPLASH=1` | Disables the custom ReEndorphin Getting Started dialog override. |
 | `ENDORPHIN_NO_DISCORD=1` | Disables Discord Rich Presence ("Playing Endorphin" + ReEndorphin logo). |
+| `ENDORPHIN_NO_AUTO_UPDATE=1` | Disables automatic GitHub Releases update check on startup. |
 | `ENDORPHIN_UNDO_LEVELS` | Max snapshot Undo levels (default `30`, range `1`–`200`). |
 | `ENDORPHIN_AUTOSAVE_SEC` | Clean idle autosave interval in seconds (default `180`, `0` disables). |
 | `ENDORPHIN_MAX_BACKUPS` | Rolling clean `.els` backups kept per scene (default `10`, `0` disables). |
@@ -137,6 +138,7 @@ Diagnostic counters are written next to `opengl32.dll` as `endorphin_vk_diag.log
 │   ├── karma_solver_avx2.cpp # Zero-spill 256-bit AVX2+FMA3 sparse Cholesky & SoA triangular solver
 │   ├── getting_started_hook.h # Runtime Getting Started dialog HTML/logo/link override
 │   ├── discord_rpc.h         # Dependency-free Discord Rich Presence over local IPC pipe
+│   ├── auto_updater.h        # Background GitHub Releases update checker & one-click updater
 │   ├── profiler.h            # Opt-in read-only sampling profiler
 │   ├── opengl32.def          # 123 Win32 OpenGL/WGL exports
 │   └── viewport_*_spv.h      # Precompiled SPIR-V shader bytecode headers

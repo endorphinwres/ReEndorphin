@@ -28,10 +28,12 @@ if errorlevel 1 exit /b 1
 if not exist "%BUILD%" mkdir "%BUILD%"
 
 echo [ReEndo] Building 32-bit opengl32.dll...
+set "VER_DEF="
+if defined REENDO_VERSION set "VER_DEF=/DREENDO_VERSION=\"%REENDO_VERSION%\""
 cl /nologo /O2 /MT /EHsc /W3 /std:c++17 /arch:AVX2 /c ^
     /Fo"%BUILD%\karma_solver_avx2.obj" "%ROOT%src\karma_solver_avx2.cpp"
 if errorlevel 1 exit /b 1
-cl /nologo /O2 /MT /EHsc /W3 /std:c++17 ^
+cl /nologo /O2 /MT /EHsc /W3 /std:c++17 %VER_DEF% ^
     /I"%VK_INC%" /I"%ROOT%src" ^
     /Fo"%BUILD%\\" /Fe"%BUILD%\opengl32.dll" ^
     "%ROOT%src\vk_backend.cpp" "%ROOT%src\gl_frontend.cpp" "%BUILD%\karma_solver_avx2.obj" ^
@@ -58,6 +60,8 @@ if /i "%~1"=="test" (
     if errorlevel 1 exit /b 1
     cl /nologo /O2 /MT /EHsc /W3 /std:c++17 /I"%ROOT%src" "%ROOT%tests\test_karma_solver.cpp" "%BUILD%\karma_solver_avx2.obj" /Fo"%BUILD%\\" /Fe"%BUILD%\test_karma_solver.exe"
     if errorlevel 1 exit /b 1
+    cl /nologo /O2 /MT /EHsc /W3 /std:c++17 /I"%ROOT%src" "%ROOT%tests\test_version_check.cpp" /Fo"%BUILD%\\" /Fe"%BUILD%\test_version_check.exe"
+    if errorlevel 1 exit /b 1
     cl /nologo /O2 /MT "%ROOT%tests\test_large_scene.c" /Fo"%BUILD%\\" /Fe"%BUILD%\test_large_scene.exe" user32.lib gdi32.lib opengl32.lib
     if errorlevel 1 exit /b 1
     cl /nologo /O2 /MT "%ROOT%tests\test_fixes.c" /Fo"%BUILD%\\" /Fe"%BUILD%\test_fixes.exe" user32.lib gdi32.lib opengl32.lib
@@ -78,6 +82,8 @@ if /i "%~1"=="test" (
     .\test_mp4_export.exe
     if errorlevel 1 (popd & exit /b 1)
     .\test_karma_solver.exe
+    if errorlevel 1 (popd & exit /b 1)
+    .\test_version_check.exe
     if errorlevel 1 (popd & exit /b 1)
     .\test_large_scene.exe
     if errorlevel 1 (popd & exit /b 1)

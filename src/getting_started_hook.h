@@ -280,10 +280,10 @@ static LRESULT CALLBACK mainWindowTitleProc(HWND hWnd, UINT msg, WPARAM wParam, 
 
 static void attachMainTitleRewriter(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
-    char cur[512] = {};
-    if (GetWindowTextA(hwnd, cur, static_cast<int>(sizeof(cur))) <= 0) return;
-    std::string rewritten;
-    if (!rewriteMainWindowTitle(cur, rewritten)) return;
+    // Only subclass the main top-level frame (never modal/owned dialogs like Getting Started)
+    if (GetWindow(hwnd, GW_OWNER) != nullptr) return;
+    DWORD style = static_cast<DWORD>(GetWindowLongPtrA(hwnd, GWL_STYLE));
+    if ((style & WS_CAPTION) == 0) return;
 
     if (g_mainTitleHwnd != hwnd) {
         if (g_mainTitleHwnd && IsWindow(g_mainTitleHwnd) && g_origMainTitleProc) {
@@ -293,7 +293,15 @@ static void attachMainTitleRewriter(HWND hwnd) {
         g_origMainTitleProc = reinterpret_cast<WNDPROC>(
             SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&mainWindowTitleProc)));
     }
-    SetWindowTextA(hwnd, rewritten.c_str());
+
+    // Rewrite current title immediately if already populated
+    char cur[512] = {};
+    if (GetWindowTextA(hwnd, cur, static_cast<int>(sizeof(cur))) > 0) {
+        std::string rewritten;
+        if (rewriteMainWindowTitle(cur, rewritten)) {
+            SetWindowTextA(hwnd, rewritten.c_str());
+        }
+    }
 }
 
 static void applyAppIconToRootOf(HWND childOrTop) {

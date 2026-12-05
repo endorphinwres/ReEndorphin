@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <ocidl.h>
 #include <exdisp.h>
 #include <oleauto.h>
 #include <cstdint>
@@ -47,6 +48,127 @@ static std::wstring       g_htmlFileUrl;
 static HICON              g_hIconSmall           = nullptr;
 static HICON              g_hIconBig             = nullptr;
 static bool               g_localPageNavigated   = false;
+static bool               g_sinkAdvised          = false;
+
+static const GUID kIidUnknown                  = { 0x00000000, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+static const GUID kIidDispatch                 = { 0x00020400, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+static const GUID kIidConnectionPointContainer = { 0xB196B284, 0xBAB4, 0x101A, { 0xB6,0x9C,0x00,0xAA,0x00,0x34,0x1D,0x07 } };
+static const GUID kDiidDWebBrowserEvents2      = { 0x34A715A0, 0x6587, 0x11D0, { 0x92,0x4A,0x00,0x20,0xAF,0xC7,0xAC,0x4D } };
+
+static bool isExternalHttpUrlW(const wchar_t* url) {
+    if (!url) return false;
+    const wchar_t* host = nullptr;
+    if (_wcsnicmp(url, L"http://", 7) == 0) host = url + 7;
+    else if (_wcsnicmp(url, L"https://", 8) == 0) host = url + 8;
+    else return false;
+    wchar_t ch = *host;
+    return (ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z') || (ch >= L'0' && ch <= L'9');
+}
+
+static const wchar_t* extractVariantBstr(const VARIANT& v) {
+    if (v.vt == VT_BSTR && v.bstrVal) return v.bstrVal;
+    if (v.vt == (VT_BSTR | VT_BYREF) && v.pbstrVal && *v.pbstrVal) return *v.pbstrVal;
+    if (v.vt == (VT_VARIANT | VT_BYREF) && v.pvarVal) {
+        if (v.pvarVal->vt == VT_BSTR && v.pvarVal->bstrVal) return v.pvarVal->bstrVal;
+        if (v.pvarVal->vt == (VT_BSTR | VT_BYREF) && v.pvarVal->pbstrVal && *v.pvarVal->pbstrVal) return *v.pvarVal->pbstrVal;
+    }
+    return nullptr;
+}
+
+static void setCancelVariantTrue(VARIANT& v) {
+    if (v.vt == (VT_BOOL | VT_BYREF) && v.pboolVal) {
+        *v.pboolVal = VARIANT_TRUE;
+    } else if (v.vt == (VT_VARIANT | VT_BYREF) && v.pvarVal &&
+               v.pvarVal->vt == (VT_BOOL | VT_BYREF) && v.pvarVal->pboolVal) {
+        *v.pvarVal->pboolVal = VARIANT_TRUE;
+    }
+}
+
+// Lightweight DWebBrowserEvents2 sink that cancels MSHTML in-dialog navigation for external
+// http(s):// links (Cancel = VARIANT_TRUE) and opens them directly in the default web browser.
+class BrowserNavSink final : public IDispatch {
+    volatile LONG m_ref = 1;
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (memcmp(&riid, &kIidUnknown, sizeof(GUID)) == 0 ||
+            memcmp(&riid, &kIidDispatch, sizeof(GUID)) == 0 ||
+            memcmp(&riid, &kDiidDWebBrowserEvents2, sizeof(GUID)) == 0) {
+            *ppv = static_cast<IDispatch*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(InterlockedIncrement(&m_ref));
+    }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = static_cast<ULONG>(InterlockedDecrement(&m_ref));
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE GetTypeInfoCount(UINT* pctinfo) override {
+        if (pctinfo) *pctinfo = 0;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetTypeInfo(UINT, LCID, ITypeInfo** ppTInfo) override {
+        if (ppTInfo) *ppTInfo = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE GetIDsOfNames(REFIID, LPOLESTR*, UINT, LCID, DISPID*) override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(DISPID dispIdMember, REFIID, LCID, WORD,
+                                     DISPPARAMS* pDispParams, VARIANT*, EXCEPINFO*, UINT*) override {
+        if (!pDispParams || !pDispParams->rgvarg) return S_OK;
+
+        // DISPID_BEFORENAVIGATE2 (250): args reversed -> [6]=pDisp, [5]=URL, ..., [0]=Cancel
+        if (dispIdMember == 250 && pDispParams->cArgs >= 6) {
+            const wchar_t* url = extractVariantBstr(pDispParams->rgvarg[5]);
+            if (url && g_localPageNavigated && isExternalHttpUrlW(url)) {
+                setCancelVariantTrue(pDispParams->rgvarg[0]);
+                ShellExecuteW(nullptr, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
+                InterlockedIncrement(&g_stats.externalLinksOpened);
+            }
+        }
+        // DISPID_NEWWINDOW3 (273): args reversed -> [4]=ppDisp, [3]=Cancel, [2]=dwFlags, [1]=bstrUrlContext, [0]=bstrUrl
+        else if (dispIdMember == 273 && pDispParams->cArgs >= 5) {
+            const wchar_t* url = extractVariantBstr(pDispParams->rgvarg[0]);
+            if (url && g_localPageNavigated && isExternalHttpUrlW(url)) {
+                setCancelVariantTrue(pDispParams->rgvarg[3]);
+                ShellExecuteW(nullptr, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
+                InterlockedIncrement(&g_stats.externalLinksOpened);
+            }
+        }
+        return S_OK;
+    }
+};
+
+static bool attachBrowserNavSink(void* dlg) {
+    if (!dlg) return false;
+    auto* browser = *reinterpret_cast<IWebBrowser2* const*>(reinterpret_cast<const uint8_t*>(dlg) + kOffBrowserApp);
+    if (!browser) return false;
+
+    IConnectionPointContainer* cpc = nullptr;
+    if (FAILED(browser->QueryInterface(kIidConnectionPointContainer, reinterpret_cast<void**>(&cpc))) || !cpc) {
+        return false;
+    }
+    IConnectionPoint* cp = nullptr;
+    bool ok = false;
+    if (SUCCEEDED(cpc->FindConnectionPoint(kDiidDWebBrowserEvents2, &cp)) && cp) {
+        BrowserNavSink* sink = new BrowserNavSink();
+        DWORD cookie = 0;
+        if (SUCCEEDED(cp->Advise(static_cast<IUnknown*>(sink), &cookie))) {
+            ok = true;
+        }
+        sink->Release(); // Connection point holds its own ref until WebBrowser control is destroyed
+        cp->Release();
+    }
+    cpc->Release();
+    return ok;
+}
 
 static bool buildSiblingPath(HMODULE selfDll, const WCHAR* fileName, WCHAR* outPath, size_t outCap) {
     if (!outPath || outCap < 64) return false;
@@ -185,7 +307,9 @@ static int __fastcall hook_GettingStartedOnInitDialog(void* dlg, void* /*edx*/) 
             HWND parent = GetParent(dlgHwnd);
             if (parent) applyAppIconToRootOf(parent);
         }
+        g_sinkAdvised = attachBrowserNavSink(dlg);
         if (!g_htmlFileUrl.empty() && navigateBrowserToLocalHtml(dlg)) {
+            g_localPageNavigated = true;
             InterlockedIncrement(&g_stats.dialogsCustomized);
         }
     }
@@ -197,17 +321,16 @@ static void __fastcall hook_GettingStartedOnBeforeNavigate(void* dlg, void* /*ed
         g_origOnBeforeNavigate(dlg, nullptr, pDisp, szUrl);
     }
 
-    if (szUrl && _strnicmp(szUrl, "file://", 7) == 0) {
-        g_localPageNavigated = true;
+    // When our DWebBrowserEvents2 sink is attached, it cancels navigation via *Cancel=VARIANT_TRUE
+    // and launches the default browser directly. Only use this fallback if advising failed.
+    if (g_sinkAdvised) {
         return;
     }
 
     if (dlg && g_localPageNavigated && isExternalHttpUrl(szUrl)) {
-        // Open user-clicked external links in the real default browser instead of legacy MSHTML
         ShellExecuteA(nullptr, "open", szUrl, nullptr, nullptr, SW_SHOWNORMAL);
         InterlockedIncrement(&g_stats.externalLinksOpened);
 
-        // Keep the Getting Started dialog parked on our local ReEndorphin page
         auto* browser = *reinterpret_cast<IWebBrowser2* const*>(reinterpret_cast<const uint8_t*>(dlg) + kOffBrowserApp);
         if (browser) {
             browser->Stop();

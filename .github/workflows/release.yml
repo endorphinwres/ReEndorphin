@@ -1,0 +1,98 @@
+name: Build & Publish Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build 32-bit opengl32.dll
+        shell: cmd
+        run: build.bat
+
+      - name: Package ReEndorphin-Release.zip
+        shell: pwsh
+        run: |
+          $stage = Join-Path $PWD 'build\release_stage'
+          $zip   = Join-Path $PWD 'build\ReEndorphin-Release.zip'
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item 'build\opengl32.dll' $stage -Force
+          Copy-Item 'assets\ReEndo_GettingStarted.html' $stage -Force
+          Copy-Item 'assets\ReEndo_Logo.png' $stage -Force
+          Copy-Item 'assets\ReEndo.ico' $stage -Force
+
+          $installTxt = @"
+          ReEndorphin (ReEndo) - Native Vulkan Viewport & Runtime Enhancements
+          For NaturalMotion Endorphin Learning Edition 2.7.1 (build 7332)
+          ====================================================================
+
+          REQUIREMENTS
+          - Windows 10 or Windows 11
+          - Vulkan 1.1+ capable GPU driver (standard NVIDIA / AMD / Intel drivers)
+          - Endorphin Learning Edition 2.7.1 (build 7332)
+
+          HOW TO INSTALL
+          1. Open your Endorphin "bin" folder (the folder containing endorphin.exe).
+          2. Copy ALL 4 files from this zip into that "bin" folder:
+               - opengl32.dll
+               - ReEndo_GettingStarted.html
+               - ReEndo_Logo.png
+               - ReEndo.ico
+          3. Launch endorphin.exe normally.
+
+          Nothing modifies endorphin.exe on disk, and no extra runtimes or codecs are needed.
+
+          HOW TO UNINSTALL
+          Delete opengl32.dll, ReEndo_GettingStarted.html, ReEndo_Logo.png, and ReEndo.ico
+          from your Endorphin "bin" folder.
+
+          Source & updates: https://github.com/endorphinwres/ReEndorphin
+          "@
+          Set-Content -Path (Join-Path $stage 'INSTALL.txt') -Value $installTxt -Encoding ASCII
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal
+          Get-FileHash $zip
+
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $notes = @"
+          ## ReEndorphin $tag
+
+          Drop-in 32-bit native Vulkan viewport renderer and runtime enhancements for **NaturalMotion Endorphin Learning Edition 2.7.1 (build 7332)**.
+
+          ### Installation
+          1. Download **ReEndorphin-Release.zip** below and extract it.
+          2. Copy `opengl32.dll`, `ReEndo_GettingStarted.html`, `ReEndo_Logo.png`, and `ReEndo.ico` into your Endorphin `bin\` folder (next to `endorphin.exe`).
+          3. Launch Endorphin normally.
+
+          ### Highlights
+          - Native 32-bit Vulkan viewport renderer (replaces legacy OpenGL)
+          - Fast `.obj` 3D model loading, direct-to-VRAM baking, and automatic Karma physics collision
+          - Uniform `Scale` + `Scale X / Y / Z` controls in the Property Editor for imported 3D models
+          - Native H.264 `.mp4` movie export + custom resolution selector (up to 4K) via Vulkan offscreen rendering
+          - Multi-level Undo/Redo, rolling clean backups, crash diagnostics, and Scene Tree performance optimizations
+          "@
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag "build/ReEndorphin-Release.zip" --clobber
+          } else {
+            gh release create $tag "build/ReEndorphin-Release.zip" --title "ReEndorphin $tag" --notes $notes
+          }

@@ -54,11 +54,11 @@ Gives imported `.obj` 3D models (`NMData::GraphicData` / `Geometry::MeshType`) f
 
 ## Installation
 
-1. Build `opengl32.dll` (see [Building](#building)) or grab a compiled release.
-2. Copy `opengl32.dll` into your Endorphin `bin\` folder (next to `endorphin.exe`).
+1. Download **`ReEndorphin-Release.zip`** from the [Releases](https://github.com/endorphinwres/ReEndorphin/releases) page (or build from source — see [Building](#building)).
+2. Copy `opengl32.dll` — plus the optional splash/icon assets (`ReEndo_GettingStarted.html`, `ReEndo_Logo.png`, `ReEndo.ico`) — into your Endorphin `bin\` folder (next to `endorphin.exe`).
 3. Launch Endorphin normally.
 
-To uninstall, simply delete `opengl32.dll` from the `bin\` folder.
+To uninstall, simply delete `opengl32.dll` (and the `ReEndo_*` files) from the `bin\` folder.
 
 ---
 

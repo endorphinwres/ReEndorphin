@@ -36,7 +36,7 @@ jobs:
           Copy-Item 'assets\ReEndo_Logo.png' $stage -Force
           Copy-Item 'assets\ReEndo.ico' $stage -Force
 
-          $installTxt = @"
+          $installTxt = @'
           ReEndorphin (ReEndo) - Native Vulkan Viewport & Runtime Enhancements
           For NaturalMotion Endorphin Learning Edition 2.7.1 (build 7332)
           ====================================================================
@@ -47,13 +47,20 @@ jobs:
           - Endorphin Learning Edition 2.7.1 (build 7332)
 
           HOW TO INSTALL
-          1. Open your Endorphin "bin" folder (the folder containing endorphin.exe).
-          2. Copy ALL 4 files from this zip into that "bin" folder:
+          1. Extract all files from ReEndorphin-Release.zip.
+          2. Find your Endorphin installation folder and open its "bin" subfolder
+             (the folder containing endorphin.exe):
+               - Default location:
+                 C:\Program Files (x86)\NaturalMotion\endorphin Learning Edition 2.7.1\bin\
+               - Quick tip: Right-click your Endorphin desktop/Start Menu shortcut
+                 and click "Open file location" to jump straight to the bin folder.
+          3. Place ALL 4 files from this zip directly into that "bin" folder
+             (right next to endorphin.exe, NOT the parent folder):
                - opengl32.dll
                - ReEndo_GettingStarted.html
                - ReEndo_Logo.png
                - ReEndo.ico
-          3. Launch endorphin.exe normally.
+          4. Launch endorphin.exe normally.
 
           Nothing modifies endorphin.exe on disk, and no extra runtimes or codecs are needed.
 
@@ -62,7 +69,7 @@ jobs:
           from your Endorphin "bin" folder.
 
           Source & updates: https://github.com/endorphinwres/ReEndorphin
-          "@
+          '@
           Set-Content -Path (Join-Path $stage 'INSTALL.txt') -Value $installTxt -Encoding ASCII
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal
           Get-FileHash $zip
@@ -73,15 +80,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
-          $notes = @"
-          ## ReEndorphin $tag
+          $notesTemplate = @'
+          ## ReEndorphin __TAG__
 
           Drop-in 32-bit native Vulkan viewport renderer and runtime enhancements for **NaturalMotion Endorphin Learning Edition 2.7.1 (build 7332)**.
 
           ### Installation
           1. Download **ReEndorphin-Release.zip** below and extract it.
-          2. Copy `opengl32.dll`, `ReEndo_GettingStarted.html`, `ReEndo_Logo.png`, and `ReEndo.ico` into your Endorphin `bin\` folder (next to `endorphin.exe`).
-          3. Launch Endorphin normally.
+          2. Open your Endorphin installation folder and go into the **`bin`** subfolder (the folder where `endorphin.exe` is located):
+             - **Default path:** `C:\Program Files (x86)\NaturalMotion\endorphin Learning Edition 2.7.1\bin\`
+             - **Quick way to find it:** Right-click your Endorphin shortcut and click **Open file location** — it will take you straight into the `bin` folder.
+          3. Place all 4 extracted files (`opengl32.dll`, `ReEndo_GettingStarted.html`, `ReEndo_Logo.png`, and `ReEndo.ico`) directly into that **`bin`** folder next to `endorphin.exe` (not the outer install folder).
+          4. Launch Endorphin normally.
+
+          > To uninstall, simply delete those 4 files from your Endorphin `bin` folder. `endorphin.exe` is never modified on disk.
 
           ### Highlights
           - Native 32-bit Vulkan viewport renderer (replaces legacy OpenGL)
@@ -90,10 +102,14 @@ jobs:
           - Uniform `Scale` + `Scale X / Y / Z` controls in the Property Editor for imported 3D models
           - Native H.264 `.mp4` movie export + custom resolution selector (up to 4K) via Vulkan offscreen rendering
           - Multi-level Undo/Redo, rolling clean backups, crash diagnostics, and Scene Tree performance optimizations
-          "@
+          '@
+          $notes = $notesTemplate.Replace('__TAG__', $tag)
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release_notes.md'
+          Set-Content -Path $notesFile -Value $notes -Encoding UTF8
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag "build/ReEndorphin-Release.zip" --clobber
+            gh release edit $tag --title "ReEndorphin $tag" --notes-file $notesFile
           } else {
-            gh release create $tag "build/ReEndorphin-Release.zip" --title "ReEndorphin $tag" --notes $notes
+            gh release create $tag "build/ReEndorphin-Release.zip" --title "ReEndorphin $tag" --notes-file $notesFile
           }

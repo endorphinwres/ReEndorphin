@@ -59,11 +59,14 @@ Speeds up heavy multi-body collision islands (where characters + props merge int
 
 ## Installation
 
-1. Download **`ReEndorphin-Release.zip`** from the [Releases](https://github.com/endorphinwres/ReEndorphin/releases) page (or build from source — see [Building](#building)).
-2. Copy `opengl32.dll` — plus the optional splash/icon assets (`ReEndo_GettingStarted.html`, `ReEndo_Logo.png`, `ReEndo.ico`) — into your Endorphin `bin\` folder (next to `endorphin.exe`).
-3. Launch Endorphin normally.
+1. Download **`ReEndorphin-Release.zip`** from the [Releases](https://github.com/endorphinwres/ReEndorphin/releases) page and extract it (or build from source — see [Building](#building)).
+2. Open your Endorphin installation folder and go into its **`bin`** subfolder (the folder where `endorphin.exe` is located):
+   - **Default path:** `C:\Program Files (x86)\NaturalMotion\endorphin Learning Edition 2.7.1\bin\`
+   - **Quick way to find it:** Right-click your Endorphin shortcut and click **Open file location** to jump straight into the `bin` folder.
+3. Place all 4 extracted files (`opengl32.dll`, `ReEndo_GettingStarted.html`, `ReEndo_Logo.png`, and `ReEndo.ico`) directly into that **`bin`** folder next to `endorphin.exe` (not the outer install folder).
+4. Launch Endorphin normally.
 
-To uninstall, simply delete `opengl32.dll` (and the `ReEndo_*` files) from the `bin\` folder.
+To uninstall, simply delete those 4 files from your Endorphin `bin` folder. `endorphin.exe` is never modified on disk.
 
 ---
 

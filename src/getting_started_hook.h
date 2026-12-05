@@ -238,13 +238,75 @@ static void applyAppIconToWindow(HWND hwnd) {
     InterlockedIncrement(&g_stats.windowsIconApplied);
 }
 
+static HWND    g_mainTitleHwnd     = nullptr;
+static WNDPROC g_origMainTitleProc = nullptr;
+
+static bool rewriteMainWindowTitle(const char* src, std::string& out) {
+    if (!src || !src[0]) return false;
+    static const char kOldFull[]  = "endorphin 2.7 Learning Edition - NaturalMotion";
+    static const char kOldShort[] = "endorphin 2.7 Learning Edition";
+    static const char kNewBrand[] = "ReEndorphin - Unfucked Edition - NaturalMotion/eNDo";
+
+    const char* hit = strstr(src, kOldFull);
+    size_t hitLen = sizeof(kOldFull) - 1;
+    if (!hit) {
+        hit = strstr(src, kOldShort);
+        hitLen = sizeof(kOldShort) - 1;
+    }
+    if (!hit) return false;
+
+    out.assign(src, static_cast<size_t>(hit - src));
+    out += kNewBrand;
+    out += (hit + hitLen);
+    return true;
+}
+
+static LRESULT CALLBACK mainWindowTitleProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    WNDPROC prev = g_origMainTitleProc;
+    if (msg == WM_SETTEXT && lParam != 0) {
+        std::string rewritten;
+        if (rewriteMainWindowTitle(reinterpret_cast<const char*>(lParam), rewritten)) {
+            return prev ? CallWindowProcA(prev, hWnd, msg, wParam, reinterpret_cast<LPARAM>(rewritten.c_str()))
+                        : DefWindowProcA(hWnd, msg, wParam, reinterpret_cast<LPARAM>(rewritten.c_str()));
+        }
+    } else if (msg == WM_NCDESTROY && hWnd == g_mainTitleHwnd && prev) {
+        SetWindowLongPtrA(hWnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(prev));
+        g_mainTitleHwnd = nullptr;
+        g_origMainTitleProc = nullptr;
+    }
+    return prev ? CallWindowProcA(prev, hWnd, msg, wParam, lParam)
+                : DefWindowProcA(hWnd, msg, wParam, lParam);
+}
+
+static void attachMainTitleRewriter(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    char cur[512] = {};
+    if (GetWindowTextA(hwnd, cur, static_cast<int>(sizeof(cur))) <= 0) return;
+    std::string rewritten;
+    if (!rewriteMainWindowTitle(cur, rewritten)) return;
+
+    if (g_mainTitleHwnd != hwnd) {
+        if (g_mainTitleHwnd && IsWindow(g_mainTitleHwnd) && g_origMainTitleProc) {
+            SetWindowLongPtrA(g_mainTitleHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_origMainTitleProc));
+        }
+        g_mainTitleHwnd = hwnd;
+        g_origMainTitleProc = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&mainWindowTitleProc)));
+    }
+    SetWindowTextA(hwnd, rewritten.c_str());
+}
+
 static void applyAppIconToRootOf(HWND childOrTop) {
-    if (!childOrTop || (!g_hIconSmall && !g_hIconBig)) return;
+    if (!childOrTop) return;
     HWND root = GetAncestor(childOrTop, GA_ROOT);
     if (root) {
         applyAppIconToWindow(root);
+        attachMainTitleRewriter(root);
         HWND owner = GetWindow(root, GW_OWNER);
-        if (owner) applyAppIconToWindow(owner);
+        if (owner) {
+            applyAppIconToWindow(owner);
+            attachMainTitleRewriter(owner);
+        }
     }
 }
 

@@ -15,6 +15,7 @@
 #include "mesh_fast_opt.h"
 #include "mesh_scale_prop.h"
 #include "movie_res_hook.h"
+#include "karma_solver_opt.h"
 #include "getting_started_hook.h"
 
 namespace EndorphinOpts {
@@ -452,6 +453,9 @@ static void install() {
     // 6c. Export Movie resolution selector + native Vulkan offscreen high-res rendering
     EndorphinMovieRes::install(matchBytes, writeJumpDetour);
 
+    // 6d. AVX2+FMA3 / SoA Karma sparse Cholesky solver acceleration (factorize + solveUnit)
+    EndorphinKarmaOpt::install();
+
     // 7. Custom ReEndorphin Getting Started dialog (runtime HTML + external default-browser links)
     EndorphinSplash::install(g_selfDll);
 }
@@ -492,6 +496,7 @@ static void initDiagPath(HMODULE selfDll) {
 }
 
 static void shutdown(bool processTerminating) {
+    EndorphinKarmaOpt::shutdown(processTerminating);
     EndorphinSplash::shutdown(processTerminating);
     EndorphinMeshCol::shutdown(processTerminating);
     EndorphinQoL::shutdown(processTerminating);
@@ -519,6 +524,9 @@ static void flushDiagLog() {
     char movieResBuf[256];
     EndorphinMovieRes::formatDiagSummary(movieResBuf, sizeof(movieResBuf));
     fprintf(fp, "%s\n", movieResBuf);
+    char karmaBuf[256];
+    EndorphinKarmaOpt::formatDiagSummary(karmaBuf, sizeof(karmaBuf));
+    fprintf(fp, "%s\n", karmaBuf);
     char splashBuf[256];
     EndorphinSplash::formatDiagSummary(splashBuf, sizeof(splashBuf));
     fprintf(fp, "%s\n", splashBuf);

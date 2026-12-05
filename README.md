@@ -50,6 +50,11 @@ Gives imported `.obj` 3D models (`NMData::GraphicData` / `Geometry::MeshType`) f
 - **Compact cached BVH & branch-and-bound queries**: Uses a 52-byte `ColTriangle` layout, caches built BVHs across repeated simulations (0 ms rebuild when the mesh hasn't moved), performs near-child-first branch-and-bound sphere queries, applies quantized vertex welding & outward-normal/concave-edge conditioning, and adapts narrowphase triangle caps for ultra-dense meshes (`>50k` triangles).
 - **Materials & opt-out**: Automatically uses Endorphin's scene `"default"` friction material (matching native ground/boxes). Prefix a mesh name with `mat_<MaterialName>_` (e.g. `mat_Wood_Table`) to bind any scene material, or `nocol_` (e.g. `nocol_Crowd`) to skip collision on decorative background meshes.
 
+### 5. AVX2+FMA3 Multi-Core Karma Physics Solver Acceleration (`karma_solver_opt.h`, `karma_solver_avx2.cpp`)
+Speeds up heavy multi-body collision islands (where characters + props merge into one huge constraint matrix):
+- **Vtable hooks on `keaMatrix_pcSparse_SSE`** (`factorize` at `0x00801C70`, `solveUnit` at `0x00801840`): Replaces 2002 SSE1 / x87 single-threaded sparse Cholesky factorization and multi-RHS triangular solves with zero-spill 256-bit **AVX2+FMA3** Structure-of-Arrays (SoA) kernels (with automatic SSE2 fallback on older CPUs).
+- **Multi-core giant-island parallelization**: Splits large single-island factorize panels and `solveUnit` RHS strips across up to 6 CPU cores via a lock-free warm-spinning thread pool (`KarmaThreadPool`), keeping exact FP32 physics accuracy (`maxDiff = 0.0`).
+
 ---
 
 ## Installation
@@ -90,6 +95,8 @@ build.bat test
 | `ENDORPHIN_NO_FAST_MESH=1` | Disables fast `.obj` parsing and direct-to-VRAM `Primitives::Mesh::draw` baking. |
 | `ENDORPHIN_NO_MESH_SCALE_PROP=1` | Disables exposing `Scale` / `Scale X` / `Scale Y` / `Scale Z` in the Property Editor for imported `.obj` models. |
 | `ENDORPHIN_NO_MOVIE_RES=1` | Disables H.264 `.mp4` export, the resolution selector, and offscreen high-res rendering in Export Movie. |
+| `ENDORPHIN_NO_KARMA_OPT=1` | Disables AVX2+FMA3 / SoA Karma physics sparse Cholesky solver acceleration (`factorize` + `solveUnit`). |
+| `ENDORPHIN_NO_KARMA_MT=1` | Keeps AVX2+FMA3 Karma solver enabled but disables multi-core giant-island thread-pool splitting. |
 | `ENDORPHIN_NO_CUSTOM_SPLASH=1` | Disables the custom ReEndorphin Getting Started dialog override. |
 | `ENDORPHIN_UNDO_LEVELS` | Max snapshot Undo levels (default `30`, range `1`–`200`). |
 | `ENDORPHIN_AUTOSAVE_SEC` | Clean idle autosave interval in seconds (default `180`, `0` disables). |
@@ -120,6 +127,10 @@ Diagnostic counters are written next to `opengl32.dll` as `endorphin_vk_diag.log
 │   ├── mesh_collision.h      # BVH-backed Karma McdTriangleList collision for imported 3D models
 │   ├── mesh_fast_opt.h       # Fast Wavefront .obj importer & direct-to-VRAM Mesh::draw hook
 │   ├── mesh_scale_prop.h     # Exposes Scale X/Y/Z in Property Editor for imported .obj models
+│   ├── movie_res_hook.h      # Export Movie resolution selector & native H.264 MP4 export hook
+│   ├── mp4_writer.h          # Windows Media Foundation H.264 MP4 encoder
+│   ├── karma_solver_opt.h    # Karma keaMatrix_pcSparse_SSE vtable hooks, thread pool & SSE2 fallback
+│   ├── karma_solver_avx2.cpp # Zero-spill 256-bit AVX2+FMA3 sparse Cholesky & SoA triangular solver
 │   ├── getting_started_hook.h # Runtime Getting Started dialog HTML/logo/link override
 │   ├── profiler.h            # Opt-in read-only sampling profiler
 │   ├── opengl32.def          # 123 Win32 OpenGL/WGL exports
@@ -132,6 +143,8 @@ Diagnostic counters are written next to `opengl32.dll` as `endorphin_vk_diag.log
 │   ├── test_qol.cpp          # Multi-level Undo/Redo, rolling backups & pruning verification
 │   ├── test_mesh_collision.cpp # 20k-triangle BVH exactness, ABI & speed benchmark
 │   ├── test_fast_obj.cpp       # Fast Wavefront .obj parser correctness & throughput benchmark
+│   ├── test_mp4_export.cpp     # Windows Media Foundation H.264 MP4 encode/decode round-trip test
+│   ├── test_karma_solver.cpp   # Karma sparse Cholesky accuracy, AVX2/SSE2 & multi-thread verification
 │   └── bench_vram_dl.c       # 700k verts/frame VRAM display-list benchmark
 └── third_party/vulkan/       # Khronos Vulkan C headers (Apache-2.0)
 ```

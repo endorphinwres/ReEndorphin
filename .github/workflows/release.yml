@@ -85,6 +85,7 @@ jobs:
 
           ### Highlights
           - Native 32-bit Vulkan viewport renderer (replaces legacy OpenGL)
+          - AVX2+FMA3 multi-core (up to 6 cores) Karma sparse Cholesky solver acceleration (up to 2.5x faster heavy multi-body simulations)
           - Fast `.obj` 3D model loading, direct-to-VRAM baking, and automatic Karma physics collision
           - Uniform `Scale` + `Scale X / Y / Z` controls in the Property Editor for imported 3D models
           - Native H.264 `.mp4` movie export + custom resolution selector (up to 4K) via Vulkan offscreen rendering

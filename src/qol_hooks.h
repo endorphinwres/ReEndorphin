@@ -771,6 +771,9 @@ static constexpr uintptr_t kAddrStartSimulation  = 0x004F28E0; // __thiscall voi
 static constexpr uintptr_t kAddrAppOnIdle        = 0x00465010; // __thiscall int(CWinApp*, long) [RET 4]
 static constexpr uintptr_t kAddrSetSelection     = 0x00469000; // __thiscall void(VMCSEngine*, void* vec, int flag) [RET 8]
 static constexpr uintptr_t kAddrCrashBackupExt   = 0x009396CC; // "_backup.ens\0" (12 bytes)
+static constexpr uintptr_t kAddrCrashMsgSaveFail = 0x00939518; // "endorphin performed an illegal operation while trying to save..." (95 bytes)
+static constexpr uintptr_t kAddrCrashMsgClean    = 0x00939648; // "endorphin has performed an illegal operation. No changes need..." (100 bytes)
+static constexpr uintptr_t kAddrCrashMsgPrompt   = 0x009396D8; // "endorphin has performed an illegal operation and will shut down..." (101 bytes)
 
 // Verified Endorphin internal helpers & singletons
 static constexpr uintptr_t kPtrDocSingleton      = 0x00AD6C80; // CEndorphinDoc*
@@ -1728,6 +1731,35 @@ static void install(HMODULE selfDll, MatchFn matchBytes, DetourFn writeJumpDetou
             DWORD dummy = 0;
             VirtualProtect(reinterpret_cast<void*>(kAddrCrashBackupExt), 12, oldProt, &dummy);
             g_stats.crashExtPatched = true;
+        }
+    }
+
+    // 2b. Patch "endorphin has performed an illegal operation..." crash message strings in memory
+    {
+        static const char kNewCrashMsg[] = "its fucked hope the backup worked or you saved";
+        constexpr size_t kNewCrashMsgLen = sizeof(kNewCrashMsg); // 47 bytes incl. NUL
+        struct CrashMsgPatch {
+            uintptr_t addr;
+            const char* expectedPrefix;
+            size_t slotCap;
+        };
+        static const CrashMsgPatch kCrashPatches[3] = {
+            { kAddrCrashMsgSaveFail, "endorphin performed an illegal operation",     95  },
+            { kAddrCrashMsgClean,    "endorphin has performed an illegal operation", 100 },
+            { kAddrCrashMsgPrompt,   "endorphin has performed an illegal operation", 101 },
+        };
+        for (const auto& p : kCrashPatches) {
+            size_t prefLen = strlen(p.expectedPrefix);
+            if (p.slotCap >= kNewCrashMsgLen &&
+                matchBytes(p.addr, reinterpret_cast<const uint8_t*>(p.expectedPrefix), prefLen)) {
+                DWORD oldProt = 0;
+                if (VirtualProtect(reinterpret_cast<void*>(p.addr), p.slotCap, PAGE_READWRITE, &oldProt)) {
+                    memset(reinterpret_cast<void*>(p.addr), 0, p.slotCap);
+                    memcpy(reinterpret_cast<void*>(p.addr), kNewCrashMsg, kNewCrashMsgLen);
+                    DWORD dummy = 0;
+                    VirtualProtect(reinterpret_cast<void*>(p.addr), p.slotCap, oldProt, &dummy);
+                }
+            }
         }
     }
 

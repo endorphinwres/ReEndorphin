@@ -21,7 +21,6 @@
 #include "auto_updater.h"
 #include "dock_drag_fix.h"
 #include "save_character_hook.h"
-#include "anim_retarget_hook.h"
 #include "camera_keyframes.h"
 
 namespace EndorphinOpts {
@@ -477,10 +476,7 @@ static void install() {
     // 11. Save Character (.elc) directly from Scene mode (Character -> Save Character... & File -> Save Character...)
     EndorphinCharSave::install();
 
-    // 12. Universal FBX & BVH Auto-Retargeter onto live Endorphin character skeletons
-    EndorphinAnimHook::install(matchBytes, writeJumpDetour);
-
-    // 13. In-Endorphin Camera Keyframing (Catmull-Rom spline / Slerp / Cut + Movie Export)
+    // 12. In-Endorphin Camera Keyframing (Catmull-Rom spline / Slerp / Cut + Movie Export)
     EndorphinCamKeys::install();
 
     // Wire cross-module heavy-scene & 32-bit VA cache eviction callbacks
@@ -576,9 +572,6 @@ static void flushDiagLog() {
     char charSaveBuf[256];
     EndorphinCharSave::formatDiagSummary(charSaveBuf, sizeof(charSaveBuf));
     fprintf(fp, "%s\n", charSaveBuf);
-    char animRetBuf[256];
-    EndorphinAnimHook::formatDiagSummary(animRetBuf, sizeof(animRetBuf));
-    fprintf(fp, "%s\n", animRetBuf);
     char camKeyBuf[256];
     EndorphinCamKeys::formatDiagSummary(camKeyBuf, sizeof(camKeyBuf));
     fprintf(fp, "%s\n", camKeyBuf);

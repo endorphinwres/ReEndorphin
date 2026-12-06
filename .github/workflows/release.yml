@@ -103,7 +103,6 @@ jobs:
           - Native 32-bit Vulkan viewport renderer with infinite far-clip plane, drag-selection marquee box & stippled overlay support
           - In-Endorphin **Camera Keyframes** (`View -> Camera Keyframes...`, `Shift+K` / `Shift+P`) with Smooth Spline, Linear & Cut modes, live **`Ctrl + Scroll Wheel`** FOV control, Movie Export support, and `.camkeys` auto-save/load
           - **Save Character (`.elc`)** directly from Scene mode (`Character -> Save Character...` & `File -> Save Character...`)
-          - **Universal FBX & BVH Auto-Retargeter** (powered by `ufbx`) mapping Mixamo, UE4/UE5, Unity, Blender & mocap skeletons onto Endorphin characters
           - Fast `.obj` 3D model loading, direct-to-VRAM baking, paged 1M+ triangle Karma collision BVH, and Property Editor **Scale**, **Collision** toggle & **Material** dropdown
           - AVX2+FMA3 multi-core (up to 6 cores) Karma sparse Cholesky solver acceleration (up to 2.5x faster heavy multi-body simulations)
           - Fast hardware-accelerated H.264 `.mp4` movie export (up to 4K) with live frame-by-frame viewport preview, progress bar, FPS/ETA, and Cancel

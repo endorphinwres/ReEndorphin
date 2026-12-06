@@ -852,6 +852,35 @@ static uint64_t             g_lastAutosaveMs    = 0;
 static uint64_t             g_lastIdleCheckMs   = 0;
 static uint64_t             g_sceneLoadTickMs   = 0;
 static uint64_t             g_lastSilentSaveMs  = 0;
+static uint64_t             g_loadedSceneBytes  = 0;
+static bool                 g_heavySceneHint    = false;
+
+typedef void (*FnLifecycleCb)();
+static FnLifecycleCb        g_onSceneResetCb      = nullptr;
+static FnLifecycleCb        g_onBeforeHeavySaveCb = nullptr;
+
+static void notifyHeavySceneHint() { g_heavySceneHint = true; }
+static void setSceneResetCallback(FnLifecycleCb cb) { g_onSceneResetCb = cb; }
+static void setBeforeHeavySaveCallback(FnLifecycleCb cb) { g_onBeforeHeavySaveCb = cb; }
+
+static uint64_t getFileSizeBytesA(const std::string& path) {
+    if (path.empty()) return 0;
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &fad)) return 0;
+    return (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | static_cast<uint64_t>(fad.nFileSizeLow);
+}
+
+// Large scenes (>= 4 MB .els, >= 400 ms silent save, or large imported .obj mesh) contain huge embedded 3D meshes.
+// Synchronous .els serialization on Start/Stop Simulation, autosave, or UndoClearAll would freeze the UI for seconds.
+static bool isHeavyScene() {
+    static constexpr uint64_t kHeavySceneBytes = 4ULL * 1024ULL * 1024ULL;
+    if (g_heavySceneHint) return true;
+    if (g_lastSilentSaveMs >= 400) return true;
+    if (g_loadedSceneBytes >= kHeavySceneBytes) return true;
+    const SnapshotEntry& base = g_undoHistory.lastBaseline();
+    if (base.valid() && base.size >= kHeavySceneBytes) return true;
+    return false;
+}
 typedef void (__cdecl *FnInvalidParamHandler)(const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, uintptr_t);
 typedef FnInvalidParamHandler (__cdecl *FnSetInvalidParamHandler)(FnInvalidParamHandler);
 typedef void (__cdecl *FnInvalidParamNoInfo)(void);
@@ -1251,7 +1280,9 @@ static void __fastcall hook_UndoClearAll(void* mgr, void* /*edx*/) {
     }
 
     // Scene-mutating edit that lacks native undo: snapshot into our multi-level stack!
-    if (isSceneLoaded() && !isAnySimRunning()) {
+    // Skip synchronous .els snapshot serialization on heavy scenes (huge imported 3D meshes)
+    // to prevent multi-second UI freezes on Stop/Reset Simulation or edits.
+    if (isSceneLoaded() && !isAnySimRunning() && !isHeavyScene()) {
         ClearCallerKind kind = ClearCallerKind::Unknown;
         if (retAddr >= 0x004F2F90u && retAddr < 0x004F4700u) {
             kind = ClearCallerKind::PreMutation;
@@ -1276,10 +1307,14 @@ static void onNewSceneLoaded(const char* pathOpt) {
     g_lastAutosaveMs   = now;
     g_sceneLoadTickMs  = now;
     g_lastSilentSaveMs = 0;
+    g_heavySceneHint   = false;
+    g_loadedSceneBytes = (pathOpt && pathOpt[0]) ? getFileSizeBytesA(pathOpt) : 0;
+    if (g_onSceneResetCb) g_onSceneResetCb();
     // IMPORTANT: Never call FUN_00469800/FUN_0059b5a0 during OnOpenDocument!
     // Poses aren't evaluated into the viewport buffer until after OnOpenDocument returns,
     // so saving here overwrites every character's starting pose with T-pose.
-    if (pathOpt && pathOpt[0] && fileExistsA(pathOpt)) {
+    // Also skip copying huge (>= 4 MB) .els files on load to avoid disk/hash hitches.
+    if (pathOpt && pathOpt[0] && fileExistsA(pathOpt) && g_loadedSceneBytes < (4ULL * 1024ULL * 1024ULL)) {
         g_undoHistory.resetWithBaselineFromFile(pathOpt);
     } else {
         g_undoHistory.clearAll();
@@ -1320,7 +1355,9 @@ static int __fastcall hook_DocOnNewTemplate(void* doc, void* /*edx*/, uint32_t t
 
 // ---- Hook 10: OnSaveDocument (0x004666E0) -> Pre-Save Rolling Backup ----
 static int __fastcall hook_DocOnSave(void* doc, void* /*edx*/, const char* path) {
-    if (g_cfg.maxBackups > 0 && path && path[0] && fileExistsA(path)) {
+    uint64_t existingSz = (path && path[0]) ? getFileSizeBytesA(path) : 0;
+    bool heavy = isHeavyScene() || (existingSz >= (4ULL * 1024ULL * 1024ULL));
+    if (!heavy && g_cfg.maxBackups > 0 && path && path[0] && fileExistsA(path)) {
         uint32_t pruned = 0;
         if (g_backupMgr.backupFromFile(path, path, "presave", nullptr, &pruned)) {
             InterlockedIncrement(&g_stats.cleanBackupsSaved);
@@ -1328,11 +1365,17 @@ static int __fastcall hook_DocOnSave(void* doc, void* /*edx*/, const char* path)
             if (pruned > 0) InterlockedExchangeAdd(&g_stats.backupsPruned, static_cast<LONG>(pruned));
         }
     }
+    // Free cached collision BVHs before heavy XML serialization so 32-bit endorphin.exe has max VA headroom
+    if (heavy && g_onBeforeHeavySaveCb) {
+        g_onBeforeHeavySaveCb();
+    }
     g_inDocLifecycle++;
     int res = g_origDocOnSave(doc, nullptr, path);
     g_inDocLifecycle--;
     if (res != 0 && path && path[0]) {
         g_currentScenePath = path;
+        uint64_t savedSz = getFileSizeBytesA(path);
+        if (savedSz > 0) g_loadedSceneBytes = savedSz;
     }
     return res;
 }
@@ -1364,12 +1407,14 @@ static bool takeCleanBackup(const char* tag, volatile LONG* categoryCounter, boo
 
 // ---- Hook 11: StartSimulation (0x004F28E0) -> Clean Pre-Simulation Backup ----
 static void __fastcall hook_StartSimulation(void* self, void* /*edx*/, int param2) {
-    if (!g_inSnapshotRestore && !g_inSilentSave && isSceneLoaded() && !isAnySimRunning()) {
+    if (!g_inSnapshotRestore && !g_inSilentSave && isSceneLoaded() && !isAnySimRunning() && !isHeavyScene()) {
         // Refresh baseline if edits happened right before clicking Simulate (sim exits pose edit anyway)
         if (g_undoHistory.baselineDirty()) {
             g_undoHistory.refreshBaselineIfDirty(saveSceneSilentAllowPoseExit, GetTickCount64(), 0);
         }
-        takeCleanBackup("presim", &g_stats.preSimBackups, true);
+        if (!isHeavyScene() && isSceneDirty()) {
+            takeCleanBackup("presim", &g_stats.preSimBackups, true);
+        }
         g_lastAutosaveMs = GetTickCount64();
     }
     g_origStartSimulation(self, nullptr, param2);
@@ -1384,13 +1429,11 @@ static int __fastcall hook_AppOnIdle(void* app, void* /*edx*/, long lCount) {
             // Wait >= 1.5s after scene load so Endorphin finishes evaluating starting poses first!
             bool settledAfterLoad = (g_sceneLoadTickMs == 0) || ((now - g_sceneLoadTickMs) >= 1500);
             if (settledAfterLoad && isSceneLoaded() && !isAnySimRunning() &&
-                !isAnyMouseButtonDown() && !isActivePoseSelected()) {
+                !isAnyMouseButtonDown() && !isActivePoseSelected() && !isHeavyScene()) {
                 // 1. Only refresh baseline AFTER actual user edits (never overwrite unedited loaded scenes!)
-                //    For very heavy scenes (e.g. huge embedded .obj meshes where silent save > 2.5s),
-                //    skip background idle baseline snapshots to avoid multi-second editor freezes.
-                if (g_undoHistory.baselineDirty() && g_lastSilentSaveMs <= 2500) {
+                if (g_undoHistory.baselineDirty()) {
                     uint32_t effDebounce = g_cfg.baselineDebounceMs;
-                    if (g_lastSilentSaveMs > 500) {
+                    if (g_lastSilentSaveMs > 150) {
                         uint32_t scaled = static_cast<uint32_t>(g_lastSilentSaveMs * 6);
                         if (scaled > effDebounce) effDebounce = scaled;
                     }
@@ -1398,7 +1441,7 @@ static int __fastcall hook_AppOnIdle(void* app, void* /*edx*/, long lCount) {
                 }
 
                 // 2. Periodic clean autosave backup (only when scene is dirty & interval elapsed)
-                if (g_cfg.autosaveIntervalMs > 0 && g_cfg.maxBackups > 0 &&
+                if (!isHeavyScene() && g_cfg.autosaveIntervalMs > 0 && g_cfg.maxBackups > 0 &&
                     (now - g_lastAutosaveMs) >= g_cfg.autosaveIntervalMs) {
                     g_lastAutosaveMs = now;
                     if (isSceneDirty()) {

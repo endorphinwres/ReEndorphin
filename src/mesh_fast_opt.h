@@ -376,10 +376,16 @@ static FnObjLoadFile       g_origObjLoadFile  = nullptr;
 static FnObjParseStream    g_origObjParse     = nullptr;
 static FnPrimMeshDraw      g_origPrimMeshDraw = nullptr;
 static FnDirectBakeMeshCb  g_directBakeCb     = nullptr;
+typedef void (*FnHeavyObjCb)();
+static FnHeavyObjCb        g_onHeavyObjCb     = nullptr;
 static thread_local const char* g_tlsObjPath  = nullptr;
 
 static void setDirectBakeCallback(FnDirectBakeMeshCb cb) {
     g_directBakeCb = cb;
+}
+
+static void setHeavyObjCallback(FnHeavyObjCb cb) {
+    g_onHeavyObjCb = cb;
 }
 
 // Verified MSVC 2005 (_SECURE_SCL=1) 16-byte std::vector layout in endorphin.exe
@@ -534,11 +540,16 @@ static bool fastLoadObjFromFilePath(void* geomObj, const char* path) {
         if (!parseObjBuffer(buf.data(), buf.size(), parsed)) {
             return false;
         }
-        // Release raw 28 MB file buffer before populating Endorphin's heap to minimize 32-bit peak VA!
+        // Release raw file buffer before populating Endorphin's heap to minimize 32-bit peak VA!
+        bool isHeavyObj = (szLi.QuadPart >= 4LL * 1024 * 1024) || (parsed.faces.size() >= 50000u);
         buf.clear();
         buf.shrink_to_fit();
 
-        return populateMeshTypeFromFastObj(geomObj, parsed);
+        bool ok = populateMeshTypeFromFastObj(geomObj, parsed);
+        if (ok && isHeavyObj && g_onHeavyObjCb) {
+            g_onHeavyObjCb();
+        }
+        return ok;
     } catch (...) {
         CloseHandle(h);
         return false;

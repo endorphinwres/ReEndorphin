@@ -119,9 +119,31 @@ int main(void) {
     printf("Marquee box stipple test: top=%d/%d bot=%d left=%d right=%d center=(%u,%u,%u) [expect ~90/~90 ~90 ~60 ~60 center=0,0,0]\n",
            topLit, topGap, botLit, leftLit, rightLit, pxMid[0], pxMid[1], pxMid[2]);
 
+    // Test 4: Extended far clipping plane (large environment zoom-out test)
+    // App requests zFar=50.0, but geometry at z=-5000.0 (100x past zFar) must still render cleanly!
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glMatrixMode(GL_PROJECTION); glLoadIdentity();
+    glFrustum(-0.08, 0.08, -0.06, 0.06, 0.1, 50.0);
+    glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+    glColor3f(0.0f, 1.0f, 0.0f);
+    glBegin(GL_QUADS);
+      glVertex3f(-2000.0f, -2000.0f, -5000.0f);
+      glVertex3f( 2000.0f, -2000.0f, -5000.0f);
+      glVertex3f( 2000.0f,  2000.0f, -5000.0f);
+      glVertex3f(-2000.0f,  2000.0f, -5000.0f);
+    glEnd();
+    unsigned char pxFar[4] = {0};
+    glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pxFar);
+    printf("Far-clip extend test (z=-5000 with zFar=50): center=(%u,%u,%u) [expect 0,255,0]\n",
+           pxFar[0], pxFar[1], pxFar[2]);
+
     wglDeleteContext(hrc);
     ReleaseDC(hwnd, hdc);
     DestroyWindow(hwnd);
     return (pxL[0] == 255 && pxR[1] == 255 && pxB[2] == 255 &&
-            topLit > 40 && topGap > 40 && botLit > 40 && leftLit > 30 && rightLit > 30 && pxMid[0] == 0) ? 0 : 1;
+            topLit > 40 && topGap > 40 && botLit > 40 && leftLit > 30 && rightLit > 30 && pxMid[0] == 0 &&
+            pxFar[0] == 0 && pxFar[1] == 255 && pxFar[2] == 0) ? 0 : 1;
 }

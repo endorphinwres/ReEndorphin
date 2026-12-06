@@ -470,6 +470,11 @@ static void install() {
 
     // 10. Multi-monitor DWM fix for MFC80 docking pane drag-rect ghosting/artifacts
     EndorphinDockFix::install();
+
+    // Wire cross-module heavy-scene & 32-bit VA cache eviction callbacks
+    EndorphinMeshFast::setHeavyObjCallback(&EndorphinQoL::notifyHeavySceneHint);
+    EndorphinQoL::setSceneResetCallback(&EndorphinMeshCol::clearBvhCache);
+    EndorphinQoL::setBeforeHeavySaveCallback(&EndorphinMeshCol::clearBvhCache);
 }
 
 static inline void formatDiagSummary(char* buf, size_t cap) {

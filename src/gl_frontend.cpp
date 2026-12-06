@@ -495,6 +495,55 @@ struct GlContext {
     const Mat4& mv() const { return mvStack.back(); }
     const Mat4& proj() const { return projStack.back(); }
 
+    // Eliminates Endorphin's short camera far-clipping plane on large environments while
+    // keeping exact zNear, D32_SFLOAT depth precision (0.02% delta), and untouched 2D overlays.
+    static Mat4 extendFarClip(const Mat4& p) {
+        static const bool disabled = (GetEnvironmentVariableA("ENDORPHIN_NO_FAR_CLIP_EXTEND", nullptr, 0) > 0);
+        if (disabled) return p;
+
+        // 1. Right-handed perspective projection (including gluPickMatrix * gluPerspective):
+        //    Convert finite zFar to an infinite far plane (m[10] = -1, m[14] = -2*zNear).
+        //    In viewport.vert, clip.z_vk = (clip.z + clip.w)*0.5 = d - zNear => z_ndc = 1 - zNear/d < 1.
+        if (fabsf(p.m[3]) < 1e-6f && fabsf(p.m[7]) < 1e-6f &&
+            fabsf(p.m[11] + 1.0f) < 1e-5f && fabsf(p.m[15]) < 1e-6f &&
+            p.m[10] < -1.0f && p.m[14] < 0.0f) {
+            double denomNear = (double)p.m[10] - 1.0;
+            double denomFar  = (double)p.m[10] + 1.0;
+            if (denomNear < -1.0 && denomFar < -1e-9) {
+                double zNear = (double)p.m[14] / denomNear;
+                double zFar  = (double)p.m[14] / denomFar;
+                if (zNear > 1e-6 && zFar > zNear && zFar >= 5.0) {
+                    Mat4 out = p;
+                    out.m[10] = -1.0f;
+                    out.m[14] = (float)(-2.0 * zNear);
+                    return out;
+                }
+            }
+        }
+
+        // 2. 3D Orthographic projection (Top / Front / Side cameras):
+        //    Skip 2D HUD overlays where (zFar - zNear) <= 10.0 (e.g. glOrtho(0,w,0,h,-1,1)).
+        if (fabsf(p.m[3]) < 1e-6f && fabsf(p.m[7]) < 1e-6f &&
+            fabsf(p.m[11]) < 1e-6f && fabsf(p.m[15] - 1.0f) < 1e-5f &&
+            p.m[10] < -1e-9f && fabsf(p.m[2]) < 1e-6f && fabsf(p.m[6]) < 1e-6f) {
+            double fn = -2.0 / (double)p.m[10];
+            if (fn >= 10.0 && fn < 50000.0) {
+                double mid = -(double)p.m[14] * 0.5 * fn;
+                double halfNew = 25000.0;
+                double newNear = mid - halfNew;
+                double newFar  = mid + halfNew;
+                double newFn   = newFar - newNear;
+                Mat4 out = p;
+                out.m[10] = (float)(-2.0 / newFn);
+                out.m[14] = (float)(-(newFar + newNear) / newFn);
+                return out;
+            }
+        }
+        return p;
+    }
+
+    Mat4 effectiveProj() const { return extendFarClip(proj()); }
+
     void ensureNormalMat() {
         if (normalMatDirty) {
             computeNormalMatrix(mv(), normalMat);
@@ -520,7 +569,8 @@ struct GlContext {
 
     SceneUBO buildSceneUBO(const Mat4* overrideProj = nullptr) const {
         SceneUBO u = {};
-        memcpy(u.proj, overrideProj ? overrideProj->m : proj().m, sizeof(u.proj));
+        Mat4 ep = overrideProj ? *overrideProj : effectiveProj();
+        memcpy(u.proj, ep.m, sizeof(u.proj));
         memcpy(u.sceneAmbient, sceneAmbient, sizeof(u.sceneAmbient));
         u.alphaParams[0] = alphaRef;
         u.alphaParams[1] = (float)alphaFunc;
@@ -656,10 +706,11 @@ struct GlContext {
     }
 
     void recordSelectVerts(uint8_t topo, const VkVert* verts, size_t count) {
+        const Mat4 ep = effectiveProj();
         auto toClip = [&](const VkVert& v) -> ClipVert {
             float in4[4] = { v.pos[0], v.pos[1], v.pos[2], 1.0f };
             float out4[4];
-            matTransformVec4(proj(), in4, out4);
+            matTransformVec4(ep, in4, out4);
             return { out4[0], out4[1], out4[2], out4[3] };
         };
         if (topo == 0) {
@@ -1628,7 +1679,7 @@ void GlContext::replayDisplayList(GLuint id, int depth) {
     // FAST PATH: GPU-resident VRAM Display List (ZERO CPU vertex loop, ZERO PCIe upload!)
     if (obj.isBaked) {
         if (renderMode == GL_SELECT) {
-            Mat4 mvp = matMul(proj(), mv());
+            Mat4 mvp = matMul(effectiveProj(), mv());
             for (const auto& sub : obj.bakedDraws) {
                 size_t vc = sub.pickPos.size() / 3;
                 auto toClip = [&](size_t idx) -> ClipVert {

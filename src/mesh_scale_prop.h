@@ -5,8 +5,10 @@
 #include <windows.h>
 #include <cmath>
 #include <cstdint>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <unordered_map>
 
 namespace EndorphinMeshScaleProp {
 
@@ -21,7 +23,12 @@ struct MeshScalePropStats {
     volatile LONG scaleRowsAdded = 0;
     volatile LONG scaleEditsApplied = 0;
     volatile LONG uniformEditsApplied = 0;
+    volatile LONG matRowsAdded = 0;
+    volatile LONG matEditsApplied = 0;
+    volatile LONG colRowsAdded = 0;
+    volatile LONG colEditsApplied = 0;
     uint32_t templateValKind = 12;
+    uint32_t matValKind      = 0;
     uint32_t appliedStepMode = 1;
     double   appliedStepVal  = 0.01;
 };
@@ -46,15 +53,21 @@ static constexpr uintptr_t kPtrNullValType              = 0x00B599BC; // global 
 static constexpr uintptr_t kVtblGeometry                = 0x0095F88C; // Geometry::vftable
 static constexpr uintptr_t kVtblGraphicData             = 0x0095AC64; // NMData::GraphicData::vftable
 static constexpr uintptr_t kVtblParam0RW                = 0x0095FFD4; // ReadWriteMethodType<Geometry, param0> vftable (48 slots)
+static constexpr uintptr_t kVtblDynamicEnumMat          = 0x0096552C; // DynamicEnumType<CollisionModelDataBase, Material> vftable (48 slots)
+static constexpr uintptr_t kVtblBoolRW                  = 0x00964E1C; // ReadWriteMethodType<CollisionModelData, bool> vftable (reads byte at +0x19C)
+static constexpr uintptr_t kPtrMatListBegin             = 0x00B44C08; // std::vector<msvc8::string>::_Myfirst (stride 0x1C)
+static constexpr uintptr_t kPtrMatListEnd               = 0x00B44C0C; // std::vector<msvc8::string>::_Mylast
 static constexpr uintptr_t kVtblSlotMeshTypeGetProp     = 0x009608A4; // MeshType::vftable[0x48] -> 0x005B43B0
 static constexpr uintptr_t kAddrOrigMeshTypeGetProp     = 0x005B43B0; // __thiscall ValPtr*(MeshType*, ValPtr* out, uint32_t propId, void* geom) [RET 0xC]
 
 // Verified Property IDs in Endorphin's global table (0x00A9ECE8)
-static constexpr uint32_t kPropIdGeometry = 0x09C; // "Geometry"
-static constexpr uint32_t kPropIdGraphic  = 0x0A3; // "Graphic" ("Graphical Object")
-static constexpr uint32_t kPropIdHeight   = 0x271; // "height"
-static constexpr uint32_t kPropIdLength   = 0x29E; // "length"
-static constexpr uint32_t kPropIdRadius   = 0x2F7; // "radius"
+static constexpr uint32_t kPropIdGeometry         = 0x09C; // "Geometry"
+static constexpr uint32_t kPropIdGraphic          = 0x0A3; // "Graphic" ("Graphical Object")
+static constexpr uint32_t kPropIdCollisionEnabled = 0x223; // "collisionEnabled" -> Collision toggle checkbox
+static constexpr uint32_t kPropIdHeight           = 0x271; // "height"
+static constexpr uint32_t kPropIdLength           = 0x29E; // "length"
+static constexpr uint32_t kPropIdMaterial         = 0x2B4; // "material" -> Collision material dropdown
+static constexpr uint32_t kPropIdRadius           = 0x2F7; // "radius"
 static constexpr uint32_t kPropIdScale    = 0x317; // "scale"  -> Uniform Scale (X, Y, Z proportionally)
 static constexpr uint32_t kPropIdScale0   = 0x318; // "scale0" -> MeshType::param0 (X)
 static constexpr uint32_t kPropIdScale1   = 0x319; // "scale1" -> MeshType::param1 (Y)
@@ -94,6 +107,8 @@ typedef ValPtr* (__fastcall *FnIterGetAttrVal)(PropIter* it, void* edx, ValPtr* 
 typedef PropIter* (__fastcall *FnIterGetSubSource)(PropIter* it, void* edx, PropIter* out, uint32_t propId);
 typedef ValPtr* (__fastcall *FnMeshTypeGetProp)(void* meshType, void* edx, ValPtr* out, uint32_t propId, void* geom);
 typedef float   (__fastcall *FnValGetFloat)(void* valType, void* edx, ValPtr* vp);
+typedef int     (__fastcall *FnValGetInt)(void* valType, void* edx, ValPtr* vp);
+typedef uint8_t (__fastcall *FnValGetBool)(void* valType, void* edx, ValPtr* vp);
 typedef void    (__fastcall *FnValRelease)(void* valType, void* edx, ValPtr* vp);
 typedef void    (__fastcall *FnGeomSetParam)(void* geom, void* edx, float val);
 typedef void    (__fastcall *FnPrimSetSize)(void* vpPrim, void* edx, const float* size4);
@@ -113,14 +128,123 @@ static FnGeomSetParam     g_origSetParam2        = nullptr;
 
 // Persistent synthetic AttributeDef descriptors: [0]=Scale (uniform), [1]=Scale X, [2]=Scale Y, [3]=Scale Z
 static uint8_t* g_scaleAttrDefs[4] = { nullptr, nullptr, nullptr, nullptr };
+static uint8_t* g_materialAttrDef  = nullptr;
+static uint8_t* g_collisionAttrDef = nullptr;
 
 // Custom ValueType singleton for Uniform Scale (clones param0_RW vtable, overrides setValue [0xA4])
 static void*  g_uniformScaleVtbl[48] = {};
 static void*  g_uniformScaleTypeObj  = nullptr;
 static bool   g_uniformVtblInit      = false;
 
+// Custom ValueType singleton for 3D Model Material dropdown (clones DynamicEnumType<CollisionModelDataBase> 0x0096552C)
+// Slot [0] holds the MSVC RTTI CompleteObjectLocator* from (kVtblDynamicEnumMat - 4) so dynamic_cast<DynamicEnum*> succeeds!
+static void*  g_meshMatVtblRaw[49]   = {};
+static void*  g_meshMatTypeObj       = nullptr;
+static bool   g_meshMatVtblInit      = false;
+
+// Custom ValueType singleton for 3D Model Collision toggle checkbox (clones ReadWriteMethodType<CollisionModelData, bool> 0x00964E1C)
+static void*  g_meshColVtblRaw[49]   = {};
+static void*  g_meshColTypeObj       = nullptr;
+static bool   g_meshColVtblInit      = false;
+
+// Proxy layout matching CollisionModelDataBase::getMaterialNameIndex (+0x17C) & CollisionModelData::collidesWithParent (+0x19C)
+struct alignas(8) MeshMaterialProxy {
+    uint8_t pad0[0x17C];
+    uint8_t matNameStr[0x1C]; // +0x17C: real MSVCP80 std::string (read by 0x005C3FB0)
+    int32_t matIndex;         // +0x198: cached index
+    uint8_t colEnabled;       // +0x19C: bool (read by 0x005B6470 across all 48 slots of kVtblBoolRW!)
+    uint8_t pad1[3];          // +0x19D: alignment
+    void*   graphicNode;      // +0x1A0: owning NMData::GraphicData*
+};
+static_assert(offsetof(MeshMaterialProxy, matNameStr) == 0x17C, "matNameStr must be at +0x17C");
+static_assert(offsetof(MeshMaterialProxy, matIndex)   == 0x198, "matIndex must be at +0x198");
+static_assert(offsetof(MeshMaterialProxy, colEnabled) == 0x19C, "colEnabled must be at +0x19C");
+
+static std::unordered_map<void*, MeshMaterialProxy*> g_matProxies;
+
+static void setMsvc8String(void* dstStrObj, const char* text);
 static void notifyGraphicViewportPrimIfMesh(void* geom);
 static inline float sanitizeScaleForMesh(void* geom, float val);
+
+static MeshMaterialProxy* getOrCreateMaterialProxy(void* geom) {
+    if (!geom) return nullptr;
+    uint8_t* g = reinterpret_cast<uint8_t*>(geom);
+    if (*reinterpret_cast<const uintptr_t*>(g) != kVtblGeometry) return nullptr;
+    if (*reinterpret_cast<const int*>(g + 0x08) != 15) return nullptr; // MeshType only
+    uint8_t* gd = g - 0x154;
+    if (*reinterpret_cast<const uintptr_t*>(gd) != kVtblGraphicData) return nullptr;
+
+    auto it = g_matProxies.find(gd);
+    MeshMaterialProxy* proxy = (it != g_matProxies.end()) ? it->second : nullptr;
+    if (!proxy) {
+        auto fnCtorDef = *reinterpret_cast<FnMsvc8CtorDef const*>(kIatMsvc8StrCtorDef);
+        if (!fnCtorDef) return nullptr;
+        proxy = new MeshMaterialProxy();
+        memset(proxy, 0, sizeof(MeshMaterialProxy));
+        fnCtorDef(proxy->matNameStr, nullptr);
+        proxy->graphicNode = gd;
+        g_matProxies[gd] = proxy;
+    }
+
+    std::string curMat = EndorphinMeshCol::getGraphicMaterialOverride(gd);
+    setMsvc8String(proxy->matNameStr, curMat.c_str());
+    proxy->colEnabled = EndorphinMeshCol::isGraphicCollisionEnabled(gd) ? 1u : 0u;
+    return proxy;
+}
+
+static void __fastcall meshMaterial_setValue(void* /*valType*/, void* /*edx*/, ValPtr* dst, ValPtr* src) {
+    if (!dst || !dst->data || !src || !src->type) return;
+    auto* proxy = reinterpret_cast<MeshMaterialProxy*>(dst->data);
+    if (!proxy->graphicNode) return;
+
+    void** srcVtbl = *reinterpret_cast<void***>(src->type);
+    if (!srcVtbl || !srcVtbl[2]) return;
+    int newIdx = reinterpret_cast<FnValGetInt>(srcVtbl[2])(src->type, nullptr, src);
+
+    const uint8_t* begin = *reinterpret_cast<const uint8_t* const*>(kPtrMatListBegin);
+    const uint8_t* end   = *reinterpret_cast<const uint8_t* const*>(kPtrMatListEnd);
+    if (!begin || !end || end <= begin) return;
+    int count = static_cast<int>((end - begin) / 0x1Cu);
+    if (newIdx < 0 || newIdx >= count) return;
+
+    auto fnCStr = *reinterpret_cast<FnMsvc8CStr const*>(kIatMsvc8StrCStr);
+    if (!fnCStr) return;
+    const char* matName = fnCStr(begin + static_cast<size_t>(newIdx) * 0x1Cu, nullptr);
+    if (!matName || !matName[0]) matName = "default";
+
+    proxy->matIndex = newIdx;
+    setMsvc8String(proxy->matNameStr, matName);
+    EndorphinMeshCol::setGraphicMaterialOverride(proxy->graphicNode, matName);
+    InterlockedIncrement(&g_stats.matEditsApplied);
+}
+
+static void ensureMeshMaterialVtbl() {
+    if (g_meshMatVtblInit) return;
+    memcpy(g_meshMatVtblRaw, reinterpret_cast<const void*>(kVtblDynamicEnumMat - sizeof(void*)), sizeof(g_meshMatVtblRaw));
+    g_meshMatVtblRaw[1 + (0xA4 / 4)] = reinterpret_cast<void*>(&meshMaterial_setValue);
+    g_meshMatTypeObj = &g_meshMatVtblRaw[1];
+    g_meshMatVtblInit = true;
+}
+
+static void __fastcall meshCol_setValue(void* /*valType*/, void* /*edx*/, ValPtr* dst, ValPtr* src) {
+    if (!dst || !dst->data || !src || !src->type) return;
+    auto* proxy = reinterpret_cast<MeshMaterialProxy*>(dst->data);
+    if (!proxy->graphicNode) return;
+    void** srcVtbl = *reinterpret_cast<void***>(src->type);
+    if (!srcVtbl || !srcVtbl[3]) return;
+    uint8_t enabled = reinterpret_cast<FnValGetBool>(srcVtbl[3])(src->type, nullptr, src);
+    proxy->colEnabled = enabled ? 1u : 0u;
+    EndorphinMeshCol::setGraphicCollisionEnabled(proxy->graphicNode, enabled != 0);
+    InterlockedIncrement(&g_stats.colEditsApplied);
+}
+
+static void ensureMeshCollisionVtbl() {
+    if (g_meshColVtblInit) return;
+    memcpy(g_meshColVtblRaw, reinterpret_cast<const void*>(kVtblBoolRW - sizeof(void*)), sizeof(g_meshColVtblRaw));
+    g_meshColVtblRaw[1 + (0xA4 / 4)] = reinterpret_cast<void*>(&meshCol_setValue);
+    g_meshColTypeObj = &g_meshColVtblRaw[1];
+    g_meshColVtblInit = true;
+}
 
 static void __fastcall uniformScale_setValue(void* /*valType*/, void* /*edx*/, ValPtr* dst, ValPtr* src) {
     if (!dst || !dst->data || !src || !src->type) return;
@@ -173,6 +297,24 @@ static ValPtr* __fastcall hook_MeshTypeGetProp(void* meshType, void* /*edx*/,
         out->data = geom;
         out->type = &g_uniformScaleTypeObj;
         return out;
+    }
+    if (propId == kPropIdMaterial && out && geom) {
+        MeshMaterialProxy* proxy = getOrCreateMaterialProxy(geom);
+        if (proxy) {
+            ensureMeshMaterialVtbl();
+            out->data = proxy;
+            out->type = &g_meshMatTypeObj;
+            return out;
+        }
+    }
+    if (propId == kPropIdCollisionEnabled && out && geom) {
+        MeshMaterialProxy* proxy = getOrCreateMaterialProxy(geom);
+        if (proxy) {
+            ensureMeshCollisionVtbl();
+            out->data = proxy;
+            out->type = &g_meshColTypeObj;
+            return out;
+        }
     }
     return g_origMeshTypeGetProp(meshType, nullptr, out, propId, geom);
 }
@@ -382,6 +524,83 @@ static void exposeExistingScaleAttrs(uint8_t* schemaNode, void* schemaDb) {
     }
 }
 
+static bool ensureMaterialAttrDef() {
+    if (g_materialAttrDef) return true;
+    static constexpr uint32_t kValKindDynamicEnum = 10u; // Verified: 0x0041FC3C[10 - 2] = case 5 -> 0x0041EC37
+    g_stats.matValKind = kValKindDynamicEnum;
+
+    auto fnNew  = reinterpret_cast<FnExeNew>(kAddrExeNew);
+    auto fnCtor = reinterpret_cast<FnAttrDefCtor>(kAddrAttrDefCtor);
+    uint8_t* def = reinterpret_cast<uint8_t*>(fnNew(0x158));
+    if (!def) return false;
+    fnCtor(def, nullptr, 0, 0);
+    setMsvc8String(def + 0x10, "material");
+    setMsvc8String(def + 0x54, "Material");
+    setMsvc8String(def + 0x78, "Collision material assigned to this 3D model (controls friction & bounciness).");
+    *reinterpret_cast<uint32_t*>(def + 0x48) = kValKindDynamicEnum;
+    *reinterpret_cast<uint32_t*>(def + 0x4C) = kPropIdMaterial;
+    def[0xB1] = 1;
+    def[0xBB] = 1;
+    g_materialAttrDef = def;
+    return true;
+}
+
+static bool ensureCollisionAttrDef() {
+    if (g_collisionAttrDef) return true;
+    static constexpr uint32_t kValKindBoolCheckbox = 16u; // Verified: 0x0041FC3C[16 - 2] = case 7 -> 0x0041EACB
+
+    auto fnNew  = reinterpret_cast<FnExeNew>(kAddrExeNew);
+    auto fnCtor = reinterpret_cast<FnAttrDefCtor>(kAddrAttrDefCtor);
+    uint8_t* def = reinterpret_cast<uint8_t*>(fnNew(0x158));
+    if (!def) return false;
+    fnCtor(def, nullptr, 0, 0);
+    setMsvc8String(def + 0x10, "collisionEnabled");
+    setMsvc8String(def + 0x54, "Collision");
+    setMsvc8String(def + 0x78, "Enable or disable physics collision for this 3D model.");
+    *reinterpret_cast<uint32_t*>(def + 0x48) = kValKindBoolCheckbox;
+    *reinterpret_cast<uint32_t*>(def + 0x4C) = kPropIdCollisionEnabled;
+    def[0xB1] = 1;
+    def[0xBB] = 1;
+    g_collisionAttrDef = def;
+    return true;
+}
+
+static void addCollisionAndMaterialRows(void* propMgr, void* parentUiItem, PropIter* geomIter, PropIter* parentIter) {
+    if (!propMgr || !parentUiItem || !geomIter || !parentIter) return;
+
+    auto fnCtorDef = *reinterpret_cast<FnMsvc8CtorDef const*>(kIatMsvc8StrCtorDef);
+    auto fnDtor    = *reinterpret_cast<FnMsvc8Dtor const*>(kIatMsvc8StrDtor);
+    if (!fnCtorDef || !fnDtor) return;
+
+    alignas(8) uint8_t emptyStr[64];
+    memset(emptyStr, 0, sizeof(emptyStr));
+    fnCtorDef(emptyStr, nullptr);
+
+    void* nullValType = *reinterpret_cast<void* const*>(kPtrNullValType);
+    auto fnGetAttrVal = reinterpret_cast<FnIterGetAttrVal>(kAddrIterGetAttrVal);
+    auto fnAddRow     = reinterpret_cast<FnAddPropertyRow>(kAddrPropMgrAddPropertyRow);
+
+    auto addOneRow = [&](uint8_t* attrDef, volatile LONG* counter) {
+        if (!attrDef) return;
+        ValPtr vp = { nullptr, nullptr };
+        fnGetAttrVal(geomIter, nullptr, &vp, attrDef);
+        if (vp.type && vp.type != nullValType) {
+            fnAddRow(propMgr, nullptr, attrDef, &vp, parentUiItem, geomIter, parentIter, emptyStr);
+            if (counter) InterlockedIncrement(counter);
+        }
+        if (vp.type) {
+            void** vtbl = *reinterpret_cast<void***>(vp.type);
+            if (vtbl && vtbl[0x78 / 4]) {
+                reinterpret_cast<FnValRelease>(vtbl[0x78 / 4])(vp.type, nullptr, &vp);
+            }
+        }
+    };
+
+    if (ensureCollisionAttrDef()) addOneRow(g_collisionAttrDef, &g_stats.colRowsAdded);
+    if (ensureMaterialAttrDef())  addOneRow(g_materialAttrDef,  &g_stats.matRowsAdded);
+    fnDtor(emptyStr, nullptr);
+}
+
 static void addScaleRowsToGeomUi(void* propMgr, const uint8_t* geomSchema, void* schemaDb,
                                  void* geomPropItem, PropIter* geomIter, PropIter* parentIter,
                                  bool includeUniform, bool includeAxes) {
@@ -488,6 +707,7 @@ static void __fastcall hook_PopulateChildren(void* propMgr, void* /*edx*/,
         bool needAxes    = !schemaHasAttrPropId(geomSchema, kPropIdScale0);
         addScaleRowsToGeomUi(propMgr, geomSchema, schemaDb, geomPropItem, &geomIter, &srcIter,
                              needUniform, needAxes);
+        addCollisionAndMaterialRows(propMgr, graphicPropItem, &geomIter, &srcIter);
     }
 }
 
@@ -589,7 +809,7 @@ static void install(MatchFn matchBytes, DetourFn writeJumpDetour) {
 static inline void formatDiagSummary(char* buf, size_t cap) {
     snprintf(buf, cap,
              "meshScalePropActive=%d setHooks=%d uniformHook=%d calls=%ld graphic=%ld geom=%ld "
-             "injected=%ld rowsAdded=%ld edits=%ld uniEdits=%ld valKind=%u stepMode=%u stepVal=%.4f",
+             "injected=%ld rowsAdded=%ld edits=%ld uniEdits=%ld matRows=%ld matEdits=%ld colRows=%ld colEdits=%ld matVk=%u valKind=%u stepMode=%u stepVal=%.4f",
              g_stats.active ? 1 : 0,
              g_stats.setParamHooksActive ? 1 : 0,
              g_stats.uniformScaleHookActive ? 1 : 0,
@@ -600,6 +820,11 @@ static inline void formatDiagSummary(char* buf, size_t cap) {
              g_stats.scaleRowsAdded,
              g_stats.scaleEditsApplied,
              g_stats.uniformEditsApplied,
+             g_stats.matRowsAdded,
+             g_stats.matEditsApplied,
+             g_stats.colRowsAdded,
+             g_stats.colEditsApplied,
+             g_stats.matValKind,
              g_stats.templateValKind,
              g_stats.appliedStepMode,
              g_stats.appliedStepVal);

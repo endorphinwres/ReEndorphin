@@ -100,15 +100,15 @@ jobs:
           > To uninstall, simply delete those 4 files from your Endorphin `bin` folder. `endorphin.exe` is never modified on disk.
 
           ### Highlights
-          - Native 32-bit Vulkan viewport renderer with full drag-selection marquee box & stippled overlay support
+          - Native 32-bit Vulkan viewport renderer with infinite far-clip plane, drag-selection marquee box & stippled overlay support
+          - In-Endorphin **Camera Keyframes** (`View -> Camera Keyframes...`, `Shift+K` / `Shift+P`) with Smooth Spline, Linear & Cut modes, live **`Ctrl + Scroll Wheel`** FOV control, Movie Export support, and `.camkeys` auto-save/load
+          - **Save Character (`.elc`)** directly from Scene mode (`Character -> Save Character...` & `File -> Save Character...`)
+          - **Universal FBX & BVH Auto-Retargeter** (powered by `ufbx`) mapping Mixamo, UE4/UE5, Unity, Blender & mocap skeletons onto Endorphin characters
+          - Fast `.obj` 3D model loading, direct-to-VRAM baking, paged 1M+ triangle Karma collision BVH, and Property Editor **Scale**, **Collision** toggle & **Material** dropdown
           - AVX2+FMA3 multi-core (up to 6 cores) Karma sparse Cholesky solver acceleration (up to 2.5x faster heavy multi-body simulations)
-          - Fast `.obj` 3D model loading, direct-to-VRAM baking, and automatic Karma physics collision
-          - Uniform `Scale` + `Scale X / Y / Z` controls in the Property Editor for imported 3D models
           - Fast hardware-accelerated H.264 `.mp4` movie export (up to 4K) with live frame-by-frame viewport preview, progress bar, FPS/ETA, and Cancel
-          - Reliable Win32 crash-recovery Save As backup dialog (with automatic clean snapshot fallback), multi-level Undo/Redo, and Scene Tree performance optimizations
-          - Built-in Discord Rich Presence ("Endorphin" + ReEndorphin logo)
-          - Multi-monitor DWM fix for MFC docking-pane drag artifacts (replaces desktop-DC XOR trails with a clean layered preview overlay)
-          - Automatic GitHub update checker & one-click updater (downloads latest release and restarts Endorphin cleanly)
+          - Reliable Win32 crash-recovery Save As backup dialog, multi-level Undo/Redo, heavy-scene hitch prevention, and Scene Tree performance optimizations
+          - Built-in Discord Rich Presence, multi-monitor DWM docking-pane fix, and automatic GitHub one-click updater
           '@
           $notes = $notesTemplate.Replace('__TAG__', $tag)
           $notesFile = Join-Path $env:RUNNER_TEMP 'release_notes.md'

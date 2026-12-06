@@ -856,12 +856,17 @@ static uint64_t             g_loadedSceneBytes  = 0;
 static bool                 g_heavySceneHint    = false;
 
 typedef void (*FnLifecycleCb)();
+typedef void (*FnScenePathCb)(const std::string& path);
 static FnLifecycleCb        g_onSceneResetCb      = nullptr;
 static FnLifecycleCb        g_onBeforeHeavySaveCb = nullptr;
+static FnScenePathCb        g_onSceneLoadedPathCb = nullptr;
+static FnScenePathCb        g_onSceneSavedPathCb  = nullptr;
 
 static void notifyHeavySceneHint() { g_heavySceneHint = true; }
 static void setSceneResetCallback(FnLifecycleCb cb) { g_onSceneResetCb = cb; }
 static void setBeforeHeavySaveCallback(FnLifecycleCb cb) { g_onBeforeHeavySaveCb = cb; }
+static void setSceneLoadedPathCallback(FnScenePathCb cb) { g_onSceneLoadedPathCb = cb; }
+static void setSceneSavedPathCallback(FnScenePathCb cb) { g_onSceneSavedPathCb = cb; }
 
 static uint64_t getFileSizeBytesA(const std::string& path) {
     if (path.empty()) return 0;
@@ -1310,6 +1315,7 @@ static void onNewSceneLoaded(const char* pathOpt) {
     g_heavySceneHint   = false;
     g_loadedSceneBytes = (pathOpt && pathOpt[0]) ? getFileSizeBytesA(pathOpt) : 0;
     if (g_onSceneResetCb) g_onSceneResetCb();
+    if (g_onSceneLoadedPathCb) g_onSceneLoadedPathCb(g_currentScenePath);
     // IMPORTANT: Never call FUN_00469800/FUN_0059b5a0 during OnOpenDocument!
     // Poses aren't evaluated into the viewport buffer until after OnOpenDocument returns,
     // so saving here overwrites every character's starting pose with T-pose.
@@ -1376,6 +1382,7 @@ static int __fastcall hook_DocOnSave(void* doc, void* /*edx*/, const char* path)
         g_currentScenePath = path;
         uint64_t savedSz = getFileSizeBytesA(path);
         if (savedSz > 0) g_loadedSceneBytes = savedSz;
+        if (g_onSceneSavedPathCb) g_onSceneSavedPathCb(g_currentScenePath);
     }
     return res;
 }

@@ -542,7 +542,55 @@ struct GlContext {
         return p;
     }
 
-    Mat4 effectiveProj() const { return extendFarClip(proj()); }
+    bool  camBaseProcessed = false;
+    bool  camFovOverridden = false;
+    float camOverrideFovY  = 45.0f;
+
+    bool is3dPerspectiveViewport() const {
+        const Mat4& p = proj();
+        return (vpW > 150 && vpH > 150 &&
+                fabsf(p.m[3]) < 1e-6f && fabsf(p.m[7]) < 1e-6f &&
+                fabsf(p.m[11] + 1.0f) < 1e-5f && fabsf(p.m[15]) < 1e-6f &&
+                p.m[5] > 0.1f);
+    }
+
+    void syncCameraKeyframeBase() {
+        if (camBaseProcessed || mvStack.size() != 1 || !is3dPerspectiveViewport()) return;
+        camBaseProcessed = true;
+        const Mat4& p = proj();
+        float curFovYDeg = (p.m[5] > 0.1f) ? (2.0f * atanf(1.0f / p.m[5]) * 57.2957795f) : 45.0f;
+        const Mat4& mv0 = mvStack[0];
+        bool isIdent = (fabsf(mv0.m[0] - 1.0f) < 1e-5f && fabsf(mv0.m[5] - 1.0f) < 1e-5f &&
+                        fabsf(mv0.m[10] - 1.0f) < 1e-5f && fabsf(mv0.m[12]) < 1e-5f &&
+                        fabsf(mv0.m[13]) < 1e-5f && fabsf(mv0.m[14]) < 1e-5f);
+        if (!isIdent) {
+            EndorphinCamKeys::recordLiveViewportCamera(mv0.m, curFovYDeg);
+        }
+        float overView[16];
+        float overFovY = curFovYDeg;
+        if (EndorphinCamKeys::evaluateCameraOverride(overView, overFovY)) {
+            memcpy(mvStack[0].m, overView, 64);
+            normalMatDirty = true;
+            camFovOverridden = true;
+            camOverrideFovY = overFovY;
+        } else if (EndorphinCamKeys::getManualFovOverride(overFovY)) {
+            camFovOverridden = true;
+            camOverrideFovY = overFovY;
+        } else {
+            camFovOverridden = false;
+        }
+    }
+
+    Mat4 effectiveProj() const {
+        Mat4 p = extendFarClip(proj());
+        if (camFovOverridden && is3dPerspectiveViewport() && p.m[5] > 0.1f) {
+            float newF = 1.0f / tanf(camOverrideFovY * 0.5f * 0.0174532925f);
+            float ratio = newF / p.m[5];
+            p.m[0] *= ratio;
+            p.m[5]  = newF;
+        }
+        return p;
+    }
 
     void ensureNormalMat() {
         if (normalMatDirty) {
@@ -557,6 +605,7 @@ struct GlContext {
         if (w) {
             hwnd = w;
             EndorphinSplash::applyAppIconToRootOf(w);
+            EndorphinCamKeys::attachViewportHwnd(w);
             vk.init(w);
             if (!vpExplicit && vk.isInitialized()) {
                 vpX = 0; vpY = 0;
@@ -1993,6 +2042,8 @@ void APIENTRY vk_glClearDepth(GLclampd d) {
 void APIENTRY vk_glClear(GLbitfield mask) {
     ScopedLock lk;
     if (!g_curCtx || g_curCtx->renderMode == GL_SELECT) return;
+    g_curCtx->camBaseProcessed = false;
+    g_curCtx->camFovOverridden = false;
     g_curCtx->flushBatch();
     g_curCtx->vk.clearAttachments(mask, g_curCtx->clearColor, g_curCtx->clearDepth,
                                   g_curCtx->scissorTest, g_curCtx->scX, g_curCtx->scY, g_curCtx->scW, g_curCtx->scH);
@@ -2229,7 +2280,13 @@ void APIENTRY vk_glLoadIdentity(void) {
     if (isRecording()) recCmd({DLCmdType::LoadIdentity});
     if (shouldExec()) {
         g_curCtx->activeStack().back() = Mat4::identity();
-        if (g_curCtx->matrixMode == GL_MODELVIEW) g_curCtx->normalMatDirty = true;
+        if (g_curCtx->matrixMode == GL_MODELVIEW) {
+            g_curCtx->normalMatDirty = true;
+            if (g_curCtx->mvStack.size() == 1) {
+                g_curCtx->camBaseProcessed = false;
+                g_curCtx->camFovOverridden = false;
+            }
+        }
     }
 }
 
@@ -2238,6 +2295,9 @@ void APIENTRY vk_glPushMatrix(void) {
     if (!g_curCtx) return;
     if (isRecording()) recCmd({DLCmdType::PushMatrix});
     if (shouldExec()) {
+        if (g_curCtx->matrixMode == GL_MODELVIEW && g_curCtx->mvStack.size() == 1) {
+            g_curCtx->syncCameraKeyframeBase();
+        }
         auto& st = g_curCtx->activeStack();
         if (st.size() < 64) st.push_back(st.back());
     }
@@ -2260,7 +2320,13 @@ void APIENTRY vk_glLoadMatrixf(const GLfloat* m) {
     if (isRecording()) recMatrixCmd(DLCmdType::LoadMatrix, m);
     if (shouldExec()) {
         memcpy(g_curCtx->activeStack().back().m, m, 64);
-        if (g_curCtx->matrixMode == GL_MODELVIEW) g_curCtx->normalMatDirty = true;
+        if (g_curCtx->matrixMode == GL_MODELVIEW) {
+            g_curCtx->normalMatDirty = true;
+            if (g_curCtx->mvStack.size() == 1) {
+                g_curCtx->camBaseProcessed = false;
+                g_curCtx->camFovOverridden = false;
+            }
+        }
     }
 }
 
@@ -2356,7 +2422,7 @@ void APIENTRY vk_glBegin(GLenum mode) {
     ScopedLock lk;
     if (!g_curCtx) return;
     if (isRecording()) recCmd({DLCmdType::Begin, mode});
-    if (shouldExec()) { g_curCtx->inBegin = true; g_curCtx->beginMode = mode; g_curCtx->primVerts.clear(); }
+    if (shouldExec()) { g_curCtx->syncCameraKeyframeBase(); g_curCtx->inBegin = true; g_curCtx->beginMode = mode; g_curCtx->primVerts.clear(); }
 }
 
 void APIENTRY vk_glEnd(void) {
@@ -2522,7 +2588,7 @@ void APIENTRY vk_glCallList(GLuint list) {
     ScopedLock lk;
     if (!g_curCtx) return;
     if (isRecording()) recCmd({DLCmdType::CallList, list});
-    if (shouldExec()) g_curCtx->replayDisplayList(list);
+    if (shouldExec()) { g_curCtx->syncCameraKeyframeBase(); g_curCtx->replayDisplayList(list); }
 }
 
 void APIENTRY vk_glListBase(GLuint base) {

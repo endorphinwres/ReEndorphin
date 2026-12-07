@@ -55,8 +55,7 @@ void main() {
     vec3 eyeNormal = (nLen > 1e-6) ? (rawN / nLen) : inNormal;
 
     vec4 clip = ubo.proj * vec4(eyePos, 1.0);
-    // Map OpenGL NDC Z [-w, +w] -> Vulkan NDC Z [0, +w]
-    clip.z = (clip.z + clip.w) * 0.5;
+    // ubo.proj already maps directly into Vulkan Reversed-Z clip space [0, +w] (near=+w, far=0)
     gl_Position = clip;
     gl_PointSize = 2.0;
 

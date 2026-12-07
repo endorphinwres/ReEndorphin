@@ -140,8 +140,18 @@ static uint8_t glToVkBlendFactor(GLenum f) {
 }
 
 static uint8_t glToVkCompareOp(GLenum f) {
-    if (f >= GL_NEVER && f <= GL_ALWAYS) return (uint8_t)(f - GL_NEVER);
-    return 1; // LESS
+    // Reversed-Z D32_SFLOAT depth buffer (near=1.0, far=0.0): flip LESS<->GREATER & LEQUAL<->GEQUAL
+    switch (f) {
+        case GL_NEVER:    return 0; // VK_COMPARE_OP_NEVER
+        case GL_LESS:     return 4; // VK_COMPARE_OP_GREATER
+        case GL_EQUAL:    return 2; // VK_COMPARE_OP_EQUAL
+        case GL_LEQUAL:   return 6; // VK_COMPARE_OP_GREATER_OR_EQUAL
+        case GL_GREATER:  return 1; // VK_COMPARE_OP_LESS
+        case GL_NOTEQUAL: return 5; // VK_COMPARE_OP_NOT_EQUAL
+        case GL_GEQUAL:   return 3; // VK_COMPARE_OP_LESS_OR_EQUAL
+        case GL_ALWAYS:   return 7; // VK_COMPARE_OP_ALWAYS
+        default:          return 4; // VK_COMPARE_OP_GREATER (GL_LESS)
+    }
 }
 
 // ============================================================================
@@ -616,9 +626,34 @@ struct GlContext {
         }
     }
 
+    // Convert an OpenGL projection matrix (NDC Z in [-1,+1], near=-1, far=+1) into
+    // Vulkan Reversed-Z clip space (NDC Z in [0,+1], near=+1, far=0) in double precision.
+    // For infinite perspective (m[10]==-1, m[11]==-1, m[14]==-2*zNear), row2 becomes
+    // [0, 0, 0, +zNear], yielding z_ndc = zNear / d with ZERO float32 cancellation
+    // and full 23-bit mantissa precision across all distances (eliminates far Z-fighting).
+    static Mat4 toVulkanReversedZProj(const Mat4& p) {
+        Mat4 out = p;
+        if (fabsf(p.m[3]) < 1e-6f && fabsf(p.m[7]) < 1e-6f &&
+            fabsf(p.m[11] + 1.0f) < 1e-5f && fabsf(p.m[15]) < 1e-6f &&
+            fabsf(p.m[10] + 1.0f) < 1e-6f && p.m[14] < 0.0f) {
+            // Exact infinite Reversed-Z: clip.z = +zNear, clip.w = -eye.z => z_ndc = zNear / d
+            out.m[2]  = 0.0f;
+            out.m[6]  = 0.0f;
+            out.m[10] = 0.0f;
+            out.m[14] = (float)(-0.5 * (double)p.m[14]);
+            return out;
+        }
+        // General Reversed-Z mapping: clip_vk.z = 0.5 * (clip_gl.w - clip_gl.z)
+        out.m[2]  = (float)(0.5 * ((double)p.m[3]  - (double)p.m[2]));
+        out.m[6]  = (float)(0.5 * ((double)p.m[7]  - (double)p.m[6]));
+        out.m[10] = (float)(0.5 * ((double)p.m[11] - (double)p.m[10]));
+        out.m[14] = (float)(0.5 * ((double)p.m[15] - (double)p.m[14]));
+        return out;
+    }
+
     SceneUBO buildSceneUBO(const Mat4* overrideProj = nullptr) const {
         SceneUBO u = {};
-        Mat4 ep = overrideProj ? *overrideProj : effectiveProj();
+        Mat4 ep = toVulkanReversedZProj(overrideProj ? *overrideProj : effectiveProj());
         memcpy(u.proj, ep.m, sizeof(u.proj));
         memcpy(u.sceneAmbient, sceneAmbient, sizeof(u.sceneAmbient));
         u.alphaParams[0] = alphaRef;
@@ -680,7 +715,7 @@ struct GlContext {
             batchActive = false;
             return;
         }
-        if (!vk.ensureFrameStarted(clearColor, clearDepth)) {
+        if (!vk.ensureFrameStarted(clearColor, 1.0f - clearDepth)) {
             batchVerts.clear();
             batchActive = false;
             return;
@@ -1758,7 +1793,7 @@ void GlContext::replayDisplayList(GLuint id, int depth) {
             }
         } else if (vk.isInitialized()) {
             flushBatch();
-            if (vk.ensureFrameStarted(clearColor, clearDepth)) {
+            if (vk.ensureFrameStarted(clearColor, 1.0f - clearDepth)) {
                 SceneUBO ubo = buildSceneUBO();
                 uint32_t texId = (texture2D && boundTex != 0) ? boundTex : 0;
                 uint32_t baseFlags = currentVertFlags();
@@ -2045,7 +2080,7 @@ void APIENTRY vk_glClear(GLbitfield mask) {
     g_curCtx->camBaseProcessed = false;
     g_curCtx->camFovOverridden = false;
     g_curCtx->flushBatch();
-    g_curCtx->vk.clearAttachments(mask, g_curCtx->clearColor, g_curCtx->clearDepth,
+    g_curCtx->vk.clearAttachments(mask, g_curCtx->clearColor, 1.0f - g_curCtx->clearDepth,
                                   g_curCtx->scissorTest, g_curCtx->scX, g_curCtx->scY, g_curCtx->scW, g_curCtx->scH);
 }
 

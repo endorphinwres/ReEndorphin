@@ -22,6 +22,7 @@
 #include "dock_drag_fix.h"
 #include "save_character_hook.h"
 #include "camera_keyframes.h"
+#include "env_graphics_hook.h"
 
 namespace EndorphinOpts {
 
@@ -479,6 +480,9 @@ static void install() {
     // 12. In-Endorphin Camera Keyframing (Catmull-Rom spline / Slerp / Cut + Movie Export)
     EndorphinCamKeys::install();
 
+    // 13. Preserve background GraphicData (3D .obj models) & FluidObjectData when loading Environments
+    EndorphinEnvGraphics::install();
+
     // Wire cross-module heavy-scene & 32-bit VA cache eviction callbacks
     EndorphinMeshFast::setHeavyObjCallback(&EndorphinQoL::notifyHeavySceneHint);
     EndorphinQoL::setSceneResetCallback(&EndorphinMeshCol::clearBvhCache);
@@ -575,6 +579,9 @@ static void flushDiagLog() {
     char camKeyBuf[256];
     EndorphinCamKeys::formatDiagSummary(camKeyBuf, sizeof(camKeyBuf));
     fprintf(fp, "%s\n", camKeyBuf);
+    char envGfxBuf[256];
+    EndorphinEnvGraphics::formatDiagSummary(envGfxBuf, sizeof(envGfxBuf));
+    fprintf(fp, "%s\n", envGfxBuf);
     fclose(fp);
 }
 

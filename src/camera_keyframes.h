@@ -332,8 +332,9 @@ static float g_manualFovYDeg   = 45.0f;
 static constexpr uintptr_t kIatUser32SetMenu  = 0x009256F4;
 static constexpr uintptr_t kPtrMainFrame      = 0x00ACDB40;
 static constexpr uintptr_t kPtrVmcsSingleton  = 0x00AD7CD8;
-static constexpr uintptr_t kAddrGetPersistMgr = 0x00468660; // __thiscall void*(VMCSEngine*)
-static constexpr uintptr_t kAddrSeekFrame     = 0x004F4810; // __thiscall void(persistMgr*, int frame) [RET 4]
+static constexpr uintptr_t kAddrGetPersistMgr  = 0x00468660; // __thiscall void*(VMCSEngine*)
+static constexpr uintptr_t kAddrGetViewportMgr = 0x0046F7F0; // __cdecl void*()
+static constexpr uintptr_t kAddrSeekFrame      = 0x004F4810; // __thiscall void(persistMgr*, int frame) [RET 4]
 
 // Custom Win32 command IDs (unused by Endorphin)
 static constexpr UINT kCmdCamKeysWindow  = 0x8F50;
@@ -448,9 +449,112 @@ static void resetManualFov() {
     forceViewportRepaint();
 }
 
+static bool      g_freeLookActive  = false;
+static int       g_freeLookLastX   = 0;
+static int       g_freeLookLastY   = 0;
+
+static void* sehGetActiveViewportCamera() {
+    __try {
+        auto fnGetVpMgr = reinterpret_cast<void* (__cdecl *)()>(kAddrGetViewportMgr);
+        void* vpMgr = fnGetVpMgr();
+        if (!vpMgr) return nullptr;
+        void* vpHost = reinterpret_cast<uint8_t*>(vpMgr) + 0x180;
+        void* vpRenderer = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(vpHost) + 0x20);
+        if (!vpRenderer) return nullptr;
+        int activeIdx = *reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(vpRenderer) + 0x194);
+        if (activeIdx < 0 || activeIdx >= 4) activeIdx = 0;
+        void* cam = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(vpRenderer) + 0xA4 + activeIdx * 0x3C);
+        if (!cam) return nullptr;
+        if (*reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(cam) + 0xA0) != 0) return nullptr;
+        return cam;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+static bool sehApplyFreeLookDelta(int dx, int dy) {
+    __try {
+        void* cam = sehGetActiveViewportCamera();
+        if (!cam) return false;
+        auto* base = reinterpret_cast<uint8_t*>(cam);
+        void** vtbl = *reinterpret_cast<void***>(cam);
+        if (!vtbl || !vtbl[0x44 / 4]) return false;
+
+        // Respect Endorphin's orthographic view lock (same check as FUN_00547d70 / FUN_00547dc0)
+        if (vtbl[0x40 / 4]) {
+            int camType = reinterpret_cast<FnThisRetInt>(vtbl[0x40 / 4])(cam, nullptr);
+            uint8_t* lockFlagPtr = *reinterpret_cast<uint8_t**>(base + 0x28);
+            if (camType == 1 && lockFlagPtr && *lockFlagPtr != 0) return false;
+        }
+
+        float* pPitch  = reinterpret_cast<float*>(base + 0x68);
+        float* pYaw    = reinterpret_cast<float*>(base + 0x6C);
+        float* pLookat = reinterpret_cast<float*>(base + 0x80);
+        float* pOffset = reinterpret_cast<float*>(base + 0xD8);
+        float* pEye    = reinterpret_cast<float*>(base + 0xE8);
+
+        // Pin the camera eye in place so yaw/pitch pivots around the lens instead of orbiting lookat
+        float savedEye[3] = { pEye[0], pEye[1], pEye[2] };
+
+        constexpr float kSens = 0.0045f; // radians per pixel
+        *pYaw   -= static_cast<float>(dx) * kSens;
+        *pPitch -= static_cast<float>(dy) * kSens;
+        if (*pPitch < -1.56f) *pPitch = -1.56f;
+        if (*pPitch >  1.56f) *pPitch =  1.56f;
+
+        auto fnUpdateCam = reinterpret_cast<void (__fastcall *)(void*, void*)>(vtbl[0x44 / 4]);
+        fnUpdateCam(cam, nullptr);
+
+        // FUN_005490e0 computes eye = lookat - offset (offset points forward from eye to lookat),
+        // so lookat = savedEye + offset keeps eye pinned at savedEye with zero drift.
+        pLookat[0] = savedEye[0] + pOffset[0];
+        pLookat[1] = savedEye[1] + pOffset[1];
+        pLookat[2] = savedEye[2] + pOffset[2];
+        fnUpdateCam(cam, nullptr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 static LRESULT CALLBACK viewportFovWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     WNDPROC prev = g_origVpWndProc;
-    if (msg == WM_MOUSEWHEEL && (GetKeyState(VK_CONTROL) & 0x8000)) {
+    if (msg == WM_LBUTTONDOWN &&
+        (GetKeyState(VK_SHIFT) & 0x8000) &&
+        !(GetKeyState(VK_CONTROL) & 0x8000) &&
+        !(GetKeyState(VK_MENU) & 0x8000)) {
+        if (sehGetActiveViewportCamera() != nullptr) {
+            g_freeLookActive = true;
+            g_freeLookLastX  = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+            g_freeLookLastY  = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+            SetCapture(hwnd);
+            return 0;
+        }
+    } else if (msg == WM_MOUSEMOVE && g_freeLookActive) {
+        if ((wParam & MK_LBUTTON) == 0) {
+            g_freeLookActive = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            return 0;
+        }
+        int x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+        int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+        int dx = x - g_freeLookLastX;
+        int dy = y - g_freeLookLastY;
+        g_freeLookLastX = x;
+        g_freeLookLastY = y;
+        if (dx != 0 || dy != 0) {
+            if (sehApplyFreeLookDelta(dx, dy)) {
+                forceViewportRepaint();
+            }
+        }
+        return 0;
+    } else if (msg == WM_LBUTTONUP && g_freeLookActive) {
+        g_freeLookActive = false;
+        if (GetCapture() == hwnd) ReleaseCapture();
+        return 0;
+    } else if ((msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE) && g_freeLookActive) {
+        g_freeLookActive = false;
+    } else if (msg == WM_MOUSEWHEEL && (GetKeyState(VK_CONTROL) & 0x8000)) {
         short delta = GET_WHEEL_DELTA_WPARAM(wParam);
         if (delta != 0) {
             // Scroll UP = zoom in (narrower FOV), Scroll DOWN = zoom out (wider FOV)
@@ -462,6 +566,7 @@ static LRESULT CALLBACK viewportFovWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
         resetManualFov();
         return 0;
     } else if (msg == WM_NCDESTROY && hwnd == g_vpHwnd) {
+        g_freeLookActive = false;
         if (prev) SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(prev));
         g_origVpWndProc = nullptr;
         g_vpHwnd = nullptr;

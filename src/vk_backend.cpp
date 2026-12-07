@@ -1742,7 +1742,8 @@ void VkBackend::submitDraw(const PipelineStateKey& key,
         lw = std::clamp(lineWidth, m_limits.lineWidthRange[0], m_limits.lineWidthRange[1]);
     }
     pfnCmdSetLineWidth(cmd, lw);
-    pfnCmdSetDepthBias(cmd, depthBiasUnits, 0.0f, depthBiasFactor);
+    // Reversed-Z: negate polygon offset so positive GL offset pushes fragments away from camera (toward 0.0)
+    pfnCmdSetDepthBias(cmd, -depthBiasUnits, 0.0f, -depthBiasFactor);
     pfnCmdSetBlendConstants(cmd, blendConst);
     pfnCmdDraw(cmd, vertexCount, 1, firstVertex, 0);
 }
@@ -2013,7 +2014,8 @@ void VkBackend::submitStaticDraw(const StaticVramSlice& slice,
         lw = std::clamp(lineWidth, m_limits.lineWidthRange[0], m_limits.lineWidthRange[1]);
     }
     pfnCmdSetLineWidth(cmd, lw);
-    pfnCmdSetDepthBias(cmd, depthBiasUnits, 0.0f, depthBiasFactor);
+    // Reversed-Z: negate polygon offset so positive GL offset pushes fragments away from camera (toward 0.0)
+    pfnCmdSetDepthBias(cmd, -depthBiasUnits, 0.0f, -depthBiasFactor);
     pfnCmdSetBlendConstants(cmd, blendConst);
     pfnCmdPushConstants(cmd, m_pipeLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(PushConst), &pc);
     pfnCmdDraw(cmd, slice.vertexCount, 1, slice.firstVertex, 0);

@@ -69,6 +69,28 @@ static constexpr uintptr_t kIatMsvc8StrCtorCStr     = 0x00924FE4; // msvcp80!std
 static constexpr uintptr_t kIatMsvc8StrCStr         = 0x00924FF0; // msvcp80!std::string::c_str()
 static constexpr uintptr_t kIatMsvc8StrDtor         = 0x00924FF4; // msvcp80!~std::string()
 
+// VMCSEngine display-flag & selection highlight helpers (verified in Endorphin 2.7.1.7332)
+// Note: We suppress ONLY the visual selection highlight & tool/gizmo overlay (never clearing
+// the selection list) so Camera Lock / Camera Tracking remains 100% locked during export.
+static constexpr uintptr_t kAddrGetVmcsEngine          = 0x00465B30; // __cdecl void*()
+static constexpr uintptr_t kAddrIsDisplayVisible       = 0x004694E0; // __thiscall uint8_t(void* vmcs, int flagId) [RET 4]
+static constexpr uintptr_t kAddrToggleDisplayFlag      = 0x00469410; // __thiscall void(void* vmcs, int flagId) [RET 4]
+static constexpr uintptr_t kAddrSelUnhighlightPrimary  = 0x004E77E0; // __thiscall void(void* selSet)  (selMgr + 0x08)
+static constexpr uintptr_t kAddrSelUnhighlightDep      = 0x004AFA00; // __thiscall void(void* selMgr)  (clears dependent highlight; zeroes selMgr+4)
+static constexpr uintptr_t kAddrSelHighlightPrimary    = 0x004AF860; // __thiscall void(void* selMgr)  (ADD ECX,8; JMP 0x004E78B0)
+static constexpr uintptr_t kAddrSelHighlightDep        = 0x004AF8D0; // __thiscall void(void* selMgr)  (restores dependent highlight)
+static constexpr uintptr_t kAddrRenderToolOverlay      = 0x00530520; // __thiscall void(void* self, int renderMode, int pass) [RET 8]
+static constexpr uintptr_t kAddrRenderViewportHUD      = 0x00534060; // __thiscall void(void* self, void* vpSlot, int renderMode) [RET 8]
+static constexpr uintptr_t kAddrHudDrawBgPlate         = 0x005405B0; // __thiscall void(void* vpSlot)
+static constexpr uintptr_t kAddrHudDrawWatermark       = 0x00540720; // __thiscall void(void* vpSlot)
+static constexpr uintptr_t kIatGlMatrixMode            = 0x009253D8;
+static constexpr uintptr_t kIatGlLoadIdentity          = 0x009253D4;
+static constexpr uintptr_t kIatGlPushMatrix            = 0x00925414;
+static constexpr uintptr_t kIatGlPopMatrix             = 0x00925404;
+static constexpr uintptr_t kIatGlOrtho                 = 0x00925410;
+static constexpr int       kFlagEvents                 = 9;          // View -> Events (menu ID 0x810F)
+static constexpr int       kFlagCharCubes              = 11;         // View -> Character Cubes (menu ID 0x815D)
+
 static const char kExtMp4Upper[] = "MP4";
 
 // Child control IDs injected into Export Options (#289) for Movie Export only
@@ -118,13 +140,22 @@ typedef void        (__fastcall *FnProgSetRange)(void* prog, void* edx, int lo, 
 typedef void        (__fastcall *FnProgStep)(void* prog, void* edx, int delta, const void* msvc8Str);
 typedef void        (__cdecl    *FnExeFree)(void* ptr);
 typedef void*       (__fastcall *FnMsvc8CtorCStr)(void* str, void* edx, const char* s);
+typedef uint8_t     (__fastcall *FnIsDisplayVisible)(void* vmcs, void* edx, int flagId);
+typedef void        (__fastcall *FnToggleDisplayFlag)(void* vmcs, void* edx, int flagId);
+typedef void        (__fastcall *FnRenderToolOverlay)(void* self, void* edx, int renderMode, int pass);
+typedef void        (__fastcall *FnRenderViewportHUD)(void* self, void* edx, void* vpSlot, int renderMode);
+typedef void        (__stdcall  *FnGlMatrixMode)(uint32_t mode);
+typedef void        (__stdcall  *FnGlVoid0)();
+typedef void        (__stdcall  *FnGlOrtho)(double l, double r, double b, double t, double zn, double zf);
 typedef const char* (__fastcall *FnMsvc8CStr)(const void* str, void* edx);
 typedef void        (__fastcall *FnMsvc8Dtor)(void* str, void* edx);
 
-static FnExportDlgOnInit g_origOnInit      = nullptr;
-static FnExportDlgOnOK   g_origOnOK        = nullptr;
-static FnExportMovie     g_origExportMovie = nullptr;
-static FnCaptureDIB      g_origCaptureDIB  = nullptr;
+static FnExportDlgOnInit   g_origOnInit            = nullptr;
+static FnExportDlgOnOK     g_origOnOK              = nullptr;
+static FnExportMovie       g_origExportMovie       = nullptr;
+static FnCaptureDIB        g_origCaptureDIB        = nullptr;
+static FnRenderToolOverlay g_origRenderToolOverlay = nullptr;
+static FnRenderViewportHUD g_origRenderViewportHUD = nullptr;
 
 // Session-remembered format & resolution selection
 static int      g_selectedFormat = kFmtMp4H264;
@@ -134,7 +165,8 @@ static uint32_t g_selectedW      = 1920;
 static uint32_t g_selectedH      = 1080;
 
 // Active export state (scoped to hook_ExportMovie)
-static bool     g_inMovieExport  = false;
+static bool          g_inMovieExport      = false;
+static volatile bool g_hideExportOverlays = false;
 static uint32_t g_targetW        = 0;
 static uint32_t g_targetH        = 0;
 static int      g_realVpW        = 0;
@@ -795,6 +827,146 @@ static void runAviExportWithPath(void* exporter, const char* rawPath, int w, int
     fnStrDtor(strObj, nullptr);
 }
 
+// ---- Clean Viewport During Movie Export ----
+// Temporarily hides Character Cubes, Events, visual selection highlight, and tool/gizmo
+// overlays while exporting a movie — WITHOUT clearing the selection list so Camera Lock
+// (Camera Tracking) stays 100% locked — then restores the exact prior state in __finally.
+struct MovieCleanViewportState {
+    bool  hidCharCubes;
+    bool  hidEvents;
+    bool  hidHighlight;
+    void* savedDepObj;
+};
+
+static void* getSelectionMgrFromVmcs(void* vmcs) {
+    if (!vmcs) return nullptr;
+    void* selWrapper = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(vmcs) + 0x2C);
+    if (!selWrapper) return nullptr;
+    return *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(selWrapper) + 0x04);
+}
+
+static void beginCleanViewportForExport(MovieCleanViewportState* st) {
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+    g_hideExportOverlays = true;
+
+    __try {
+        void* vmcs = reinterpret_cast<FnGetPtr0>(kAddrGetVmcsEngine)();
+        if (!vmcs) return;
+
+        auto fnIsVis  = reinterpret_cast<FnIsDisplayVisible>(kAddrIsDisplayVisible);
+        auto fnToggle = reinterpret_cast<FnToggleDisplayFlag>(kAddrToggleDisplayFlag);
+
+        if (fnIsVis(vmcs, nullptr, kFlagCharCubes)) {
+            fnToggle(vmcs, nullptr, kFlagCharCubes);
+            st->hidCharCubes = true;
+        }
+        if (fnIsVis(vmcs, nullptr, kFlagEvents)) {
+            fnToggle(vmcs, nullptr, kFlagEvents);
+            st->hidEvents = true;
+        }
+
+        // Turn off selection highlight visuals directly on selected objects & their dependents
+        // without touching the selection list or firing selection-changed events (preserves Camera Lock!).
+        void* selMgr = getSelectionMgrFromVmcs(vmcs);
+        if (selMgr) {
+            st->savedDepObj = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(selMgr) + 0x04);
+            reinterpret_cast<FnVoidThis>(kAddrSelUnhighlightDep)(selMgr, nullptr);
+            reinterpret_cast<FnVoidThis>(kAddrSelUnhighlightPrimary)(reinterpret_cast<uint8_t*>(selMgr) + 0x08, nullptr);
+            st->hidHighlight = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        // Never allow clean-viewport prep to abort movie export
+    }
+}
+
+static void endCleanViewportForExport(MovieCleanViewportState* st) {
+    g_hideExportOverlays = false;
+    if (!st) return;
+
+    __try {
+        void* vmcs = reinterpret_cast<FnGetPtr0>(kAddrGetVmcsEngine)();
+        if (vmcs) {
+            auto fnToggle = reinterpret_cast<FnToggleDisplayFlag>(kAddrToggleDisplayFlag);
+
+            if (st->hidHighlight) {
+                void* selMgr = getSelectionMgrFromVmcs(vmcs);
+                if (selMgr) {
+                    *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(selMgr) + 0x04) = st->savedDepObj;
+                    reinterpret_cast<FnVoidThis>(kAddrSelHighlightPrimary)(selMgr, nullptr);
+                    reinterpret_cast<FnVoidThis>(kAddrSelHighlightDep)(selMgr, nullptr);
+                }
+            }
+            if (st->hidEvents) {
+                fnToggle(vmcs, nullptr, kFlagEvents);
+            }
+            if (st->hidCharCubes) {
+                fnToggle(vmcs, nullptr, kFlagCharCubes);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+
+    st->savedDepObj  = nullptr;
+    st->hidCharCubes = false;
+    st->hidEvents    = false;
+    st->hidHighlight = false;
+}
+
+// ---- Hook 5: Tool / Manipulator Gizmo & Selection Marquee Overlay (0x00530520) ----
+static void __fastcall hook_RenderToolOverlay(void* self, void* /*edx*/, int renderMode, int pass) {
+    if (g_hideExportOverlays) {
+        return;
+    }
+    g_origRenderToolOverlay(self, nullptr, renderMode, pass);
+}
+
+// ---- Hook 6: Viewport HUD (0x00534060) — hides XYZ axis gizmo & "Perspective View" label during export ----
+static void __fastcall hook_RenderViewportHUD(void* self, void* /*edx*/, void* vpSlot, int renderMode) {
+    if (!g_hideExportOverlays) {
+        g_origRenderViewportHUD(self, nullptr, vpSlot, renderMode);
+        return;
+    }
+    if (renderMode == 0x1C02 || !self || !vpSlot) {
+        return;
+    }
+
+    auto fnMatrixMode   = *reinterpret_cast<FnGlMatrixMode const*>(kIatGlMatrixMode);
+    auto fnPushMatrix   = *reinterpret_cast<FnGlVoid0 const*>(kIatGlPushMatrix);
+    auto fnPopMatrix    = *reinterpret_cast<FnGlVoid0 const*>(kIatGlPopMatrix);
+    auto fnLoadIdentity = *reinterpret_cast<FnGlVoid0 const*>(kIatGlLoadIdentity);
+    auto fnOrtho        = *reinterpret_cast<FnGlOrtho const*>(kIatGlOrtho);
+    if (!fnMatrixMode || !fnPushMatrix || !fnPopMatrix || !fnLoadIdentity || !fnOrtho) {
+        g_origRenderViewportHUD(self, nullptr, vpSlot, renderMode);
+        return;
+    }
+
+    void* cam = *reinterpret_cast<void* const*>(vpSlot);
+    double aspect = cam ? *reinterpret_cast<const double*>(reinterpret_cast<const uint8_t*>(cam) + 0xC0) : (16.0 / 9.0);
+    if (!(aspect > 0.05 && aspect < 20.0)) aspect = 16.0 / 9.0;
+
+    fnMatrixMode(0x1701); // GL_PROJECTION
+    fnPushMatrix();
+    fnLoadIdentity();
+    fnOrtho(0.0, aspect, 0.0, 1.0, -2.0, 2.0);
+    fnMatrixMode(0x1700); // GL_MODELVIEW
+    fnLoadIdentity();
+
+    // Preserve camera background plate / film gate (0x005405B0)
+    reinterpret_cast<FnVoidThis>(kAddrHudDrawBgPlate)(vpSlot, nullptr);
+
+    // Skip XYZ axis gizmo (0x00540E40) and "Perspective View" / HUD text labels during export
+
+    // Preserve Learning Edition watermark when enabled (0x00540720)
+    if (*reinterpret_cast<const uint8_t*>(reinterpret_cast<const uint8_t*>(self) + 0x490) != 0) {
+        reinterpret_cast<FnVoidThis>(kAddrHudDrawWatermark)(vpSlot, nullptr);
+    }
+
+    fnMatrixMode(0x1701); // GL_PROJECTION
+    fnPopMatrix();
+    fnMatrixMode(0x1700); // GL_MODELVIEW
+}
+
 // ---- Hook 3: AVIMovieExporter::exportMovie (0x00403F30) ----
 static void __fastcall hook_ExportMovie(void* exporter, void* /*edx*/,
                                         const void* filenameStdStr, int width, int height) {
@@ -805,6 +977,9 @@ static void __fastcall hook_ExportMovie(void* exporter, void* /*edx*/,
     uint32_t curW = 0, curH = 0;
     ReEndoMovieBridge::getViewportSize(curW, curH, maxDim);
     if (maxDim < 1920u) maxDim = 4096u;
+
+    MovieCleanViewportState cleanVp;
+    memset(&cleanVp, 0, sizeof(cleanVp));
 
     if (g_selectedFormat == kFmtMp4H264 && rawPath && rawPath[0]) {
         uint32_t outW = g_useCustomRes ? g_selectedW : sanitizeDimension(static_cast<uint32_t>(width > 0 ? width : 1280), maxDim, true);
@@ -818,6 +993,7 @@ static void __fastcall hook_ExportMovie(void* exporter, void* /*edx*/,
         g_stats.lastExportW = outW;
         g_stats.lastExportH = outH;
 
+        beginCleanViewportForExport(&cleanVp);
         __try {
             runMp4Export(exporter, rawPath, outW, outH);
         } __finally {
@@ -825,6 +1001,7 @@ static void __fastcall hook_ExportMovie(void* exporter, void* /*edx*/,
             g_targetW = 0;
             g_targetH = 0;
             ReEndoMovieBridge::endCapture();
+            endCleanViewportForExport(&cleanVp);
         }
         return;
     }
@@ -844,6 +1021,7 @@ static void __fastcall hook_ExportMovie(void* exporter, void* /*edx*/,
         g_inMovieExport = true;
     }
 
+    beginCleanViewportForExport(&cleanVp);
     __try {
         if (rawPath && rawPath[0]) {
             runAviExportWithPath(exporter, rawPath, aviW, aviH);
@@ -857,6 +1035,7 @@ static void __fastcall hook_ExportMovie(void* exporter, void* /*edx*/,
             g_targetH = 0;
             ReEndoMovieBridge::endCapture();
         }
+        endCleanViewportForExport(&cleanVp);
     }
 }
 
@@ -933,6 +1112,26 @@ static void install(MatchFn matchBytes, DetourFn writeJumpDetour) {
         g_origExportMovie = reinterpret_cast<FnExportMovie>(trExport);
         g_origCaptureDIB  = reinterpret_cast<FnCaptureDIB>(trCap);
         g_stats.captureHooksActive = (ok1 && ok2);
+    }
+
+    // 2b. Detour Tool/Gizmo overlay render (0x00530520) so gizmos hide during movie export
+    static const uint8_t kSigToolOverlay[6] = { 0x56, 0x57, 0x8B, 0x7C, 0x24, 0x0C };
+    if (g_stats.captureHooksActive &&
+        matchBytes(kAddrRenderToolOverlay, kSigToolOverlay, sizeof(kSigToolOverlay))) {
+        void* trOverlay = nullptr;
+        if (writeJumpDetour(kAddrRenderToolOverlay, reinterpret_cast<void*>(&hook_RenderToolOverlay), 6, &trOverlay)) {
+            g_origRenderToolOverlay = reinterpret_cast<FnRenderToolOverlay>(trOverlay);
+        }
+    }
+
+    // 2c. Detour Viewport HUD render (0x00534060) so XYZ axis gizmo & "Perspective View" label hide during movie export
+    static const uint8_t kSigViewportHud[6] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xC0 };
+    if (g_stats.captureHooksActive &&
+        matchBytes(kAddrRenderViewportHUD, kSigViewportHud, sizeof(kSigViewportHud))) {
+        void* trHud = nullptr;
+        if (writeJumpDetour(kAddrRenderViewportHUD, reinterpret_cast<void*>(&hook_RenderViewportHUD), 6, &trHud)) {
+            g_origRenderViewportHUD = reinterpret_cast<FnRenderViewportHUD>(trHud);
+        }
     }
 
     // 3. Patch Export Movie Save dialog to default to "MP4 Video (*.mp4)" (in-memory only!)

@@ -20,9 +20,11 @@
 #include "discord_rpc.h"
 #include "auto_updater.h"
 #include "dock_drag_fix.h"
+#include "env_graphics_hook.h"
+#include "merge_character_hook.h"
+#include "default_folders_hook.h"
 #include "save_character_hook.h"
 #include "camera_keyframes.h"
-#include "env_graphics_hook.h"
 
 namespace EndorphinOpts {
 
@@ -483,6 +485,9 @@ static void install() {
     // 13. Preserve background GraphicData (3D .obj models) & FluidObjectData when loading Environments
     EndorphinEnvGraphics::install();
 
+    // 14. Custom Default Folders for Characters / Poses / Environments / Scenes file dialogs
+    EndorphinDefaultFolders::install();
+
     // Wire cross-module heavy-scene & 32-bit VA cache eviction callbacks
     EndorphinMeshFast::setHeavyObjCallback(&EndorphinQoL::notifyHeavySceneHint);
     EndorphinQoL::setSceneResetCallback(&EndorphinMeshCol::clearBvhCache);
@@ -583,6 +588,9 @@ static void flushDiagLog() {
     char envGfxBuf[256];
     EndorphinEnvGraphics::formatDiagSummary(envGfxBuf, sizeof(envGfxBuf));
     fprintf(fp, "%s\n", envGfxBuf);
+    char defFldBuf[256];
+    EndorphinDefaultFolders::formatDiagSummary(defFldBuf, sizeof(defFldBuf));
+    fprintf(fp, "%s\n", defFldBuf);
     fclose(fp);
 }
 

@@ -116,9 +116,10 @@ static constexpr uintptr_t kRttiObjectNode      = 0x00A2E2BC; // RTTI: ObjectNod
 static constexpr uintptr_t kRttiPropertySource  = 0x00A2E2D8; // RTTI: PropertySource
 static constexpr uintptr_t kRttiCharacterData   = 0x00A2FB54; // RTTI: NMData::CharacterData
 
-// Custom Win32 command ID (unused by Endorphin's menus)
-static constexpr UINT kCmdSaveCharacter  = 0x8F40;
-static constexpr UINT kCmdAddCharacter   = 0x810E; // Character -> Add Character...
+// Custom Win32 command IDs (unused by Endorphin's menus)
+static constexpr UINT kCmdSaveCharacter    = 0x8F40;
+static constexpr UINT kCmdMergeSceneToChar = 0x8F41;
+static constexpr UINT kCmdAddCharacter     = 0x810E; // Character -> Add Character...
 static constexpr UINT kCmdOpenCharacter  = 0x8161; // File -> Open Character...
 
 typedef BOOL  (WINAPI *FnSetMenu)(HWND hWnd, HMENU hMenu);
@@ -180,7 +181,9 @@ static inline bool isAnySimRunning() {
     void* rt = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(eng) + 0x14);
     if (!rt) return false;
     const uint8_t* p = reinterpret_cast<const uint8_t*>(rt);
-    return (p[0x150] != 0) || (p[0x290] != 0);
+    // Only block during active foreground playback/simulation (p[0x150]);
+    // background sim (p[0x290]) stays active in idle scenes and is safe to serialize!
+    return (p[0x150] != 0);
 }
 
 struct SceneCharEntry {
@@ -346,16 +349,26 @@ static int sehResolveTargetCharacter(const SceneCharEntry* chars, size_t charCou
     }
 }
 
-static const char* sehGetNodeDisplayName(void* node) {
+static bool sehGetNodeDisplayNameSafe(void* node, char* outBuf, size_t outCap) {
+    if (!outBuf || outCap == 0) return false;
+    outBuf[0] = '\0';
     __try {
-        if (!node) return "";
+        if (!node) return false;
         const void* strObj = reinterpret_cast<FnThisRetPtr>(kAddrGetNodeDispName)(node, nullptr);
-        if (!strObj) return "";
+        if (!strObj) return false;
         auto cstrFn = *reinterpret_cast<FnMsvc8CStr const*>(kIatMsvc8StrCStr);
-        const char* s = cstrFn ? cstrFn(strObj, nullptr) : "";
-        return s ? s : "";
+        const char* s = cstrFn ? cstrFn(strObj, nullptr) : nullptr;
+        if (!s || reinterpret_cast<uintptr_t>(s) < 0x10000u) return false;
+        size_t i = 0;
+        while (i + 1 < outCap && s[i] != '\0') {
+            outBuf[i] = s[i];
+            ++i;
+        }
+        outBuf[i] = '\0';
+        return (i > 0);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return "";
+        outBuf[0] = '\0';
+        return false;
     }
 }
 
@@ -395,7 +408,11 @@ static bool fileHasNonZeroSize(const std::string& path) {
 
 static void handleSaveCharacterCommand(HWND ownerHwnd) {
     if (g_inSaveCharacter) return;
-    if (!isSceneLoaded() || isAnySimRunning()) return;
+    if (!reinterpret_cast<FnGetWorld>(kAddrGetWorld)()) {
+        MessageBoxA(ownerHwnd, "No scene is currently loaded.",
+                    "Save Character", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
 
     SceneCharEntry chars[64];
     size_t charCount = sehCollectSceneCharacters(chars, 64);
@@ -413,9 +430,10 @@ static void handleSaveCharacterCommand(HWND ownerHwnd) {
         HMENU hPick = CreatePopupMenu();
         if (hPick) {
             for (size_t i = 0; i < charCount; ++i) {
-                const char* nm = sehGetNodeDisplayName(chars[i].charPtr);
-                std::string label = (nm && nm[0]) ? std::string("Save \"") + nm + "\"..."
-                                                  : std::string("Save Character ") + std::to_string(i + 1) + "...";
+                char nmBuf[256] = {};
+                std::string label = sehGetNodeDisplayNameSafe(chars[i].charPtr, nmBuf, sizeof(nmBuf))
+                    ? (std::string("Save \"") + nmBuf + "\"...")
+                    : (std::string("Save Character ") + std::to_string(i + 1) + "...");
                 AppendMenuA(hPick, MF_STRING, static_cast<UINT_PTR>(i + 1), label.c_str());
             }
             POINT pt = {};
@@ -435,7 +453,9 @@ static void handleSaveCharacterCommand(HWND ownerHwnd) {
     }
 
     // Build default filename from the character's display name
-    std::string baseName = sanitizeCharacterFilename(sehGetNodeDisplayName(targetChar));
+    char targetNmBuf[256] = {};
+    sehGetNodeDisplayNameSafe(targetChar, targetNmBuf, sizeof(targetNmBuf));
+    std::string baseName = sanitizeCharacterFilename(targetNmBuf);
     char fileBuf[MAX_PATH * 2] = {};
     snprintf(fileBuf, sizeof(fileBuf), "%s.elc", baseName.c_str());
 
@@ -493,6 +513,134 @@ static void handleSaveCharacterCommand(HWND ownerHwnd) {
     }
 }
 
+static void handleMergeSceneToCharacterCommand(HWND ownerHwnd) {
+    if (g_inSaveCharacter) return;
+    if (!reinterpret_cast<FnGetWorld>(kAddrGetWorld)()) {
+        MessageBoxA(ownerHwnd, "No scene is currently loaded.",
+                    "Merge Scene to Single Character", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    void* srcPtrs[64] = {};
+    bool  srcIsEnv[64] = {};
+    size_t nSrc = EndorphinMergeChar::sehCollectAllSceneMergeSources(srcPtrs, srcIsEnv, 64);
+    if (nSrc == 0) {
+        MessageBoxA(ownerHwnd, "No characters or environment objects were found in this scene.",
+                    "Merge Scene to Single Character", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    if (g_lastSaveDir.empty()) {
+        char exePath[MAX_PATH * 2] = {};
+        if (GetModuleFileNameA(nullptr, exePath, static_cast<DWORD>(sizeof(exePath))) > 0) {
+            g_lastSaveDir = resolveCustomCharactersDir(exePath);
+        }
+    }
+
+    char fileBuf[MAX_PATH * 2] = {};
+    snprintf(fileBuf, sizeof(fileBuf), "MergedScene.elc");
+
+    HMODULE hComDlg = LoadLibraryA("comdlg32.dll");
+    auto fnGetSaveFileNameA = hComDlg
+        ? reinterpret_cast<FnGetSaveFileNameA>(GetProcAddress(hComDlg, "GetSaveFileNameA"))
+        : nullptr;
+    if (!fnGetSaveFileNameA) {
+        MessageBoxA(ownerHwnd, "Failed to open the Save dialog.",
+                    "Merge Scene to Single Character", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    OPENFILENAMEA ofn = {};
+    ofn.lStructSize     = sizeof(ofn);
+    ofn.hwndOwner       = ownerHwnd;
+    ofn.lpstrFilter     = "endorphin LE Characters (*.elc)\0*.elc\0All Files (*.*)\0*.*\0";
+    ofn.nFilterIndex    = 1;
+    ofn.lpstrFile       = fileBuf;
+    ofn.nMaxFile        = sizeof(fileBuf);
+    ofn.lpstrInitialDir = g_lastSaveDir.empty() ? nullptr : g_lastSaveDir.c_str();
+    ofn.lpstrTitle      = "Merge Scene to Single Character (.elc)";
+    ofn.lpstrDefExt     = "elc";
+    ofn.Flags           = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+    if (!fnGetSaveFileNameA(&ofn)) return;
+
+    std::string destPath = ensureElcExtension(fileBuf);
+    size_t slash = destPath.find_last_of("\\/");
+    if (slash != std::string::npos) {
+        g_lastSaveDir = destPath.substr(0, slash);
+    }
+
+    // Derive displayName from filename stem
+    std::string stem = (slash != std::string::npos) ? destPath.substr(slash + 1) : destPath;
+    size_t dot = stem.rfind('.');
+    if (dot != std::string::npos) stem.resize(dot);
+    stem = sanitizeCharacterFilename(stem.c_str());
+
+    g_inSaveCharacter = true;
+    std::vector<EndorphinMergeChar::MergeSourceDoc> docs;
+    int charNum = 0;
+    for (size_t i = 0; i < nSrc; ++i) {
+        std::string xml;
+        if (EndorphinMergeChar::sehSerializeCharacterToXml(srcPtrs[i], srcIsEnv[i], xml) && !xml.empty()) {
+            EndorphinMergeChar::MergeSourceDoc d;
+            d.xml = std::move(xml);
+            d.isEnvironment = srcIsEnv[i];
+            if (d.isEnvironment) {
+                d.prefix = "Env_";
+            } else {
+                char pbuf[16];
+                snprintf(pbuf, sizeof(pbuf), "C%d_", ++charNum);
+                d.prefix = pbuf;
+            }
+            docs.push_back(std::move(d));
+        }
+    }
+    g_inSaveCharacter = false;
+
+    int freezeAns = MessageBoxA(
+        ownerHwnd,
+        "Freeze dynamic MassObjects as static?\n\n"
+        "Yes = Solid immovable geometry (won't fall without Constraints)\n"
+        "No  = Keep MassObjects dynamic (requires Constraint events)",
+        "Merge Scene to Single Character",
+        MB_YESNOCANCEL | MB_ICONQUESTION);
+    if (freezeAns == IDCANCEL) return;
+    bool freezeMassObjects = (freezeAns == IDYES);
+
+    EndorphinMergeChar::MergeResult res = EndorphinMergeChar::mergeCharacterXmlDocs(docs, stem, freezeMassObjects);
+    bool wroteOk = false;
+    if (res.ok && !res.mergedXml.empty()) {
+        FILE* fp = nullptr;
+        if (fopen_s(&fp, destPath.c_str(), "wb") == 0 && fp) {
+            size_t written = fwrite(res.mergedXml.data(), 1, res.mergedXml.size(), fp);
+            fclose(fp);
+            wroteOk = (written == res.mergedXml.size());
+        }
+    }
+
+    if (wroteOk) {
+        InterlockedIncrement(&g_stats.savesOk);
+        char msg[640];
+        snprintf(msg, sizeof(msg),
+                 "Merged %d character(s)%s into one .elc file:\n%s\n\n"
+                 "Ground collision surfaces excluded: %d\n"
+                 "Character transforms baked: %d\n"
+                 "Dynamic MassObjects frozen static: %d\n\n"
+                 "You can now load this into any scene via Character -> Add Character...",
+                 res.charsMerged,
+                 res.envIncluded ? " + Environment (3D models & objects)" : "",
+                 destPath.c_str(),
+                 res.groundSurfacesStripped,
+                 res.charTransformsBaked,
+                 res.massObjectsFrozen);
+        MessageBoxA(ownerHwnd, msg, "Merge Scene to Single Character", MB_OK | MB_ICONINFORMATION);
+    } else {
+        InterlockedIncrement(&g_stats.savesFailed);
+        MessageBoxA(ownerHwnd, "Failed to merge and write the .elc file.",
+                    "Merge Scene to Single Character", MB_OK | MB_ICONERROR);
+    }
+}
+
 // ============================================================================
 // Menu Injection & CMainFrame WndProc Chaining
 // ============================================================================
@@ -524,10 +672,16 @@ static void injectSaveCharacterMenuItems(HWND hWnd, HMENU hMainMenu) {
 
     bool injectedAny = false;
 
-    // 1. Insert "&Save Character..." right under "Add Character..." in the Character menu
+    // 1. Insert "&Save Character..." and "Merge Scene to Single Character..." right under "Add Character..." in the Character menu
     if (GetMenuState(charMenu, kCmdSaveCharacter, MF_BYCOMMAND) == static_cast<UINT>(-1)) {
         if (InsertMenuA(charMenu, static_cast<UINT>(addCharPos + 1),
                         MF_BYPOSITION | MF_STRING, kCmdSaveCharacter, "&Save Character...")) {
+            injectedAny = true;
+        }
+    }
+    if (GetMenuState(charMenu, kCmdMergeSceneToChar, MF_BYCOMMAND) == static_cast<UINT>(-1)) {
+        if (InsertMenuA(charMenu, static_cast<UINT>(addCharPos + 2),
+                        MF_BYPOSITION | MF_STRING, kCmdMergeSceneToChar, "&Merge Scene to Single Character...")) {
             injectedAny = true;
         }
     }
@@ -557,9 +711,9 @@ static void updateSaveCharMenuState(HMENU hMenu) {
     InterlockedIncrement(&g_stats.initPopups);
     size_t nChars = sehGetWorldCharacterCount();
     g_stats.lastChars = static_cast<LONG>(nChars);
-    // Keep enabled whenever a scene is loaded & not simulating (matching Save Pose / Edit Character In Scene);
-    // if no character is present/selected, clicking displays a clear prompt.
-    bool canSave = isSceneLoaded() && !isAnySimRunning();
+    // Always keep enabled whenever a World exists (same as Add Character...);
+    // serializing character/environment XML is read-only and safe at any time.
+    bool canSave = (reinterpret_cast<FnGetWorld>(kAddrGetWorld)() != nullptr);
     g_stats.lastCanSave = canSave ? 1 : 0;
 
     MENUITEMINFOA mii = {};
@@ -567,20 +721,39 @@ static void updateSaveCharMenuState(HMENU hMenu) {
     mii.fMask  = MIIM_STATE;
     mii.fState = canSave ? MFS_ENABLED : (MFS_DISABLED | MFS_GRAYED);
     SetMenuItemInfoA(hMenu, kCmdSaveCharacter, FALSE, &mii);
+    if (GetMenuState(hMenu, kCmdMergeSceneToChar, MF_BYCOMMAND) != static_cast<UINT>(-1)) {
+        SetMenuItemInfoA(hMenu, kCmdMergeSceneToChar, FALSE, &mii);
+    }
 }
 
 static LRESULT CALLBACK mainFrameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     WNDPROC prev = g_origMainWndProc;
-    if (msg == WM_COMMAND && LOWORD(wParam) == kCmdSaveCharacter) {
-        handleSaveCharacterCommand(hwnd);
-        return 0;
+    if (msg == WM_COMMAND) {
+        UINT cmd = LOWORD(wParam);
+        if (cmd == kCmdSaveCharacter) {
+            handleSaveCharacterCommand(hwnd);
+            return 0;
+        }
+        if (cmd == kCmdMergeSceneToChar) {
+            handleMergeSceneToCharacterCommand(hwnd);
+            return 0;
+        }
+        if (EndorphinDefaultFolders::handleCommandIfOurs(hwnd, cmd)) {
+            return 0;
+        }
     }
 
     LRESULT lr = prev ? CallWindowProcA(prev, hwnd, msg, wParam, lParam)
                       : DefWindowProcA(hwnd, msg, wParam, lParam);
 
-    if ((msg == WM_INITMENUPOPUP || msg == WM_INITMENU) && wParam != 0) {
-        updateSaveCharMenuState(reinterpret_cast<HMENU>(wParam));
+    if (msg == WM_INITMENU && wParam != 0) {
+        HMENU hMenu = reinterpret_cast<HMENU>(wParam);
+        updateSaveCharMenuState(hMenu);
+        EndorphinDefaultFolders::onSetMenu(hwnd, hMenu);
+    } else if (msg == WM_INITMENUPOPUP && wParam != 0) {
+        HMENU hPopup = reinterpret_cast<HMENU>(wParam);
+        updateSaveCharMenuState(hPopup);
+        EndorphinDefaultFolders::onInitMenuPopup(hPopup);
     } else if (msg == WM_NCDESTROY && hwnd == g_subclassedHwnd) {
         if (prev) {
             SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(prev));
@@ -611,6 +784,7 @@ static BOOL WINAPI hook_SetMenu(HWND hWnd, HMENU hMenu) {
     if (ok && hWnd && hMenu) {
         ensureMainFrameSubclassed(hWnd);
         injectSaveCharacterMenuItems(hWnd, hMenu);
+        EndorphinDefaultFolders::onSetMenu(hWnd, hMenu);
     }
     return ok;
 }

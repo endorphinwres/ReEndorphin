@@ -56,6 +56,44 @@ struct Quat {
         return { a.w * s0 + b.w * s1, a.x * s0 + b.x * s1,
                  a.y * s0 + b.y * s1, a.z * s0 + b.z * s1 };
     }
+
+    static float dot(const Quat& a, const Quat& b) {
+        return a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z;
+    }
+
+    Quat conjugate() const { return { w, -x, -y, -z }; }
+
+    static Quat mul(const Quat& a, const Quat& b) {
+        return {
+            a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+            a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+            a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+        };
+    }
+
+    static Vec3 logVec(Quat q) {
+        q = q.normalized();
+        if (q.w < 0.0f) { q.w = -q.w; q.x = -q.x; q.y = -q.y; q.z = -q.z; }
+        float vLen = sqrtf(q.x * q.x + q.y * q.y + q.z * q.z);
+        if (vLen < 1e-6f) return { 0.0f, 0.0f, 0.0f };
+        float theta = atan2f(vLen, q.w);
+        float s = theta / vLen;
+        return { q.x * s, q.y * s, q.z * s };
+    }
+
+    static Quat expVec(const Vec3& v) {
+        float theta = sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
+        if (theta < 1e-6f) return Quat::identity();
+        float s = sinf(theta) / theta;
+        return Quat{ cosf(theta), v.x * s, v.y * s, v.z * s }.normalized();
+    }
+
+    static Quat squad(const Quat& q1, const Quat& q2, const Quat& s1, const Quat& s2, float u) {
+        Quat sl1 = slerp(q1, q2, u);
+        Quat sl2 = slerp(s1, s2, u);
+        return slerp(sl1, sl2, 2.0f * u * (1.0f - u));
+    }
 };
 
 enum class CamInterpMode : int {
@@ -243,22 +281,97 @@ public:
             return true;
         }
 
-        // Smooth: Catmull-Rom spline for position + smoothstep Slerp for rotation & FOV
-        const Vec3& p0 = (i > 0) ? m_keys[i - 1].pos : (k1.pos + (k1.pos - k2.pos));
-        const Vec3& p1 = k1.pos;
-        const Vec3& p2 = k2.pos;
-        const Vec3& p3 = (i + 2 < m_keys.size()) ? m_keys[i + 2].pos : (k2.pos + (k2.pos - k1.pos));
+        // Smooth: Time-aware C1 Hermite spline for position & FOV + SQUAD cubic spline for rotation.
+        // Zero velocity at start/end/holds (silky ease-in/out into the final angle) and continuous
+        // motion through interior keyframes with zero whip or stop-start hitching.
+        auto computePosTangent = [&](size_t idx) -> Vec3 {
+            if (idx == 0 || idx + 1 >= m_keys.size()) return { 0.0f, 0.0f, 0.0f };
+            const CameraKeyframe& kp = m_keys[idx - 1];
+            const CameraKeyframe& kc = m_keys[idx];
+            const CameraKeyframe& kn = m_keys[idx + 1];
+            if (kp.mode == CamInterpMode::Step || kc.mode == CamInterpMode::Step) {
+                return { 0.0f, 0.0f, 0.0f };
+            }
+            float dt0 = static_cast<float>(kc.frame - kp.frame);
+            float dt1 = static_cast<float>(kn.frame - kc.frame);
+            if (dt0 < 1e-4f || dt1 < 1e-4f) return { 0.0f, 0.0f, 0.0f };
+            Vec3 v0 = (kc.pos - kp.pos) * (1.0f / dt0);
+            Vec3 v1 = (kn.pos - kc.pos) * (1.0f / dt1);
+            float l0 = sqrtf(v0.x * v0.x + v0.y * v0.y + v0.z * v0.z);
+            float l1 = sqrtf(v1.x * v1.x + v1.y * v1.y + v1.z * v1.z);
+            if (l0 < 1e-5f || l1 < 1e-5f) return { 0.0f, 0.0f, 0.0f };
+            float wSum = dt0 + dt1;
+            return (v0 * dt1 + v1 * dt0) * (1.0f / wSum);
+        };
+
+        auto computeFovTangent = [&](size_t idx) -> float {
+            if (idx == 0 || idx + 1 >= m_keys.size()) return 0.0f;
+            const CameraKeyframe& kp = m_keys[idx - 1];
+            const CameraKeyframe& kc = m_keys[idx];
+            const CameraKeyframe& kn = m_keys[idx + 1];
+            if (kp.mode == CamInterpMode::Step || kc.mode == CamInterpMode::Step) return 0.0f;
+            float dt0 = static_cast<float>(kc.frame - kp.frame);
+            float dt1 = static_cast<float>(kn.frame - kc.frame);
+            if (dt0 < 1e-4f || dt1 < 1e-4f) return 0.0f;
+            float v0 = (kc.fovYDeg - kp.fovYDeg) / dt0;
+            float v1 = (kn.fovYDeg - kc.fovYDeg) / dt1;
+            if (v0 * v1 <= 0.0f) return 0.0f;
+            return (v0 * dt1 + v1 * dt0) / (dt0 + dt1);
+        };
+
+        auto alignQuat = [](const Quat& ref, Quat q) -> Quat {
+            q = q.normalized();
+            if (Quat::dot(ref, q) < 0.0f) {
+                q.w = -q.w; q.x = -q.x; q.y = -q.y; q.z = -q.z;
+            }
+            return q;
+        };
+
+        auto computeSquadCtrl = [&](size_t idx, const Quat& qAligned) -> Quat {
+            if (idx == 0 || idx + 1 >= m_keys.size()) return qAligned;
+            const CameraKeyframe& kp = m_keys[idx - 1];
+            const CameraKeyframe& kc = m_keys[idx];
+            const CameraKeyframe& kn = m_keys[idx + 1];
+            if (kp.mode == CamInterpMode::Step || kc.mode == CamInterpMode::Step) return qAligned;
+            float dt0 = static_cast<float>(kc.frame - kp.frame);
+            float dt1 = static_cast<float>(kn.frame - kc.frame);
+            if (dt0 < 1e-4f || dt1 < 1e-4f) return qAligned;
+            Quat qp = alignQuat(qAligned, kp.rot);
+            Quat qn = alignQuat(qAligned, kn.rot);
+            Quat qInv = qAligned.conjugate();
+            Vec3 lp = Quat::logVec(Quat::mul(qInv, qp));
+            Vec3 ln = Quat::logVec(Quat::mul(qInv, qn));
+            float lenP = sqrtf(lp.x * lp.x + lp.y * lp.y + lp.z * lp.z);
+            float lenN = sqrtf(ln.x * ln.x + ln.y * ln.y + ln.z * ln.z);
+            if (lenP < 1e-5f || lenN < 1e-5f) return qAligned;
+            float sP = (2.0f * dt1) / (dt0 + dt1);
+            float sN = (2.0f * dt0) / (dt0 + dt1);
+            Vec3 arg = (lp * sP + ln * sN) * (-0.25f);
+            return Quat::mul(qAligned, Quat::expVec(arg)).normalized();
+        };
 
         float u2 = u * u;
         float u3 = u2 * u;
-        outPos = ((p1 * 2.0f) +
-                  (p2 - p0) * u +
-                  (p0 * 2.0f - p1 * 5.0f + p2 * 4.0f - p3) * u2 +
-                  (p1 * 3.0f - p0 - p2 * 3.0f + p3) * u3) * 0.5f;
+        float h00 = 2.0f * u3 - 3.0f * u2 + 1.0f;
+        float h10 = u3 - 2.0f * u2 + u;
+        float h01 = -2.0f * u3 + 3.0f * u2;
+        float h11 = u3 - u2;
 
-        float su = u * u * (3.0f - 2.0f * u);
-        outRot = Quat::slerp(k1.rot, k2.rot, su);
-        outFovYDeg = k1.fovYDeg + (k2.fovYDeg - k1.fovYDeg) * su;
+        Vec3 m1 = computePosTangent(i)     * span;
+        Vec3 m2 = computePosTangent(i + 1) * span;
+        outPos = k1.pos * h00 + m1 * h10 + k2.pos * h01 + m2 * h11;
+
+        float fm1 = computeFovTangent(i)     * span;
+        float fm2 = computeFovTangent(i + 1) * span;
+        outFovYDeg = k1.fovYDeg * h00 + fm1 * h10 + k2.fovYDeg * h01 + fm2 * h11;
+        if (outFovYDeg < 5.0f)   outFovYDeg = 5.0f;
+        if (outFovYDeg > 160.0f) outFovYDeg = 160.0f;
+
+        Quat q1 = k1.rot.normalized();
+        Quat q2 = alignQuat(q1, k2.rot);
+        Quat s1 = computeSquadCtrl(i, q1);
+        Quat s2 = computeSquadCtrl(i + 1, q2);
+        outRot = Quat::squad(q1, q2, s1, s2, u);
         return true;
     }
 
@@ -668,10 +781,119 @@ static void actionSetKeyframeAtCurrentFrame() {
     forceViewportRepaint();
 }
 
+static bool sehApplyPoseToViewportCamera(const Vec3& eyePos, const Quat& camRot) {
+    __try {
+        void* cam = sehGetActiveViewportCamera();
+        if (!cam) return false;
+        auto* base = reinterpret_cast<uint8_t*>(cam);
+        void** vtbl = *reinterpret_cast<void***>(cam);
+        if (!vtbl || !vtbl[0x44 / 4]) return false;
+
+        if (vtbl[0x40 / 4]) {
+            int camType = reinterpret_cast<FnThisRetInt>(vtbl[0x40 / 4])(cam, nullptr);
+            uint8_t* lockFlagPtr = *reinterpret_cast<uint8_t**>(base + 0x28);
+            if (camType == 1 && lockFlagPtr && *lockFlagPtr != 0) return false;
+        }
+
+        // World-space camera forward vector (-Z column of camera-to-world rotation)
+        float viewM[16];
+        composeViewMatrix(eyePos, camRot, viewM);
+        float fx = -viewM[2], fy = -viewM[6], fz = -viewM[10];
+        float fLen = sqrtf(fx * fx + fy * fy + fz * fz);
+        if (fLen < 1e-6f) return false;
+        fx /= fLen; fy /= fLen; fz /= fLen;
+
+        // Endorphin camera uses Y-up unless *(char*)*(cam+0x24) == 0 (Z-up rotated -90 deg around X)
+        bool zUp = false;
+        uint8_t* yUpPtr = *reinterpret_cast<uint8_t**>(base + 0x24);
+        if (yUpPtr && *yUpPtr == 0) zUp = true;
+
+        // Convert world-space forward/pos into Endorphin's Camera space
+        float cfx = fx, cfy = fy, cfz = fz;
+        float cex = eyePos.x, cey = eyePos.y, cez = eyePos.z;
+        if (zUp) {
+            // Undo glRotatef(-90, 1, 0, 0): (x, y, z)_world -> (x, -z, y)_cam
+            cfy = -fz; cfz = fy;
+            cey = -eyePos.z; cez = eyePos.y;
+        }
+
+        float* pPitch  = reinterpret_cast<float*>(base + 0x68);
+        float* pYaw    = reinterpret_cast<float*>(base + 0x6C);
+        float* pBaseD  = reinterpret_cast<float*>(base + 0x74);
+        float* pLookat = reinterpret_cast<float*>(base + 0x80);
+        float* pOffset = reinterpret_cast<float*>(base + 0xD8);
+        auto fnUpdateCam = reinterpret_cast<void (__fastcall *)(void*, void*)>(vtbl[0x44 / 4]);
+
+        float bx = pBaseD[0], by = pBaseD[1], bz = pBaseD[2];
+        float bYaw   = atan2f(bx, bz);
+        float tYaw   = atan2f(cfx, cfz);
+        float dYaw   = tYaw - bYaw;
+        float cfyC   = (cfy < -0.9999f) ? -0.9999f : ((cfy > 0.9999f) ? 0.9999f : cfy);
+        float tPitch = asinf(cfyC);
+
+        // Self-verifying sign match against Endorphin's own FUN_005490e0 (guarantees exact orientation!)
+        float bestDot = -2.0f;
+        float bestYaw = dYaw, bestPitch = tPitch;
+        const float ySigns[2] = { 1.0f, -1.0f };
+        const float pSigns[2] = { 1.0f, -1.0f };
+        for (int yi = 0; yi < 2; ++yi) {
+            for (int pi = 0; pi < 2; ++pi) {
+                float candY = dYaw * ySigns[yi];
+                float candP = tPitch * pSigns[pi];
+                *pYaw   = candY;
+                *pPitch = candP;
+                fnUpdateCam(cam, nullptr);
+                float ox = pOffset[0], oy = pOffset[1], oz = pOffset[2];
+                float oLen = sqrtf(ox * ox + oy * oy + oz * oz);
+                if (oLen > 1e-6f) {
+                    float d = (ox * cfx + oy * cfy + oz * cfz) / oLen;
+                    if (d > bestDot) {
+                        bestDot   = d;
+                        bestYaw   = candY;
+                        bestPitch = candP;
+                    }
+                }
+            }
+        }
+
+        *pYaw   = bestYaw;
+        *pPitch = bestPitch;
+        fnUpdateCam(cam, nullptr);
+
+        // Pin eye at (cex, cey, cez): FUN_005490e0 computes eye = lookat - offset
+        pLookat[0] = cex + pOffset[0];
+        pLookat[1] = cey + pOffset[1];
+        pLookat[2] = cez + pOffset[2];
+        fnUpdateCam(cam, nullptr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 static void actionTogglePlayback() {
+    bool turningOff = false;
+    Vec3  holdPos;
+    Quat  holdRot;
+    float holdFov = 45.0f;
+    bool  hasHoldPose = false;
+
     AcquireSRWLockExclusive(&g_camLock);
+    turningOff = g_playbackEnabled;
+    if (turningOff && !g_track.empty()) {
+        int curFrame = sehGetCurrentFrame();
+        hasHoldPose = g_track.evaluate(static_cast<float>(curFrame), holdPos, holdRot, holdFov);
+    }
     g_playbackEnabled = !g_playbackEnabled;
+    if (turningOff && hasHoldPose) {
+        g_manualFovYDeg   = holdFov;
+        g_manualFovActive = (fabsf(holdFov - g_liveFovYDeg) > 0.25f);
+    }
     ReleaseSRWLockExclusive(&g_camLock);
+
+    if (turningOff && hasHoldPose) {
+        sehApplyPoseToViewportCamera(holdPos, holdRot);
+    }
     refreshPanelUi();
     forceViewportRepaint();
 }
@@ -721,6 +943,77 @@ static void actionLoadKeysDialog(HWND owner) {
     }
 }
 
+// ---- Property-Editor Theme Palette (matches Endorphin 2.7 Property Editor) ----
+static constexpr COLORREF kColHeaderBg   = RGB(66, 69, 76);   // Top bar & section headers (#42454C)
+static constexpr COLORREF kColSectionBg  = RGB(74, 78, 86);   // Section header bar (#4A4E56)
+static constexpr COLORREF kColRowBg      = RGB(98, 103, 115); // Property row slate (#626773)
+static constexpr COLORREF kColRowAltBg   = RGB(92, 97, 108);  // Subtle alternating row
+static constexpr COLORREF kColGridLine   = RGB(78, 82, 92);   // Crisp 1px divider (#4E525C)
+static constexpr COLORREF kColOuterBdr   = RGB(42, 44, 50);   // Outer 1px border (#2A2C32)
+static constexpr COLORREF kColBtnBg      = RGB(86, 91, 102);  // Flat slate button (#565B66)
+static constexpr COLORREF kColBtnPress   = RGB(68, 72, 82);   // Pressed button
+static constexpr COLORREF kColAccentBg   = RGB(71, 106, 150); // Endorphin blue highlight (#476A96)
+static constexpr COLORREF kColTextMain   = RGB(242, 244, 248);// Crisp off-white text
+static constexpr COLORREF kColTextMuted  = RGB(206, 210, 218);// Footer / secondary text
+
+static HFONT  g_uiFontBold  = nullptr;
+static HBRUSH g_brPanelBg   = nullptr;
+static HBRUSH g_brRowBg     = nullptr;
+static HBRUSH g_brSectionBg = nullptr;
+
+static constexpr int kPanelW      = 328;
+static constexpr int kPanelH      = 358;
+static constexpr int kHeaderH     = 22;
+static constexpr int kCloseBtnW   = 22;
+
+static void ensureThemeResources() {
+    if (!g_uiFont) {
+        g_uiFont = CreateFontA(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                               CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, "Tahoma");
+    }
+    if (!g_uiFontBold) {
+        g_uiFontBold = CreateFontA(-12, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, "Tahoma");
+    }
+    if (!g_brPanelBg)   g_brPanelBg   = CreateSolidBrush(kColSectionBg);
+    if (!g_brRowBg)     g_brRowBg     = CreateSolidBrush(kColRowBg);
+    if (!g_brSectionBg) g_brSectionBg = CreateSolidBrush(kColHeaderBg);
+}
+
+static void drawSectionHeader(HDC hdc, int x, int y, int w, int h, const char* title) {
+    RECT rc = { x, y, x + w, y + h };
+    FillRect(hdc, &rc, g_brSectionBg);
+
+    // Subtle bottom divider line
+    HPEN penGrid = CreatePen(PS_SOLID, 1, kColOuterBdr);
+    HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(hdc, penGrid));
+    MoveToEx(hdc, x, y + h - 1, nullptr);
+    LineTo(hdc, x + w, y + h - 1);
+
+    // Classic Endorphin [-] collapse box glyph on the left
+    HPEN penBox = CreatePen(PS_SOLID, 1, kColTextMuted);
+    SelectObject(hdc, penBox);
+    int bx = x + 6;
+    int by = y + (h - 9) / 2;
+    HBRUSH oldBr = reinterpret_cast<HBRUSH>(SelectObject(hdc, GetStockObject(NULL_BRUSH)));
+    Rectangle(hdc, bx, by, bx + 9, by + 9);
+    MoveToEx(hdc, bx + 2, by + 4, nullptr);
+    LineTo(hdc, bx + 7, by + 4);
+    SelectObject(hdc, oldBr);
+    SelectObject(hdc, oldPen);
+    DeleteObject(penBox);
+    DeleteObject(penGrid);
+
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, kColTextMain);
+    HFONT oldF = reinterpret_cast<HFONT>(SelectObject(hdc, g_uiFontBold ? g_uiFontBold : g_uiFont));
+    RECT trc = { x + 20, y, x + w - 4, y + h };
+    DrawTextA(hdc, title, -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(hdc, oldF);
+}
+
 // ---- Floating Win32 Tool Window ----
 static void refreshPanelUi() {
     if (!g_panelHwnd || !IsWindow(g_panelHwnd)) return;
@@ -738,19 +1031,21 @@ static void refreshPanelUi() {
 
     if (hStatus) {
         char sbuf[128];
-        snprintf(sbuf, sizeof(sbuf), "Frame: %d | Keys: %zu | FOV: %.0f | Path: %s",
+        snprintf(sbuf, sizeof(sbuf), "  Frame: %d   |   Keys: %zu   |   FOV: %.0f   |   Path: %s",
                  curFrame, keysCopy.size(), curFov, playOn ? "ON" : "OFF");
         SetWindowTextA(hStatus, sbuf);
+        InvalidateRect(hStatus, nullptr, TRUE);
     }
     if (hToggle) {
         SetWindowTextA(hToggle, playOn ? "Path: ON  (Shift+P)" : "Path: OFF (Shift+P)");
+        InvalidateRect(hToggle, nullptr, TRUE);
     }
     if (hList) {
         int prevSel = static_cast<int>(SendMessageA(hList, LB_GETCURSEL, 0, 0));
         SendMessageA(hList, LB_RESETCONTENT, 0, 0);
         for (const auto& k : keysCopy) {
             char row[160];
-            snprintf(row, sizeof(row), "F%04d  [%s]  FOV %.0f  (%.1f, %.1f, %.1f)",
+            snprintf(row, sizeof(row), "F%04d  [%s]|FOV %.0f  (%.1f, %.1f, %.1f)",
                      k.frame, interpModeName(k.mode), k.fovYDeg, k.pos.x, k.pos.y, k.pos.z);
             int idx = static_cast<int>(SendMessageA(hList, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(row)));
             SendMessageA(hList, LB_SETITEMDATA, idx, static_cast<LPARAM>(k.frame));
@@ -758,17 +1053,14 @@ static void refreshPanelUi() {
         if (prevSel >= 0 && prevSel < static_cast<int>(keysCopy.size())) {
             SendMessageA(hList, LB_SETCURSEL, prevSel, 0);
         }
+        InvalidateRect(hList, nullptr, TRUE);
     }
 }
 
 static LRESULT CALLBACK camKeysPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_CREATE: {
-            if (!g_uiFont) {
-                g_uiFont = CreateFontA(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                       CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, "Segoe UI");
-            }
+            ensureThemeResources();
             auto mk = [&](const char* cls, const char* txt, DWORD style, int x, int y, int w, int h, int id) {
                 HWND c = CreateWindowExA(0, cls, txt, WS_CHILD | WS_VISIBLE | style,
                                          x, y, w, h, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
@@ -776,25 +1068,242 @@ static LRESULT CALLBACK camKeysPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 return c;
             };
 
-            mk("STATIC", "Frame: 0  |  Keys: 0  |  Path: OFF", 0, 10, 8, 300, 18, kCtlLblStatus);
-            mk("LISTBOX", "", WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT, 10, 30, 300, 145, kCtlListKeys);
-            mk("BUTTON", "+ Set Key (Shift+K)", BS_PUSHBUTTON, 10, 182, 146, 26, kCtlBtnSet);
-            mk("BUTTON", "- Delete Key", BS_PUSHBUTTON, 164, 182, 146, 26, kCtlBtnDel);
-            mk("BUTTON", "Path: OFF (Shift+P)", BS_PUSHBUTTON, 10, 214, 146, 26, kCtlBtnToggle);
-            HWND hCombo = mk("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL, 164, 215, 146, 90, kCtlComboMode);
+            const int innerW = kPanelW - 2; // 1px border left & right
+            // Status row under "Camera Status" section header (y=22..42)
+            mk("STATIC", "  Frame: 0   |   Keys: 0   |   FOV: 45   |   Path: OFF",
+               SS_CENTERIMAGE, 1, 43, innerW, 20, kCtlLblStatus);
+
+            // Keyframe list under "Keyframes" section header (y=64..84)
+            mk("LISTBOX", "",
+               WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
+               1, 85, innerW, 132, kCtlListKeys);
+
+            // Controls under "Controls" section header (y=218..238)
+            mk("BUTTON", "+ Set Key (Shift+K)", BS_OWNERDRAW, 6,   243, 154, 22, kCtlBtnSet);
+            mk("BUTTON", "- Delete Key",        BS_OWNERDRAW, 166, 243, 156, 22, kCtlBtnDel);
+            mk("BUTTON", "Path: OFF (Shift+P)", BS_OWNERDRAW, 6,   269, 154, 22, kCtlBtnToggle);
+            HWND hCombo = mk("COMBOBOX", "",
+                             CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL,
+                             166, 269, 156, 96, kCtlComboMode);
             if (hCombo) {
+                SendMessageA(hCombo, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), 16);
+                SendMessageA(hCombo, CB_SETITEMHEIGHT, 0, 18);
                 SendMessageA(hCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Smooth (Spline)"));
                 SendMessageA(hCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Linear"));
                 SendMessageA(hCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Cut (Step)"));
                 SendMessageA(hCombo, CB_SETCURSEL, static_cast<WPARAM>(g_defaultMode), 0);
             }
-            mk("BUTTON", "Save...", BS_PUSHBUTTON, 10, 246, 70, 24, kCtlBtnSave);
-            mk("BUTTON", "Load...", BS_PUSHBUTTON, 86, 246, 70, 24, kCtlBtnLoad);
-            mk("BUTTON", "Reset FOV", BS_PUSHBUTTON, 162, 246, 72, 24, kCtlBtnResetFov);
-            mk("BUTTON", "Clear", BS_PUSHBUTTON, 240, 246, 70, 24, kCtlBtnClear);
+            mk("BUTTON", "Save...",   BS_OWNERDRAW, 6,   295, 74, 21, kCtlBtnSave);
+            mk("BUTTON", "Load...",   BS_OWNERDRAW, 84,  295, 76, 21, kCtlBtnLoad);
+            mk("BUTTON", "Reset FOV", BS_OWNERDRAW, 166, 295, 80, 21, kCtlBtnResetFov);
+            mk("BUTTON", "Clear",     BS_OWNERDRAW, 250, 295, 72, 21, kCtlBtnClear);
 
             SetTimer(hwnd, kTimerId, 120, nullptr);
             return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1; // Handled in WM_PAINT (flicker-free)
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            ensureThemeResources();
+
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            int w = rc.right - rc.left;
+            int h = rc.bottom - rc.top;
+
+            // Fill main body with Endorphin slate
+            FillRect(hdc, &rc, g_brRowBg);
+
+            // Top title bar (exact Property Editor dark charcoal header)
+            RECT hdrRc = { 1, 1, w - 1, kHeaderH };
+            FillRect(hdc, &hdrRc, g_brSectionBg);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, kColTextMain);
+            HFONT oldF = reinterpret_cast<HFONT>(SelectObject(hdc, g_uiFontBold ? g_uiFontBold : g_uiFont));
+            RECT titleRc = { 8, 1, w - kCloseBtnW - 4, kHeaderH };
+            DrawTextA(hdc, "Camera Keyframes", -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            // Crisp 'x' close glyph on right of header bar
+            HPEN penX = CreatePen(PS_SOLID, 1, kColTextMain);
+            HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(hdc, penX));
+            int cx = w - 12;
+            int cy = kHeaderH / 2;
+            MoveToEx(hdc, cx - 3, cy - 3, nullptr); LineTo(hdc, cx + 4, cy + 4);
+            MoveToEx(hdc, cx + 3, cy - 3, nullptr); LineTo(hdc, cx - 4, cy + 4);
+            SelectObject(hdc, oldPen);
+            DeleteObject(penX);
+
+            // Section headers matching Property Editor ("Unit Settings", "Timeline Settings", etc.)
+            drawSectionHeader(hdc, 1, 22,  w - 2, 20, "Camera Status");
+            drawSectionHeader(hdc, 1, 64,  w - 2, 20, "Keyframes");
+            drawSectionHeader(hdc, 1, 218, w - 2, 20, "Controls");
+
+            // Footer bar matching Property Editor's "endorphin 2.7" info strip
+            RECT footRc = { 1, h - 36, w - 1, h - 1 };
+            FillRect(hdc, &footRc, g_brSectionBg);
+            HPEN penDiv = CreatePen(PS_SOLID, 1, kColOuterBdr);
+            oldPen = reinterpret_cast<HPEN>(SelectObject(hdc, penDiv));
+            MoveToEx(hdc, 1, h - 36, nullptr); LineTo(hdc, w - 1, h - 36);
+            SelectObject(hdc, oldPen);
+            DeleteObject(penDiv);
+
+            SelectObject(hdc, g_uiFontBold ? g_uiFontBold : g_uiFont);
+            SetTextColor(hdc, kColTextMain);
+            RECT f1 = { 8, h - 33, w - 8, h - 18 };
+            DrawTextA(hdc, "ReEndo Camera Path", -1, &f1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(hdc, g_uiFont);
+            SetTextColor(hdc, kColTextMuted);
+            RECT f2 = { 8, h - 18, w - 8, h - 3 };
+            DrawTextA(hdc, "Caps Lock + LMB: Free-Look  |  Caps Lock + Scroll: FOV", -1, &f2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            // Outer 1px crisp dark border
+            HBRUSH brBdr = CreateSolidBrush(kColOuterBdr);
+            FrameRect(hdc, &rc, brBdr);
+            DeleteObject(brBdr);
+
+            SelectObject(hdc, oldF);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_NCHITTEST: {
+            POINT pt = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+            ScreenToClient(hwnd, &pt);
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            if (pt.y >= 0 && pt.y < kHeaderH) {
+                if (pt.x >= rc.right - kCloseBtnW) return HTCLIENT; // Close 'x' click
+                return HTCAPTION; // Drag anywhere on title bar!
+            }
+            return HTCLIENT;
+        }
+        case WM_LBUTTONUP: {
+            int x = static_cast<short>(LOWORD(lParam));
+            int y = static_cast<short>(HIWORD(lParam));
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            if (y >= 0 && y < kHeaderH && x >= rc.right - kCloseBtnW) {
+                ShowWindow(hwnd, SW_HIDE);
+                return 0;
+            }
+            break;
+        }
+        case WM_CTLCOLORSTATIC: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(hdc, kColTextMain);
+            SetBkColor(hdc, kColRowBg);
+            return reinterpret_cast<INT_PTR>(g_brRowBg ? g_brRowBg : GetStockObject(DKGRAY_BRUSH));
+        }
+        case WM_CTLCOLORLISTBOX: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(hdc, kColTextMain);
+            SetBkColor(hdc, kColRowBg);
+            return reinterpret_cast<INT_PTR>(g_brRowBg ? g_brRowBg : GetStockObject(DKGRAY_BRUSH));
+        }
+        case WM_MEASUREITEM: {
+            auto* mis = reinterpret_cast<LPMEASUREITEMSTRUCT>(lParam);
+            if (mis->CtlID == kCtlListKeys) {
+                mis->itemHeight = 19;
+                return TRUE;
+            }
+            if (mis->CtlID == kCtlComboMode) {
+                mis->itemHeight = 18;
+                return TRUE;
+            }
+            break;
+        }
+        case WM_DRAWITEM: {
+            auto* dis = reinterpret_cast<LPDRAWITEMSTRUCT>(lParam);
+            if (!dis) break;
+            HDC hdc = dis->hDC;
+            RECT rc = dis->rcItem;
+
+            if (dis->CtlType == ODT_BUTTON) {
+                bool pressed  = (dis->itemState & ODS_SELECTED) != 0;
+                bool isToggle = (dis->CtlID == kCtlBtnToggle);
+                bool pathOn   = false;
+                if (isToggle) {
+                    AcquireSRWLockShared(&g_camLock);
+                    pathOn = g_playbackEnabled;
+                    ReleaseSRWLockShared(&g_camLock);
+                }
+                COLORREF bg = pressed ? kColBtnPress : (pathOn ? kColAccentBg : kColBtnBg);
+                HBRUSH br = CreateSolidBrush(bg);
+                FillRect(hdc, &rc, br);
+                DeleteObject(br);
+
+                HBRUSH brBdr = CreateSolidBrush(kColOuterBdr);
+                FrameRect(hdc, &rc, brBdr);
+                DeleteObject(brBdr);
+
+                char txt[128] = {};
+                GetWindowTextA(dis->hwndItem, txt, static_cast<int>(sizeof(txt)));
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, kColTextMain);
+                HFONT oldF = reinterpret_cast<HFONT>(SelectObject(hdc, (pathOn && g_uiFontBold) ? g_uiFontBold : g_uiFont));
+                DrawTextA(hdc, txt, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(hdc, oldF);
+                return TRUE;
+            }
+
+            if (dis->CtlID == kCtlListKeys && dis->itemID != static_cast<UINT>(-1)) {
+                bool sel = (dis->itemState & ODS_SELECTED) != 0;
+                COLORREF bg = sel ? kColAccentBg : ((dis->itemID & 1) ? kColRowAltBg : kColRowBg);
+                HBRUSH br = CreateSolidBrush(bg);
+                FillRect(hdc, &rc, br);
+                DeleteObject(br);
+
+                char txt[192] = {};
+                SendMessageA(dis->hwndItem, LB_GETTEXT, dis->itemID, reinterpret_cast<LPARAM>(txt));
+
+                // Split two-column Property Editor grid on '|'
+                const char* sep = strchr(txt, '|');
+                int splitX = rc.left + 124;
+
+                HPEN penGrid = CreatePen(PS_SOLID, 1, kColGridLine);
+                HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(hdc, penGrid));
+                MoveToEx(hdc, rc.left, rc.bottom - 1, nullptr);
+                LineTo(hdc, rc.right, rc.bottom - 1);
+                MoveToEx(hdc, splitX, rc.top, nullptr);
+                LineTo(hdc, splitX, rc.bottom);
+                SelectObject(hdc, oldPen);
+                DeleteObject(penGrid);
+
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, kColTextMain);
+                HFONT oldF = reinterpret_cast<HFONT>(SelectObject(hdc, g_uiFont));
+                if (sep) {
+                    RECT leftRc  = { rc.left + 8, rc.top, splitX - 4, rc.bottom - 1 };
+                    RECT rightRc = { splitX + 6, rc.top, rc.right - 4, rc.bottom - 1 };
+                    DrawTextA(hdc, txt, static_cast<int>(sep - txt), &leftRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                    DrawTextA(hdc, sep + 1, -1, &rightRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                } else {
+                    RECT fullRc = { rc.left + 8, rc.top, rc.right - 4, rc.bottom - 1 };
+                    DrawTextA(hdc, txt, -1, &fullRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                }
+                SelectObject(hdc, oldF);
+                return TRUE;
+            }
+
+            if (dis->CtlID == kCtlComboMode && dis->itemID != static_cast<UINT>(-1)) {
+                bool sel = (dis->itemState & ODS_SELECTED) != 0;
+                COLORREF bg = sel ? kColAccentBg : kColBtnBg;
+                HBRUSH br = CreateSolidBrush(bg);
+                FillRect(hdc, &rc, br);
+                DeleteObject(br);
+
+                char txt[128] = {};
+                SendMessageA(dis->hwndItem, CB_GETLBTEXT, dis->itemID, reinterpret_cast<LPARAM>(txt));
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, kColTextMain);
+                HFONT oldF = reinterpret_cast<HFONT>(SelectObject(hdc, g_uiFont));
+                RECT trc = { rc.left + 6, rc.top, rc.right - 4, rc.bottom };
+                DrawTextA(hdc, txt, -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(hdc, oldF);
+                return TRUE;
+            }
+            break;
         }
         case WM_TIMER: {
             if (wParam == kTimerId) {
@@ -810,7 +1319,7 @@ static LRESULT CALLBACK camKeysPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                         bool playOn = g_playbackEnabled;
                         ReleaseSRWLockShared(&g_camLock);
                         char sbuf[128];
-                        snprintf(sbuf, sizeof(sbuf), "Frame: %d | Keys: %zu | FOV: %.0f | Path: %s",
+                        snprintf(sbuf, sizeof(sbuf), "  Frame: %d   |   Keys: %zu   |   FOV: %.0f   |   Path: %s",
                                  f, cnt, curFov, playOn ? "ON" : "OFF");
                         SetWindowTextA(hStatus, sbuf);
                     }
@@ -914,17 +1423,18 @@ static void showOrFocusCamKeysPanel(HWND owner) {
     }
     static bool s_registered = false;
     if (!s_registered) {
+        ensureThemeResources();
         WNDCLASSA wc = {};
         wc.lpfnWndProc   = &camKeysPanelProc;
         wc.hInstance     = GetModuleHandleA(nullptr);
         wc.hCursor       = LoadCursorA(nullptr, IDC_ARROW);
-        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.hbrBackground = g_brRowBg;
         wc.lpszClassName = "ReEndoCamKeysPanel";
         RegisterClassA(&wc);
         s_registered = true;
     }
 
-    RECT rc = { 120, 120, 440, 400 };
+    RECT rc = { 120, 120, 120 + kPanelW, 120 + kPanelH };
     if (owner && IsWindow(owner)) {
         RECT orc = {};
         GetWindowRect(owner, &orc);
@@ -935,8 +1445,8 @@ static void showOrFocusCamKeysPanel(HWND owner) {
         WS_EX_TOOLWINDOW,
         "ReEndoCamKeysPanel",
         "Camera Keyframes",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        rc.left, rc.top, 336, 312,
+        WS_POPUP | WS_VISIBLE,
+        rc.left, rc.top, kPanelW, kPanelH,
         owner, nullptr, GetModuleHandleA(nullptr), nullptr);
     refreshPanelUi();
 }
@@ -959,18 +1469,42 @@ static HMENU findSubmenuContainingId(HMENU hMenu, UINT targetId, int* outPos) {
     return nullptr;
 }
 
+static int findTopLevelPosForCharacterMenu(HMENU hMainMenu) {
+    if (!hMainMenu) return -1;
+    int count = GetMenuItemCount(hMainMenu);
+    for (int i = 0; i < count; ++i) {
+        HMENU sub = GetSubMenu(hMainMenu, i);
+        if (sub && GetMenuState(sub, 0x810E, MF_BYCOMMAND) != static_cast<UINT>(-1)) {
+            return i; // Character menu (contains Add Character... 0x810E)
+        }
+        char buf[64] = {};
+        if (GetMenuStringA(hMainMenu, static_cast<UINT>(i), buf, static_cast<int>(sizeof(buf)), MF_BYPOSITION) > 0) {
+            std::string clean;
+            for (const char* p = buf; *p; ++p) if (*p != '&') clean.push_back(*p);
+            if (_stricmp(clean.c_str(), "Character") == 0) return i;
+        }
+    }
+    return -1;
+}
+
 static void injectCameraMenuItems(HWND hWnd, HMENU hMainMenu) {
     if (!hMainMenu) return;
-    int saveVpPos = -1;
-    HMENU viewMenu = findSubmenuContainingId(hMainMenu, kCmdSaveViewport, &saveVpPos);
-    if (!viewMenu || saveVpPos < 0) return;
+    // Only inject into Scene-mode menu (has View -> Save Viewport... or Character menu)
+    int charPos = findTopLevelPosForCharacterMenu(hMainMenu);
+    if (charPos < 0) return;
 
-    if (GetMenuState(viewMenu, kCmdCamKeysWindow, MF_BYCOMMAND) == static_cast<UINT>(-1)) {
-        UINT pos = static_cast<UINT>(saveVpPos + 1);
-        InsertMenuA(viewMenu, pos++, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
-        InsertMenuA(viewMenu, pos++, MF_BYPOSITION | MF_STRING, kCmdCamKeysWindow, "Camera &Keyframes...");
-        InsertMenuA(viewMenu, pos++, MF_BYPOSITION | MF_STRING, kCmdCamSetKey,     "Set Camera Keyframe\tShift+K");
-        InsertMenuA(viewMenu, pos++, MF_BYPOSITION | MF_STRING, kCmdCamTogglePlay, "Toggle Camera Path\tShift+P");
+    if (GetMenuState(hMainMenu, kCmdCamKeysWindow, MF_BYCOMMAND) == static_cast<UINT>(-1)) {
+        HMENU camMenu = CreatePopupMenu();
+        if (!camMenu) return;
+        AppendMenuA(camMenu, MF_STRING, kCmdCamKeysWindow, "Camera &Keyframes...");
+        AppendMenuA(camMenu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuA(camMenu, MF_STRING, kCmdCamSetKey,     "Set Camera Keyframe\tShift+K");
+        AppendMenuA(camMenu, MF_STRING, kCmdCamTogglePlay, "Toggle Camera Path\tShift+P");
+
+        // Insert top-level "Camera" dropdown right between Character and Environment
+        InsertMenuA(hMainMenu, static_cast<UINT>(charPos + 1),
+                    MF_BYPOSITION | MF_POPUP | MF_STRING,
+                    reinterpret_cast<UINT_PTR>(camMenu), "Ca&mera");
         if (hWnd && IsWindow(hWnd)) DrawMenuBar(hWnd);
     }
 }

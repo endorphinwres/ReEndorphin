@@ -37,7 +37,7 @@ cl /nologo /O2 /MT /EHsc /W3 /std:c++17 %VER_DEF% ^
     /I"%VK_INC%" /I"%ROOT%src" ^
     /Fo"%BUILD%\\" /Fe"%BUILD%\opengl32.dll" ^
     "%ROOT%src\vk_backend.cpp" "%ROOT%src\gl_frontend.cpp" "%BUILD%\karma_solver_avx2.obj" ^
-    /LD /link /DEF:"%ROOT%src\opengl32.def" user32.lib gdi32.lib shell32.lib oleaut32.lib advapi32.lib
+    /LD /link /DEF:"%ROOT%src\opengl32.def" user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib advapi32.lib
 if errorlevel 1 exit /b 1
 
 if exist "%ROOT%assets\ReEndo_GettingStarted.html" copy /y "%ROOT%assets\ReEndo_GettingStarted.html" "%BUILD%\" >nul

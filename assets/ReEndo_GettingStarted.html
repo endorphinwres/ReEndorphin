@@ -18,7 +18,7 @@ table {
     border-collapse: collapse;
 }
 .welcome {
-    margin: 0 0 10px 0;
+    margin: 0 0 8px 0;
     font-size: 12px;
     font-weight: bold;
     color: #E6ECF0;
@@ -27,11 +27,6 @@ table {
     color: #848E96;
     font-size: 10px;
     line-height: 1.45;
-}
-.title-badge {
-    color: #4EA3FF;
-    font-weight: bold;
-    font-size: 12px;
 }
 .ver-row {
     margin-top: 7px;
@@ -60,18 +55,35 @@ table {
 .info-box {
     border-left: 2px solid #2A7FFF;
     padding-left: 8px;
-    margin: 4px 0 10px 0;
+    margin: 4px 0 8px 0;
     color: #B4BCC2;
     font-size: 11px;
-    line-height: 1.55;
+    line-height: 1.65;
 }
 .info-box b {
     color: #E4EAF0;
 }
-.info-box code {
-    font-family: Consolas, "Courier New", monospace;
-    font-size: 10px;
+a.feat-link:link, a.feat-link:visited {
+    color: #B4BCC2;
+    font-weight: normal;
+    text-decoration: none;
+}
+a.feat-link:hover, a.feat-link:active {
     color: #7CC0FF;
+    text-decoration: underline;
+}
+a.feat-link:hover b, a.feat-link:active b {
+    color: #7CC0FF;
+}
+.arrow {
+    color: #2A7FFF;
+    font-weight: bold;
+}
+.click-hint {
+    color: #7CC0FF;
+    font-size: 11px;
+    font-weight: bold;
+    margin-top: 6px;
 }
 a:link, a:visited {
     font-weight: bold;
@@ -94,17 +106,69 @@ a:hover, a:active, a:focus {
     font-size: 10px;
     font-weight: normal;
 }
-.foot-note {
-    color: #6B737B;
+.back-row {
+    margin-bottom: 8px;
+}
+a.back-btn:link, a.back-btn:visited {
+    display: inline-block;
+    padding: 2px 7px;
+    background-color: #10243A;
+    border: 1px solid #2A7FFF;
+    color: #7CC0FF;
     font-size: 10px;
-    margin-top: 8px;
+    font-weight: bold;
+    text-decoration: none;
+}
+a.back-btn:hover, a.back-btn:active {
+    background-color: #1A3A5C;
+    color: #FFFFFF;
+    text-decoration: none;
+}
+.sub-title {
+    display: inline;
+    margin-left: 8px;
+    font-size: 12px;
+    font-weight: bold;
+    color: #E6ECF0;
+}
+.guide-box {
+    border-left: 2px solid #2A7FFF;
+    padding-left: 9px;
+    color: #B4BCC2;
+    font-size: 11px;
+    line-height: 1.65;
+}
+.guide-box b {
+    color: #E4EAF0;
+}
+.kbd {
+    display: inline-block;
+    padding: 0 4px;
+    background-color: #161B22;
+    border: 1px solid #30363D;
+    color: #7CC0FF;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 10px;
+    font-weight: bold;
 }
 </style>
+<script type="text/javascript">
+function showPage(id) {
+    var pages = ['page-home', 'page-vulkan', 'page-mp4', 'page-models', 'page-camera', 'page-smooth'];
+    for (var i = 0; i < pages.length; i++) {
+        var el = document.getElementById(pages[i]);
+        if (el) {
+            el.style.display = (pages[i] === id) ? 'block' : 'none';
+        }
+    }
+    return false;
+}
+</script>
 </head>
 <body id="GettingStartedLearningDialog" bgcolor="#000000" scroll="no">
 <table width="100%" border="0" cellpadding="8" cellspacing="0">
     <tr>
-        <td colspan="2" class="divider" valign="middle">
+        <td class="divider" valign="middle">
             <table width="100%" border="0" cellpadding="0" cellspacing="0">
                 <tr>
                     <td width="156" align="left" valign="middle">
@@ -116,7 +180,7 @@ a:hover, a:active, a:focus {
                             Runtime Patches for <i>endorphin</i> 2.7.1
                         </div>
                         <div class="ver-row">
-                            <span class="ver-badge">ReEndorphin v<!--VER-->1.0.13<!--/VER--></span>
+                            <span class="ver-badge">ReEndorphin v<!--VER-->1.0.14<!--/VER--></span>
                         </div>
                     </td>
                 </tr>
@@ -124,31 +188,111 @@ a:hover, a:active, a:focus {
         </td>
     </tr>
     <tr>
-        <td width="58%" align="left" valign="top" style="padding-top: 8px; padding-right: 10px;">
-            <div class="welcome">Welcome to ReEndorphin!</div>
-            <div class="info-box">
-                <b>What's Included:</b><br>
-                &bull; Native <b>Vulkan</b> GPU viewport<br>
-                &bull; Export Movies in <b>MP4</b> up to <b>4K</b><br>
-                &bull; Full <b>3D Model</b> import with <b>collision</b><br>
-                &bull; <b>Camera keyframes</b>, <b>FOV</b> &amp; <b>free-look</b><br>
-                &bull; Its smooth as fuck now
+        <td valign="top" style="padding-top: 8px;">
+
+            <!-- HOME PAGE -->
+            <div id="page-home" style="display: block;">
+                <table width="100%" border="0" cellpadding="0" cellspacing="0">
+                    <tr>
+                        <td width="58%" align="left" valign="top" style="padding-right: 10px;">
+                            <div class="welcome">Welcome to ReEndorphin!</div>
+                            <div class="info-box">
+                                <b>What's Included:</b><br>
+                                <span class="arrow">&rsaquo;</span> <a href="#" class="feat-link" onclick="return showPage('page-vulkan');">Native <b>Vulkan</b> GPU viewport</a><br>
+                                <span class="arrow">&rsaquo;</span> <a href="#" class="feat-link" onclick="return showPage('page-mp4');">Export Movies in <b>MP4</b> up to <b>4K</b></a><br>
+                                <span class="arrow">&rsaquo;</span> <a href="#" class="feat-link" onclick="return showPage('page-models');">Full <b>3D Model</b> import with <b>collision</b></a><br>
+                                <span class="arrow">&rsaquo;</span> <a href="#" class="feat-link" onclick="return showPage('page-camera');"><b>Camera keyframes</b>, <b>FOV</b> &amp; <b>free-look</b></a><br>
+                                <span class="arrow">&rsaquo;</span> <a href="#" class="feat-link" onclick="return showPage('page-smooth');">Its smooth as fuck now</a>
+                            </div>
+                            <div class="click-hint">Click any feature above for controls &amp; guides.</div>
+                        </td>
+                        <td width="42%" align="left" valign="top" style="padding-left: 10px; border-left: 1px solid #1C2024;">
+                            <div class="section-hdr">Useful Links</div>
+                            <div class="link-item">
+                                <a id="A1" href="https://github.com/endorphinwres/ReEndorphin" target="_self">ReEndorphin GitHub</a><br>
+                                <span class="link-desc">Source, releases &amp; docs</span>
+                            </div>
+                            <div class="link-item">
+                                <a id="A2" href="https://www.youtube.com/@eNDo.d" target="_self">YouTube (@eNDo.d)</a><br>
+                                <span class="link-desc">Videos &amp; showcases</span>
+                            </div>
+                            <div class="link-item">
+                                <a id="A3" href="https://www.tiktok.com/@endorphinwrestling" target="_self">TikTok (@endorphinwrestling)</a><br>
+                                <span class="link-desc">Clips &amp; highlights</span>
+                            </div>
+                        </td>
+                    </tr>
+                </table>
             </div>
-        </td>
-        <td width="42%" align="left" valign="top" style="padding-top: 8px; padding-left: 10px; border-left: 1px solid #1C2024;">
-            <div class="section-hdr">Useful Links</div>
-            <div class="link-item">
-                <a id="A1" href="https://github.com/endorphinwres/ReEndorphin" target="_self">ReEndorphin GitHub</a><br>
-                <span class="link-desc">Source, releases &amp; docs</span>
+
+            <!-- CAMERA KEYFRAMES, FOV & FREE-LOOK GUIDE -->
+            <div id="page-camera" style="display: none;">
+                <div class="back-row">
+                    <a href="#" class="back-btn" onclick="return showPage('page-home');">&larr; Back</a>
+                    <div class="sub-title">Camera Keyframes, FOV &amp; Free-Look</div>
+                </div>
+                <div class="guide-box">
+                    <span class="kbd">Caps Lock + LMB</span> &nbsp;<b>Free-Look</b> (rotate camera in place)<br>
+                    <span class="kbd">Caps Lock + Scroll</span> &nbsp;<b>Adjust FOV</b> (10&deg; &ndash; 120&deg;)<br>
+                    <span class="kbd">Caps Lock + MMB</span> &nbsp;<b>Reset FOV</b> to default<br>
+                    <span class="kbd">Shift + K</span> &nbsp;<b>Set Keyframe</b> at current frame<br>
+                    <span class="kbd">Shift + P</span> &nbsp;<b>Toggle Camera Path</b> playback<br>
+                    <b>Panel:</b> <b>View &rarr; Camera Keyframes...</b> (Smooth / Linear / Cut). Auto-saves as <code>.camkeys</code> with your scene.
+                </div>
             </div>
-            <div class="link-item">
-                <a id="A2" href="https://www.youtube.com/@eNDo.d" target="_self">YouTube (@eNDo.d)</a><br>
-                <span class="link-desc">Videos &amp; showcases</span>
+
+            <!-- MP4 EXPORT GUIDE -->
+            <div id="page-mp4" style="display: none;">
+                <div class="back-row">
+                    <a href="#" class="back-btn" onclick="return showPage('page-home');">&larr; Back</a>
+                    <div class="sub-title">MP4 Movie Export (Up to 4K)</div>
+                </div>
+                <div class="guide-box">
+                    &bull; Open <b>File &rarr; Export Movie...</b> and pick <b>H.264 MP4</b> or legacy <b>AVI</b>.<br>
+                    &bull; Choose presets up to <b>3840&times;2160 (4K)</b>, <b>1080&times;1920 Vertical</b>, <b>Square</b>, or <b>Custom</b> resolution.<br>
+                    &bull; Renders directly on the GPU offscreen &mdash; works even above your monitor size.<br>
+                    &bull; Auto-hides gizmos, cubes, events, selection highlights &amp; viewport HUD during export (keeps <b>Camera Lock</b> active).
+                </div>
             </div>
-            <div class="link-item">
-                <a id="A3" href="https://www.tiktok.com/@endorphinwrestling" target="_self">TikTok (@endorphinwrestling)</a><br>
-                <span class="link-desc">Clips &amp; highlights</span>
+
+            <!-- 3D MODELS & COLLISION GUIDE -->
+            <div id="page-models" style="display: none;">
+                <div class="back-row">
+                    <a href="#" class="back-btn" onclick="return showPage('page-home');">&larr; Back</a>
+                    <div class="sub-title">3D Models, Collision &amp; Environments</div>
+                </div>
+                <div class="guide-box">
+                    &bull; Import <b>.obj</b> models via <b>File &rarr; Import</b> (fast C++ parser + instant GPU upload).<br>
+                    &bull; Select any 3D model to edit <b>Scale / Scale X/Y/Z</b>, <b>Collision</b> toggle, and <b>Material</b> in the <b>Property Editor</b>.<br>
+                    &bull; <b>Save / Load / Add To Environment (.elc)</b> preserves all 3D models &amp; fluid objects automatically.<br>
+                    &bull; <i>Tip:</i> Uncheck <b>Collision</b> on decorative background meshes to save RAM.
+                </div>
             </div>
+
+            <!-- VULKAN VIEWPORT GUIDE -->
+            <div id="page-vulkan" style="display: none;">
+                <div class="back-row">
+                    <a href="#" class="back-btn" onclick="return showPage('page-home');">&larr; Back</a>
+                    <div class="sub-title">Native Vulkan GPU Viewport</div>
+                </div>
+                <div class="guide-box">
+                    &bull; Replaces Endorphin's 2007 OpenGL 1.4 renderer with native <b>Vulkan</b> &amp; VRAM-cached geometry.<br>
+                    &bull; <b>Infinite far-clip</b> + <b>Reversed-Z 32-bit float depth</b> eliminates clipping &amp; Z-fighting on huge arenas.<br>
+                    &bull; Includes <b>AVX2 multi-threaded Karma</b> physics, multi-level Undo, crash recovery backups &amp; <b>Save Character (.elc)</b> from Scene mode.
+                </div>
+            </div>
+
+            <!-- SMOOTH AS FUCK EASTER EGG -->
+            <div id="page-smooth" style="display: none;">
+                <div class="back-row">
+                    <a href="#" class="back-btn" onclick="return showPage('page-home');">&larr; Back</a>
+                    <div class="sub-title">Its smooth as fuck now</div>
+                </div>
+                <div class="guide-box">
+                    <b>You read correctly</b>
+                </div>
+            </div>
+
         </td>
     </tr>
 </table>

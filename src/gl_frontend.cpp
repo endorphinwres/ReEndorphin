@@ -554,6 +554,7 @@ struct GlContext {
 
     bool  camBaseProcessed = false;
     bool  camFovOverridden = false;
+    float camBaseFovY      = 45.0f;
     float camOverrideFovY  = 45.0f;
 
     bool is3dPerspectiveViewport() const {
@@ -568,16 +569,23 @@ struct GlContext {
         if (camBaseProcessed || mvStack.size() != 1 || !is3dPerspectiveViewport()) return;
         camBaseProcessed = true;
         const Mat4& p = proj();
-        float curFovYDeg = (p.m[5] > 0.1f) ? (2.0f * atanf(1.0f / p.m[5]) * 57.2957795f) : 45.0f;
-        const Mat4& mv0 = mvStack[0];
-        bool isIdent = (fabsf(mv0.m[0] - 1.0f) < 1e-5f && fabsf(mv0.m[5] - 1.0f) < 1e-5f &&
-                        fabsf(mv0.m[10] - 1.0f) < 1e-5f && fabsf(mv0.m[12]) < 1e-5f &&
-                        fabsf(mv0.m[13]) < 1e-5f && fabsf(mv0.m[14]) < 1e-5f);
-        if (!isIdent) {
-            EndorphinCamKeys::recordLiveViewportCamera(mv0.m, curFovYDeg);
+        // Only record base camera pose & FOV during GL_RENDER (GL_SELECT multiplies gluPickMatrix
+        // onto proj, which scales p.m[5] by vpH/pickH and would corrupt curFovYDeg!).
+        if (renderMode == GL_RENDER) {
+            float curFovYDeg = (p.m[5] > 0.1f) ? (2.0f * atanf(1.0f / p.m[5]) * 57.2957795f) : 45.0f;
+            if (curFovYDeg >= 5.0f && curFovYDeg <= 170.0f) {
+                camBaseFovY = curFovYDeg;
+            }
+            const Mat4& mv0 = mvStack[0];
+            bool isIdent = (fabsf(mv0.m[0] - 1.0f) < 1e-5f && fabsf(mv0.m[5] - 1.0f) < 1e-5f &&
+                            fabsf(mv0.m[10] - 1.0f) < 1e-5f && fabsf(mv0.m[12]) < 1e-5f &&
+                            fabsf(mv0.m[13]) < 1e-5f && fabsf(mv0.m[14]) < 1e-5f);
+            if (!isIdent) {
+                EndorphinCamKeys::recordLiveViewportCamera(mv0.m, camBaseFovY);
+            }
         }
         float overView[16];
-        float overFovY = curFovYDeg;
+        float overFovY = camBaseFovY;
         if (EndorphinCamKeys::evaluateCameraOverride(overView, overFovY)) {
             memcpy(mvStack[0].m, overView, 64);
             normalMatDirty = true;
@@ -594,10 +602,12 @@ struct GlContext {
     Mat4 effectiveProj() const {
         Mat4 p = extendFarClip(proj());
         if (camFovOverridden && is3dPerspectiveViewport() && p.m[5] > 0.1f) {
-            float newF = 1.0f / tanf(camOverrideFovY * 0.5f * 0.0174532925f);
-            float ratio = newF / p.m[5];
-            p.m[0] *= ratio;
-            p.m[5]  = newF;
+            // Scale m[0] & m[5] by tan(baseFov/2)/tan(overrideFov/2) instead of overwriting m[5]:
+            // preserves gluPickMatrix's (vpW/pickW, vpH/pickH) scale during GL_SELECT picking!
+            float fovScale = tanf(camBaseFovY * 0.5f * 0.0174532925f) /
+                             tanf(camOverrideFovY * 0.5f * 0.0174532925f);
+            p.m[0] *= fovScale;
+            p.m[5] *= fovScale;
         }
         return p;
     }

@@ -487,6 +487,7 @@ static void install() {
     EndorphinMeshFast::setHeavyObjCallback(&EndorphinQoL::notifyHeavySceneHint);
     EndorphinQoL::setSceneResetCallback(&EndorphinMeshCol::clearBvhCache);
     EndorphinQoL::setBeforeHeavySaveCallback(&EndorphinMeshCol::clearBvhCache);
+    EndorphinKarmaOpt::setOomEvictCallback(&EndorphinMeshCol::clearBvhCache);
     EndorphinQoL::setSceneLoadedPathCallback(&EndorphinCamKeys::onSceneLoadedOrNew);
     EndorphinQoL::setSceneSavedPathCallback(&EndorphinCamKeys::onSceneSaved);
 }

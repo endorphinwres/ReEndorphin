@@ -520,9 +520,9 @@ static bool sehApplyFreeLookDelta(int dx, int dy) {
 static LRESULT CALLBACK viewportFovWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     WNDPROC prev = g_origVpWndProc;
     if (msg == WM_LBUTTONDOWN &&
-        (GetKeyState(VK_SHIFT) & 0x8000) &&
-        !(GetKeyState(VK_CONTROL) & 0x8000) &&
-        !(GetKeyState(VK_MENU) & 0x8000)) {
+        (GetAsyncKeyState(VK_CAPITAL) & 0x8000) &&
+        !(GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
+        !(GetAsyncKeyState(VK_MENU) & 0x8000)) {
         if (sehGetActiveViewportCamera() != nullptr) {
             g_freeLookActive = true;
             g_freeLookLastX  = static_cast<int>(static_cast<short>(LOWORD(lParam)));
@@ -554,15 +554,14 @@ static LRESULT CALLBACK viewportFovWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
         return 0;
     } else if ((msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE) && g_freeLookActive) {
         g_freeLookActive = false;
-    } else if (msg == WM_MOUSEWHEEL && (GetKeyState(VK_CONTROL) & 0x8000)) {
+    } else if (msg == WM_MOUSEWHEEL && (GetAsyncKeyState(VK_CAPITAL) & 0x8000)) {
         short delta = GET_WHEEL_DELTA_WPARAM(wParam);
         if (delta != 0) {
-            // Scroll UP = zoom in (narrower FOV), Scroll DOWN = zoom out (wider FOV)
             float step = (delta > 0) ? -2.0f : 2.0f;
             adjustManualFov(step);
             return 0;
         }
-    } else if (msg == WM_MBUTTONDOWN && (GetKeyState(VK_CONTROL) & 0x8000)) {
+    } else if (msg == WM_MBUTTONDOWN && (GetAsyncKeyState(VK_CAPITAL) & 0x8000)) {
         resetManualFov();
         return 0;
     } else if (msg == WM_NCDESTROY && hwnd == g_vpHwnd) {
@@ -983,7 +982,7 @@ static LRESULT CALLBACK mainFrameCamWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
         if (id == kCmdCamKeysWindow) { showOrFocusCamKeysPanel(hwnd); return 0; }
         if (id == kCmdCamSetKey)     { actionSetKeyframeAtCurrentFrame(); return 0; }
         if (id == kCmdCamTogglePlay) { actionTogglePlayback(); return 0; }
-    } else if (msg == WM_MOUSEWHEEL && (GetKeyState(VK_CONTROL) & 0x8000)) {
+    } else if (msg == WM_MOUSEWHEEL && (GetAsyncKeyState(VK_CAPITAL) & 0x8000)) {
         short delta = GET_WHEEL_DELTA_WPARAM(wParam);
         if (delta != 0) {
             adjustManualFov((delta > 0) ? -2.0f : 2.0f);

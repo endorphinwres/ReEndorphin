@@ -73,6 +73,11 @@ struct KarmaOptStats {
     volatile LONG maxBlocks = 0;
     volatile LONG maxRhs = 0;
     volatile LONG zeroFillSkipped = 0;
+    bool chunkGuardActive = false;
+    volatile LONG oomHits = 0;
+    volatile LONG oomRecoveredHeap = 0;
+    volatile LONG oomRecoveredVa = 0;
+    volatile LONG oomVaTrimmed = 0;
 };
 
 static KarmaOptStats g_stats;
@@ -832,9 +837,210 @@ static void __fastcall hook_SolveUnit(KeaMatrixPcSparse* self, void* /*edx*/,
     }
 }
 
+// ============================================================================
+// Karma MeChunk OOM Guard (0x007D6260 / 0x007D6290 / 0x007D62D0 / 0x007D6360)
+// ============================================================================
+// Prevents 0x007F26AF (NULL + offset WRITE) crashes when Karma's LCP scratch
+// pool grows on heavy scenes and the 32-bit CRT heap fails to find a large
+// contiguous block. Zero overhead on normal allocations; only intervenes on
+// allocation failure (evicts BVH cache + retries CRT, else falls back to
+// VirtualAlloc and trims huge spike blocks back to Windows after the frame).
+static constexpr uintptr_t kAddrMeChunkTerm      = 0x007D6260; // __cdecl void(int* chunk)
+static constexpr uintptr_t kAddrMeChunkSetMode   = 0x007D6290; // __cdecl void(int* chunk, int mode)
+static constexpr uintptr_t kAddrMeChunkGetMemory = 0x007D62D0; // __cdecl void*(int* chunk, int size)
+static constexpr uintptr_t kAddrMeChunkPutMemory = 0x007D6360; // __cdecl void(int* chunk, void* ptr)
+
+typedef void  (__cdecl *FnMeChunkTerm)(int* chunk);
+typedef void  (__cdecl *FnMeChunkSetMode)(int* chunk, int mode);
+typedef void* (__cdecl *FnMeChunkGetMemory)(int* chunk, int size);
+typedef void  (__cdecl *FnMeChunkPutMemory)(int* chunk, void* ptr);
+
+static FnMeChunkTerm      g_origMeChunkTerm      = nullptr;
+static FnMeChunkSetMode   g_origMeChunkSetMode   = nullptr;
+static FnMeChunkGetMemory g_origMeChunkGetMemory = nullptr;
+static FnMeChunkPutMemory g_origMeChunkPutMemory = nullptr;
+
+static void (*g_oomEvictCb)() = nullptr;
+static CRITICAL_SECTION g_vaLock;
+static bool             g_vaLockInit = false;
+static volatile LONG    g_vaActiveCount = 0;
+static std::vector<void*> g_vaPtrs;
+
+static void setOomEvictCallback(void (*fn)()) {
+    g_oomEvictCb = fn;
+}
+
+static void recordVaPtr(void* p) {
+    if (!p || !g_vaLockInit) return;
+    EnterCriticalSection(&g_vaLock);
+    g_vaPtrs.push_back(p);
+    InterlockedIncrement(&g_vaActiveCount);
+    LeaveCriticalSection(&g_vaLock);
+}
+
+static bool takeVaPtr(void* p) {
+    if (!p || g_vaActiveCount == 0 || !g_vaLockInit) return false;
+    bool found = false;
+    EnterCriticalSection(&g_vaLock);
+    for (size_t i = 0; i < g_vaPtrs.size(); ++i) {
+        if (g_vaPtrs[i] == p) {
+            g_vaPtrs[i] = g_vaPtrs.back();
+            g_vaPtrs.pop_back();
+            InterlockedDecrement(&g_vaActiveCount);
+            found = true;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_vaLock);
+    return found;
+}
+
+static bool hasVaPtr(void* p) {
+    if (!p || g_vaActiveCount == 0 || !g_vaLockInit) return false;
+    bool found = false;
+    EnterCriticalSection(&g_vaLock);
+    for (void* q : g_vaPtrs) {
+        if (q == p) { found = true; break; }
+    }
+    LeaveCriticalSection(&g_vaLock);
+    return found;
+}
+
+static void __cdecl hook_MeChunkTerm(int* chunk) {
+    if (g_vaActiveCount > 0 && chunk && chunk[0] != 0) {
+        void* p = reinterpret_cast<void*>(static_cast<uintptr_t>(static_cast<uint32_t>(chunk[0])));
+        if (takeVaPtr(p)) {
+            VirtualFree(p, 0, MEM_RELEASE);
+            chunk[0] = 0;
+            chunk[1] = 0;
+            return;
+        }
+    }
+    g_origMeChunkTerm(chunk);
+}
+
+static void __cdecl hook_MeChunkSetMode(int* chunk, int mode) {
+    if (g_vaActiveCount > 0 && chunk && chunk[4] != mode && chunk[5] == 0 && chunk[4] == 1 && chunk[0] != 0) {
+        void* p = reinterpret_cast<void*>(static_cast<uintptr_t>(static_cast<uint32_t>(chunk[0])));
+        if (takeVaPtr(p)) {
+            VirtualFree(p, 0, MEM_RELEASE);
+            chunk[0] = 0;
+            chunk[1] = 0;
+            chunk[4] = mode;
+            return;
+        }
+    }
+    g_origMeChunkSetMode(chunk, mode);
+}
+
+static void* __cdecl hook_MeChunkGetMemory(int* chunk, int size) {
+    // If growing a VirtualAlloc-backed chunk, release it via VirtualFree before native resize
+    if (g_vaActiveCount > 0 && chunk && chunk[1] < size && chunk[0] != 0) {
+        void* oldP = reinterpret_cast<void*>(static_cast<uintptr_t>(static_cast<uint32_t>(chunk[0])));
+        if (takeVaPtr(oldP)) {
+            VirtualFree(oldP, 0, MEM_RELEASE);
+            chunk[0] = 0;
+            chunk[1] = 0;
+        }
+    }
+
+    void* mem = g_origMeChunkGetMemory(chunk, size);
+    if (mem || !chunk || size <= 0) {
+        return mem;
+    }
+
+    // OOM Recovery Path (native CRT allocator returned NULL!)
+    InterlockedIncrement(&g_stats.oomHits);
+
+    // Step 1: Evict unused BVH cache and retry Karma's native allocator
+    if (g_oomEvictCb) {
+        g_oomEvictCb();
+        mem = g_origMeChunkGetMemory(chunk, size);
+        if (mem) {
+            InterlockedIncrement(&g_stats.oomRecoveredHeap);
+            return mem;
+        }
+    }
+
+    // Step 2: Fall back to page-aligned VirtualAlloc (bypasses CRT heap fragmentation!)
+    void* va = VirtualAlloc(nullptr, static_cast<size_t>(size), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (va) {
+        recordVaPtr(va);
+        chunk[0] = static_cast<int>(reinterpret_cast<uintptr_t>(va));
+        chunk[1] = size;
+        chunk[5] = 1;
+        if (chunk[2] < size) chunk[2] = size;
+        InterlockedIncrement(&g_stats.oomRecoveredVa);
+        return va;
+    }
+
+    return nullptr;
+}
+
+static void __cdecl hook_MeChunkPutMemory(int* chunk, void* ptr) {
+    if (g_vaActiveCount > 0 && chunk && chunk[5] != 0) {
+        void* p = ptr ? ptr : reinterpret_cast<void*>(static_cast<uintptr_t>(static_cast<uint32_t>(chunk[0])));
+        if (p && hasVaPtr(p)) {
+            // Release immediately if mode==2 OR if this was a large (>16 MB) spike allocation
+            if (chunk[4] == 2 || chunk[1] > (16 * 1024 * 1024)) {
+                if (takeVaPtr(p)) {
+                    VirtualFree(p, 0, MEM_RELEASE);
+                    chunk[0] = 0;
+                    chunk[1] = 0;
+                    chunk[5] = 0;
+                    InterlockedIncrement(&g_stats.oomVaTrimmed);
+                    return;
+                }
+            }
+            chunk[5] = 0;
+            return;
+        }
+    }
+    g_origMeChunkPutMemory(chunk, ptr);
+}
+
+static void* installMeChunkTrampoline(uintptr_t target, void* detour, uint8_t* trampSlot) {
+    static const uint8_t kSig[5] = { 0x56, 0x8B, 0x74, 0x24, 0x08 }; // PUSH ESI; MOV ESI, [ESP+8]
+    if (memcmp(reinterpret_cast<const void*>(target), kSig, 5) != 0) return nullptr;
+    memcpy(trampSlot, kSig, 5);
+    trampSlot[5] = 0xE9;
+    int32_t backRel = static_cast<int32_t>((target + 5) - (reinterpret_cast<uintptr_t>(trampSlot) + 10));
+    memcpy(trampSlot + 6, &backRel, 4);
+
+    DWORD oldProt = 0, dummy = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(target), 5, PAGE_EXECUTE_READWRITE, &oldProt)) return nullptr;
+    uint8_t jmp[5];
+    jmp[0] = 0xE9;
+    int32_t fwdRel = static_cast<int32_t>(reinterpret_cast<uintptr_t>(detour) - (target + 5));
+    memcpy(jmp + 1, &fwdRel, 4);
+    memcpy(reinterpret_cast<void*>(target), jmp, 5);
+    VirtualProtect(reinterpret_cast<void*>(target), 5, oldProt, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(target), 5);
+    return trampSlot;
+}
+
 static void install() {
     if (GetEnvironmentVariableA("ENDORPHIN_NO_KARMA_OPT", nullptr, 0) > 0) {
         return;
+    }
+
+    // Install Karma MeChunk OOM recovery guard (prevents 0x007F26AF NULL-pool crash on heavy scenes)
+    if (GetEnvironmentVariableA("ENDORPHIN_NO_KARMA_OOM_GUARD", nullptr, 0) == 0) {
+        InitializeCriticalSection(&g_vaLock);
+        g_vaLockInit = true;
+        uint8_t* page = static_cast<uint8_t*>(
+            VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        if (page) {
+            void* t0 = installMeChunkTrampoline(kAddrMeChunkTerm,      reinterpret_cast<void*>(&hook_MeChunkTerm),      page + 0);
+            void* t1 = installMeChunkTrampoline(kAddrMeChunkSetMode,   reinterpret_cast<void*>(&hook_MeChunkSetMode),   page + 16);
+            void* t2 = installMeChunkTrampoline(kAddrMeChunkGetMemory, reinterpret_cast<void*>(&hook_MeChunkGetMemory), page + 32);
+            void* t3 = installMeChunkTrampoline(kAddrMeChunkPutMemory, reinterpret_cast<void*>(&hook_MeChunkPutMemory), page + 48);
+            g_origMeChunkTerm      = reinterpret_cast<FnMeChunkTerm>(t0);
+            g_origMeChunkSetMode   = reinterpret_cast<FnMeChunkSetMode>(t1);
+            g_origMeChunkGetMemory = reinterpret_cast<FnMeChunkGetMemory>(t2);
+            g_origMeChunkPutMemory = reinterpret_cast<FnMeChunkPutMemory>(t3);
+            g_stats.chunkGuardActive = (t0 && t1 && t2 && t3);
+        }
     }
 
     g_stats.useAvx2 = detectAvx2FmaSupport();
@@ -875,7 +1081,8 @@ static void shutdown(bool processTerminating) {
 static inline void formatDiagSummary(char* buf, size_t cap) {
     snprintf(buf, cap,
              "karmaOptActive=%d avx2=%d poolThreads=%d factorCalls=%ld parFactor=%ld "
-             "solveUnitCalls=%ld parSolve=%ld rhsTotal=%ld maxBlocks=%ld maxRhs=%ld zeroFillSkipped=%ld",
+             "solveUnitCalls=%ld parSolve=%ld rhsTotal=%ld maxBlocks=%ld maxRhs=%ld zeroFillSkipped=%ld "
+             "oomGuard=%d oomHits=%ld oomHeap=%ld oomVa=%ld oomTrim=%ld",
              g_stats.active ? 1 : 0,
              g_stats.useAvx2 ? 1 : 0,
              g_stats.poolThreads,
@@ -886,7 +1093,12 @@ static inline void formatDiagSummary(char* buf, size_t cap) {
              g_stats.solveUnitRhsTotal,
              g_stats.maxBlocks,
              g_stats.maxRhs,
-             g_stats.zeroFillSkipped);
+             g_stats.zeroFillSkipped,
+             g_stats.chunkGuardActive ? 1 : 0,
+             g_stats.oomHits,
+             g_stats.oomRecoveredHeap,
+             g_stats.oomRecoveredVa,
+             g_stats.oomVaTrimmed);
 }
 
 } // namespace EndorphinKarmaOpt

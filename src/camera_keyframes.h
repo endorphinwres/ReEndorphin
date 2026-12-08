@@ -450,10 +450,11 @@ static constexpr uintptr_t kAddrGetViewportMgr = 0x0046F7F0; // __cdecl void*()
 static constexpr uintptr_t kAddrSeekFrame      = 0x004F4810; // __thiscall void(persistMgr*, int frame) [RET 4]
 
 // Custom Win32 command IDs (unused by Endorphin)
-static constexpr UINT kCmdCamKeysWindow  = 0x8F50;
-static constexpr UINT kCmdCamSetKey      = 0x8F51;
-static constexpr UINT kCmdCamTogglePlay  = 0x8F52;
-static constexpr UINT kCmdSaveViewport   = 0x812E; // View -> Save Viewport...
+static constexpr UINT kCmdCamKeysWindow    = 0x8F50;
+static constexpr UINT kCmdCamSetKey        = 0x8F51;
+static constexpr UINT kCmdCamTogglePlay    = 0x8F52;
+static constexpr UINT kCmdCamToggleFreeCam = 0x8F53;
+static constexpr UINT kCmdSaveViewport     = 0x812E; // View -> Save Viewport...
 
 // Floating panel child control IDs
 static constexpr int kCtlListKeys   = 101;
@@ -466,7 +467,9 @@ static constexpr int kCtlBtnSave    = 107;
 static constexpr int kCtlBtnLoad    = 108;
 static constexpr int kCtlLblStatus  = 109;
 static constexpr int kCtlBtnResetFov = 110;
-static constexpr UINT_PTR kTimerId  = 1;
+static constexpr int kCtlBtnFreeCam  = 111;
+static constexpr UINT_PTR kTimerId        = 1;
+static constexpr UINT_PTR kFreeCamTimerId = 2;
 
 typedef BOOL  (WINAPI *FnSetMenu)(HWND, HMENU);
 typedef BOOL  (WINAPI *FnGetFileNameA)(LPOPENFILENAMEA);
@@ -483,6 +486,18 @@ static HWND      g_panelHwnd       = nullptr;
 static HFONT     g_uiFont          = nullptr;
 static int       g_lastUiFrame     = -999999;
 static float     g_lastUiFov       = -1.0f;
+
+// Free Cam (WASD + Mouse Look) state
+static bool      g_freeCamEnabled     = false;
+static bool      g_freeCamRmbLook     = false;
+static float     g_freeCamSpeed       = 6.0f;  // meters per second
+static ULONGLONG g_freeCamLastTickMs  = 0;
+static HHOOK     g_freeCamGetMsgHook  = nullptr;
+
+// Forward declarations for Free Cam / keyframe actions
+static void actionSetKeyframeAtCurrentFrame();
+static void actionTogglePlayback();
+static void actionToggleFreeCam();
 
 // ---- Endorphin timeline frame reader & seeker ----
 static int sehGetCurrentFrame() {
@@ -630,13 +645,193 @@ static bool sehApplyFreeLookDelta(int dx, int dy) {
     }
 }
 
+static bool sehApplyFreeCamMove(float forwardAmt, float rightAmt, float upAmt) {
+    __try {
+        void* cam = sehGetActiveViewportCamera();
+        if (!cam) return false;
+        auto* base = reinterpret_cast<uint8_t*>(cam);
+        void** vtbl = *reinterpret_cast<void***>(cam);
+        if (!vtbl || !vtbl[0x44 / 4]) return false;
+
+        if (vtbl[0x40 / 4]) {
+            int camType = reinterpret_cast<FnThisRetInt>(vtbl[0x40 / 4])(cam, nullptr);
+            uint8_t* lockFlagPtr = *reinterpret_cast<uint8_t**>(base + 0x28);
+            if (camType == 1 && lockFlagPtr && *lockFlagPtr != 0) return false;
+        }
+
+        float* pLookat = reinterpret_cast<float*>(base + 0x80);
+        float* pOffset = reinterpret_cast<float*>(base + 0xD8);
+
+        // offset points from eye -> lookat (camera forward in Endorphin's Camera space)
+        float fx = pOffset[0], fy = pOffset[1], fz = pOffset[2];
+        float fLen = sqrtf(fx * fx + fy * fy + fz * fz);
+        if (fLen < 1e-6f) return false;
+        fx /= fLen; fy /= fLen; fz /= fLen;
+
+        bool zUp = false;
+        uint8_t* yUpPtr = *reinterpret_cast<uint8_t**>(base + 0x24);
+        if (yUpPtr && *yUpPtr == 0) zUp = true;
+
+        float ux = 0.0f, uy = zUp ? 0.0f : 1.0f, uz = zUp ? 1.0f : 0.0f;
+
+        // Right = normalize(Forward x Up)
+        float rx = fy * uz - fz * uy;
+        float ry = fz * ux - fx * uz;
+        float rz = fx * uy - fy * ux;
+        float rLen = sqrtf(rx * rx + ry * ry + rz * rz);
+        if (rLen > 1e-6f) {
+            rx /= rLen; ry /= rLen; rz /= rLen;
+        } else {
+            rx = 1.0f; ry = 0.0f; rz = 0.0f;
+        }
+
+        float dx = fx * forwardAmt + rx * rightAmt + ux * upAmt;
+        float dy = fy * forwardAmt + ry * rightAmt + uy * upAmt;
+        float dz = fz * forwardAmt + rz * rightAmt + uz * upAmt;
+
+        pLookat[0] += dx;
+        pLookat[1] += dy;
+        pLookat[2] += dz;
+
+        auto fnUpdateCam = reinterpret_cast<void (__fastcall *)(void*, void*)>(vtbl[0x44 / 4]);
+        fnUpdateCam(cam, nullptr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool isTextInputFocused() {
+    HWND foc = GetFocus();
+    if (!foc) return false;
+    char cls[64] = {};
+    if (GetClassNameA(foc, cls, static_cast<int>(sizeof(cls))) > 0) {
+        if (_stricmp(cls, "Edit") == 0 || _stricmp(cls, "RichEdit20A") == 0 ||
+            _stricmp(cls, "RichEdit20W") == 0 || _stricmp(cls, "RICHEDIT50W") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool isEndorphinForeground() {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    DWORD fgPid = 0;
+    GetWindowThreadProcessId(fg, &fgPid);
+    return fgPid == GetCurrentProcessId();
+}
+
+static void tickFreeCamMovement() {
+    if (!g_freeCamEnabled) return;
+    ULONGLONG now = GetTickCount64();
+    float dt = (g_freeCamLastTickMs > 0 && now > g_freeCamLastTickMs)
+        ? static_cast<float>(now - g_freeCamLastTickMs) * 0.001f
+        : 0.016f;
+    g_freeCamLastTickMs = now;
+    if (dt > 0.05f) dt = 0.05f;
+
+    if (!isEndorphinForeground() || isTextInputFocused()) return;
+    // Don't move if Ctrl or Alt is held (so Ctrl+S, Ctrl+Z, Alt+Orbit etc. never fly)
+    if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) && !(GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
+        // Ctrl alone = slow creep only when a movement key is pressed, EXCEPT Ctrl+S/A/D/W/Z shortcuts:
+        // keep Ctrl free for standard shortcuts (Ctrl+S save, Ctrl+Z undo)!
+        return;
+    }
+    if (GetAsyncKeyState(VK_MENU) & 0x8000) return;
+
+    float fwd = 0.0f, rgt = 0.0f, up = 0.0f;
+    if (GetAsyncKeyState('W') & 0x8000) fwd += 1.0f;
+    if (GetAsyncKeyState('S') & 0x8000) fwd -= 1.0f;
+    if (GetAsyncKeyState('D') & 0x8000) rgt += 1.0f;
+    if (GetAsyncKeyState('A') & 0x8000) rgt -= 1.0f;
+    if ((GetAsyncKeyState('E') & 0x8000) || (GetAsyncKeyState(VK_SPACE) & 0x8000)) up += 1.0f;
+    if ((GetAsyncKeyState('Q') & 0x8000) || (GetAsyncKeyState('C') & 0x8000))       up -= 1.0f;
+
+    if (fwd == 0.0f && rgt == 0.0f && up == 0.0f) return;
+
+    float len = sqrtf(fwd * fwd + rgt * rgt + up * up);
+    if (len > 1.0f) { fwd /= len; rgt /= len; up /= len; }
+
+    float mult = 1.0f;
+    if (GetAsyncKeyState(VK_SHIFT) & 0x8000) mult = 2.5f;
+    float dist = g_freeCamSpeed * mult * dt;
+
+    if (sehApplyFreeCamMove(fwd * dist, rgt * dist, up * dist)) {
+        forceViewportRepaint();
+    }
+}
+
+static LRESULT CALLBACK freeCamGetMsgProc(int code, WPARAM wParam, LPARAM lParam) {
+    if (code == HC_ACTION && wParam == PM_REMOVE && lParam != 0) {
+        MSG* m = reinterpret_cast<MSG*>(lParam);
+        if ((m->message == WM_KEYDOWN || m->message == WM_KEYUP || m->message == WM_CHAR) &&
+            !isTextInputFocused()) {
+            bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            bool ctrlDown  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            bool altDown   = (GetKeyState(VK_MENU) & 0x8000) != 0;
+
+            if (m->message == WM_KEYDOWN && shiftDown && !ctrlDown && !altDown) {
+                if (m->wParam == 'F') {
+                    actionToggleFreeCam();
+                    m->message = WM_NULL;
+                    return CallNextHookEx(g_freeCamGetMsgHook, code, wParam, lParam);
+                }
+                if (m->wParam == 'K') {
+                    actionSetKeyframeAtCurrentFrame();
+                    m->message = WM_NULL;
+                    return CallNextHookEx(g_freeCamGetMsgHook, code, wParam, lParam);
+                }
+                if (m->wParam == 'P') {
+                    actionTogglePlayback();
+                    m->message = WM_NULL;
+                    return CallNextHookEx(g_freeCamGetMsgHook, code, wParam, lParam);
+                }
+            }
+
+            if (g_freeCamEnabled && !ctrlDown && !altDown) {
+                if (m->message == WM_KEYDOWN && m->wParam == VK_ESCAPE) {
+                    actionToggleFreeCam();
+                    m->message = WM_NULL;
+                    return CallNextHookEx(g_freeCamGetMsgHook, code, wParam, lParam);
+                }
+                WPARAM vk = m->wParam;
+                if (m->message == WM_CHAR) {
+                    if (vk >= 'a' && vk <= 'z') vk = vk - 'a' + 'A';
+                }
+                if (vk == 'W' || vk == 'A' || vk == 'S' || vk == 'D' ||
+                    vk == 'Q' || vk == 'E' || vk == 'C' || vk == VK_SPACE) {
+                    m->message = WM_NULL;
+                }
+            }
+        }
+    }
+    return CallNextHookEx(g_freeCamGetMsgHook, code, wParam, lParam);
+}
+
 static LRESULT CALLBACK viewportFovWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     WNDPROC prev = g_origVpWndProc;
-    if (msg == WM_LBUTTONDOWN &&
+    if (msg == WM_TIMER && wParam == kFreeCamTimerId) {
+        tickFreeCamMovement();
+        return 0;
+    } else if (msg == WM_RBUTTONDOWN && g_freeCamEnabled &&
+               !(GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
+               !(GetAsyncKeyState(VK_MENU) & 0x8000)) {
+        if (sehGetActiveViewportCamera() != nullptr) {
+            g_freeCamRmbLook = true;
+            g_freeLookActive = true;
+            g_freeLookLastX  = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+            g_freeLookLastY  = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+            SetFocus(hwnd);
+            SetCapture(hwnd);
+            return 0;
+        }
+    } else if (msg == WM_LBUTTONDOWN &&
         (GetAsyncKeyState(VK_CAPITAL) & 0x8000) &&
         !(GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
         !(GetAsyncKeyState(VK_MENU) & 0x8000)) {
         if (sehGetActiveViewportCamera() != nullptr) {
+            g_freeCamRmbLook = false;
             g_freeLookActive = true;
             g_freeLookLastX  = static_cast<int>(static_cast<short>(LOWORD(lParam)));
             g_freeLookLastY  = static_cast<int>(static_cast<short>(HIWORD(lParam)));
@@ -644,8 +839,10 @@ static LRESULT CALLBACK viewportFovWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
             return 0;
         }
     } else if (msg == WM_MOUSEMOVE && g_freeLookActive) {
-        if ((wParam & MK_LBUTTON) == 0) {
+        DWORD reqBtn = g_freeCamRmbLook ? MK_RBUTTON : MK_LBUTTON;
+        if ((wParam & reqBtn) == 0) {
             g_freeLookActive = false;
+            g_freeCamRmbLook = false;
             if (GetCapture() == hwnd) ReleaseCapture();
             return 0;
         }
@@ -661,12 +858,15 @@ static LRESULT CALLBACK viewportFovWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
             }
         }
         return 0;
-    } else if (msg == WM_LBUTTONUP && g_freeLookActive) {
+    } else if ((msg == WM_LBUTTONUP && g_freeLookActive && !g_freeCamRmbLook) ||
+               (msg == WM_RBUTTONUP && g_freeLookActive && g_freeCamRmbLook)) {
         g_freeLookActive = false;
+        g_freeCamRmbLook = false;
         if (GetCapture() == hwnd) ReleaseCapture();
         return 0;
     } else if ((msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE) && g_freeLookActive) {
         g_freeLookActive = false;
+        g_freeCamRmbLook = false;
     } else if (msg == WM_MOUSEWHEEL && (GetAsyncKeyState(VK_CAPITAL) & 0x8000)) {
         short delta = GET_WHEEL_DELTA_WPARAM(wParam);
         if (delta != 0) {
@@ -674,11 +874,24 @@ static LRESULT CALLBACK viewportFovWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
             adjustManualFov(step);
             return 0;
         }
+    } else if (msg == WM_MOUSEWHEEL && g_freeCamEnabled) {
+        short delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        if (delta != 0) {
+            float factor = (delta > 0) ? 1.2f : (1.0f / 1.2f);
+            g_freeCamSpeed *= factor;
+            if (g_freeCamSpeed < 0.5f)  g_freeCamSpeed = 0.5f;
+            if (g_freeCamSpeed > 40.0f) g_freeCamSpeed = 40.0f;
+            refreshPanelUi();
+            return 0;
+        }
     } else if (msg == WM_MBUTTONDOWN && (GetAsyncKeyState(VK_CAPITAL) & 0x8000)) {
         resetManualFov();
         return 0;
     } else if (msg == WM_NCDESTROY && hwnd == g_vpHwnd) {
+        KillTimer(hwnd, kFreeCamTimerId);
         g_freeLookActive = false;
+        g_freeCamRmbLook = false;
+        g_freeCamEnabled = false;
         if (prev) SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(prev));
         g_origVpWndProc = nullptr;
         g_vpHwnd = nullptr;
@@ -693,7 +906,12 @@ static void attachViewportHwnd(HWND vpHwnd) {
     if (!cur || cur == &viewportFovWndProc) return;
     g_origVpWndProc = reinterpret_cast<WNDPROC>(
         SetWindowLongPtrA(vpHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&viewportFovWndProc)));
-    if (g_origVpWndProc) g_vpHwnd = vpHwnd;
+    if (g_origVpWndProc) {
+        g_vpHwnd = vpHwnd;
+        if (g_freeCamEnabled) {
+            SetTimer(g_vpHwnd, kFreeCamTimerId, 16, nullptr);
+        }
+    }
 }
 
 static inline bool evaluateCameraOverride(float outViewMat[16], float& outFovYDeg) {
@@ -891,8 +1109,39 @@ static void actionTogglePlayback() {
     }
     ReleaseSRWLockExclusive(&g_camLock);
 
+    if (!turningOff && g_freeCamEnabled) {
+        g_freeCamEnabled = false;
+        g_freeCamRmbLook = false;
+        if (g_vpHwnd && IsWindow(g_vpHwnd)) KillTimer(g_vpHwnd, kFreeCamTimerId);
+    }
     if (turningOff && hasHoldPose) {
         sehApplyPoseToViewportCamera(holdPos, holdRot);
+    }
+    refreshPanelUi();
+    forceViewportRepaint();
+}
+
+static void actionToggleFreeCam() {
+    if (!g_freeCamEnabled) {
+        // If Camera Path playback is ON, turn it OFF cleanly first (keeping current pose!)
+        if (g_playbackEnabled) {
+            actionTogglePlayback();
+        }
+        g_freeCamEnabled    = true;
+        g_freeCamLastTickMs = GetTickCount64();
+        if (g_vpHwnd && IsWindow(g_vpHwnd)) {
+            SetTimer(g_vpHwnd, kFreeCamTimerId, 16, nullptr);
+        }
+    } else {
+        g_freeCamEnabled = false;
+        g_freeCamRmbLook = false;
+        if (g_freeLookActive) {
+            g_freeLookActive = false;
+            if (g_vpHwnd && GetCapture() == g_vpHwnd) ReleaseCapture();
+        }
+        if (g_vpHwnd && IsWindow(g_vpHwnd)) {
+            KillTimer(g_vpHwnd, kFreeCamTimerId);
+        }
     }
     refreshPanelUi();
     forceViewportRepaint();
@@ -962,7 +1211,7 @@ static HBRUSH g_brRowBg     = nullptr;
 static HBRUSH g_brSectionBg = nullptr;
 
 static constexpr int kPanelW      = 328;
-static constexpr int kPanelH      = 358;
+static constexpr int kPanelH      = 386;
 static constexpr int kHeaderH     = 22;
 static constexpr int kCloseBtnW   = 22;
 
@@ -1018,10 +1267,11 @@ static void drawSectionHeader(HDC hdc, int x, int y, int w, int h, const char* t
 static void refreshPanelUi() {
     if (!g_panelHwnd || !IsWindow(g_panelHwnd)) return;
 
-    int curFrame = sehGetCurrentFrame();
-    HWND hList   = GetDlgItem(g_panelHwnd, kCtlListKeys);
-    HWND hStatus = GetDlgItem(g_panelHwnd, kCtlLblStatus);
-    HWND hToggle = GetDlgItem(g_panelHwnd, kCtlBtnToggle);
+    int curFrame  = sehGetCurrentFrame();
+    HWND hList    = GetDlgItem(g_panelHwnd, kCtlListKeys);
+    HWND hStatus  = GetDlgItem(g_panelHwnd, kCtlLblStatus);
+    HWND hToggle  = GetDlgItem(g_panelHwnd, kCtlBtnToggle);
+    HWND hFreeCam = GetDlgItem(g_panelHwnd, kCtlBtnFreeCam);
 
     AcquireSRWLockShared(&g_camLock);
     auto keysCopy = g_track.keys();
@@ -1030,15 +1280,24 @@ static void refreshPanelUi() {
     ReleaseSRWLockShared(&g_camLock);
 
     if (hStatus) {
-        char sbuf[128];
-        snprintf(sbuf, sizeof(sbuf), "  Frame: %d   |   Keys: %zu   |   FOV: %.0f   |   Path: %s",
-                 curFrame, keysCopy.size(), curFov, playOn ? "ON" : "OFF");
+        char sbuf[160];
+        if (g_freeCamEnabled) {
+            snprintf(sbuf, sizeof(sbuf), "  F%d  |  Keys: %zu  |  FOV: %.0f  |  WASD %.1f m/s",
+                     curFrame, keysCopy.size(), curFov, g_freeCamSpeed);
+        } else {
+            snprintf(sbuf, sizeof(sbuf), "  Frame: %d   |   Keys: %zu   |   FOV: %.0f   |   Path: %s",
+                     curFrame, keysCopy.size(), curFov, playOn ? "ON" : "OFF");
+        }
         SetWindowTextA(hStatus, sbuf);
         InvalidateRect(hStatus, nullptr, TRUE);
     }
     if (hToggle) {
         SetWindowTextA(hToggle, playOn ? "Path: ON  (Shift+P)" : "Path: OFF (Shift+P)");
         InvalidateRect(hToggle, nullptr, TRUE);
+    }
+    if (hFreeCam) {
+        SetWindowTextA(hFreeCam, g_freeCamEnabled ? "Free Cam: ON  (Shift+F)" : "Free Cam: OFF (Shift+F)");
+        InvalidateRect(hFreeCam, nullptr, TRUE);
     }
     if (hList) {
         int prevSel = static_cast<int>(SendMessageA(hList, LB_GETCURSEL, 0, 0));
@@ -1093,10 +1352,11 @@ static LRESULT CALLBACK camKeysPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 SendMessageA(hCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Cut (Step)"));
                 SendMessageA(hCombo, CB_SETCURSEL, static_cast<WPARAM>(g_defaultMode), 0);
             }
-            mk("BUTTON", "Save...",   BS_OWNERDRAW, 6,   295, 74, 21, kCtlBtnSave);
-            mk("BUTTON", "Load...",   BS_OWNERDRAW, 84,  295, 76, 21, kCtlBtnLoad);
-            mk("BUTTON", "Reset FOV", BS_OWNERDRAW, 166, 295, 80, 21, kCtlBtnResetFov);
-            mk("BUTTON", "Clear",     BS_OWNERDRAW, 250, 295, 72, 21, kCtlBtnClear);
+            mk("BUTTON", "Free Cam: OFF (Shift+F)", BS_OWNERDRAW, 6,   295, 154, 22, kCtlBtnFreeCam);
+            mk("BUTTON", "Reset FOV",               BS_OWNERDRAW, 166, 295, 156, 22, kCtlBtnResetFov);
+            mk("BUTTON", "Save...",                 BS_OWNERDRAW, 6,   321, 102, 21, kCtlBtnSave);
+            mk("BUTTON", "Load...",                 BS_OWNERDRAW, 112, 321, 102, 21, kCtlBtnLoad);
+            mk("BUTTON", "Clear",                   BS_OWNERDRAW, 218, 321, 104, 21, kCtlBtnClear);
 
             SetTimer(hwnd, kTimerId, 120, nullptr);
             return 0;
@@ -1152,7 +1412,7 @@ static LRESULT CALLBACK camKeysPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             SelectObject(hdc, g_uiFontBold ? g_uiFontBold : g_uiFont);
             SetTextColor(hdc, kColTextMain);
             RECT f1 = { 8, h - 33, w - 8, h - 18 };
-            DrawTextA(hdc, "ReEndo Camera Path", -1, &f1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            DrawTextA(hdc, "Free Cam: WASD + Q/E + RMB Drag  (Scroll = Speed)", -1, &f1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             SelectObject(hdc, g_uiFont);
             SetTextColor(hdc, kColTextMuted);
             RECT f2 = { 8, h - 18, w - 8, h - 3 };
@@ -1220,15 +1480,16 @@ static LRESULT CALLBACK camKeysPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             RECT rc = dis->rcItem;
 
             if (dis->CtlType == ODT_BUTTON) {
-                bool pressed  = (dis->itemState & ODS_SELECTED) != 0;
-                bool isToggle = (dis->CtlID == kCtlBtnToggle);
-                bool pathOn   = false;
-                if (isToggle) {
+                bool pressed   = (dis->itemState & ODS_SELECTED) != 0;
+                bool activeBtn = false;
+                if (dis->CtlID == kCtlBtnToggle) {
                     AcquireSRWLockShared(&g_camLock);
-                    pathOn = g_playbackEnabled;
+                    activeBtn = g_playbackEnabled;
                     ReleaseSRWLockShared(&g_camLock);
+                } else if (dis->CtlID == kCtlBtnFreeCam) {
+                    activeBtn = g_freeCamEnabled;
                 }
-                COLORREF bg = pressed ? kColBtnPress : (pathOn ? kColAccentBg : kColBtnBg);
+                COLORREF bg = pressed ? kColBtnPress : (activeBtn ? kColAccentBg : kColBtnBg);
                 HBRUSH br = CreateSolidBrush(bg);
                 FillRect(hdc, &rc, br);
                 DeleteObject(br);
@@ -1241,7 +1502,7 @@ static LRESULT CALLBACK camKeysPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 GetWindowTextA(dis->hwndItem, txt, static_cast<int>(sizeof(txt)));
                 SetBkMode(hdc, TRANSPARENT);
                 SetTextColor(hdc, kColTextMain);
-                HFONT oldF = reinterpret_cast<HFONT>(SelectObject(hdc, (pathOn && g_uiFontBold) ? g_uiFontBold : g_uiFont));
+                HFONT oldF = reinterpret_cast<HFONT>(SelectObject(hdc, (activeBtn && g_uiFontBold) ? g_uiFontBold : g_uiFont));
                 DrawTextA(hdc, txt, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 SelectObject(hdc, oldF);
                 return TRUE;
@@ -1318,9 +1579,14 @@ static LRESULT CALLBACK camKeysPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                         size_t cnt = g_track.size();
                         bool playOn = g_playbackEnabled;
                         ReleaseSRWLockShared(&g_camLock);
-                        char sbuf[128];
-                        snprintf(sbuf, sizeof(sbuf), "  Frame: %d   |   Keys: %zu   |   FOV: %.0f   |   Path: %s",
-                                 f, cnt, curFov, playOn ? "ON" : "OFF");
+                        char sbuf[160];
+                        if (g_freeCamEnabled) {
+                            snprintf(sbuf, sizeof(sbuf), "  F%d  |  Keys: %zu  |  FOV: %.0f  |  WASD %.1f m/s",
+                                     f, cnt, curFov, g_freeCamSpeed);
+                        } else {
+                            snprintf(sbuf, sizeof(sbuf), "  Frame: %d   |   Keys: %zu   |   FOV: %.0f   |   Path: %s",
+                                     f, cnt, curFov, playOn ? "ON" : "OFF");
+                        }
                         SetWindowTextA(hStatus, sbuf);
                     }
                 }
@@ -1359,6 +1625,10 @@ static LRESULT CALLBACK camKeysPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             }
             if (id == kCtlBtnToggle) {
                 actionTogglePlayback();
+                return 0;
+            }
+            if (id == kCtlBtnFreeCam) {
+                actionToggleFreeCam();
                 return 0;
             }
             if (id == kCtlComboMode && code == CBN_SELCHANGE) {
@@ -1496,10 +1766,12 @@ static void injectCameraMenuItems(HWND hWnd, HMENU hMainMenu) {
     if (GetMenuState(hMainMenu, kCmdCamKeysWindow, MF_BYCOMMAND) == static_cast<UINT>(-1)) {
         HMENU camMenu = CreatePopupMenu();
         if (!camMenu) return;
-        AppendMenuA(camMenu, MF_STRING, kCmdCamKeysWindow, "Camera &Keyframes...");
+        AppendMenuA(camMenu, MF_STRING, kCmdCamKeysWindow,    "Camera &Keyframes...");
         AppendMenuA(camMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuA(camMenu, MF_STRING, kCmdCamSetKey,     "Set Camera Keyframe\tShift+K");
-        AppendMenuA(camMenu, MF_STRING, kCmdCamTogglePlay, "Toggle Camera Path\tShift+P");
+        AppendMenuA(camMenu, MF_STRING, kCmdCamToggleFreeCam, "&Free Cam (WASD)\tShift+F");
+        AppendMenuA(camMenu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuA(camMenu, MF_STRING, kCmdCamSetKey,        "Set Camera Keyframe\tShift+K");
+        AppendMenuA(camMenu, MF_STRING, kCmdCamTogglePlay,    "Toggle Camera Path\tShift+P");
 
         // Insert top-level "Camera" dropdown right between Character and Environment
         InsertMenuA(hMainMenu, static_cast<UINT>(charPos + 1),
@@ -1513,18 +1785,16 @@ static LRESULT CALLBACK mainFrameCamWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
     WNDPROC prev = g_origMainWndProc;
     if (msg == WM_COMMAND) {
         UINT id = LOWORD(wParam);
-        if (id == kCmdCamKeysWindow) { showOrFocusCamKeysPanel(hwnd); return 0; }
-        if (id == kCmdCamSetKey)     { actionSetKeyframeAtCurrentFrame(); return 0; }
-        if (id == kCmdCamTogglePlay) { actionTogglePlayback(); return 0; }
+        if (id == kCmdCamKeysWindow)    { showOrFocusCamKeysPanel(hwnd); return 0; }
+        if (id == kCmdCamToggleFreeCam) { actionToggleFreeCam(); return 0; }
+        if (id == kCmdCamSetKey)        { actionSetKeyframeAtCurrentFrame(); return 0; }
+        if (id == kCmdCamTogglePlay)    { actionTogglePlayback(); return 0; }
     } else if (msg == WM_MOUSEWHEEL && (GetAsyncKeyState(VK_CAPITAL) & 0x8000)) {
         short delta = GET_WHEEL_DELTA_WPARAM(wParam);
         if (delta != 0) {
             adjustManualFov((delta > 0) ? -2.0f : 2.0f);
             return 0;
         }
-    } else if (msg == WM_KEYDOWN && (GetKeyState(VK_SHIFT) & 0x8000) && !(GetKeyState(VK_CONTROL) & 0x8000)) {
-        if (wParam == 'K') { actionSetKeyframeAtCurrentFrame(); return 0; }
-        if (wParam == 'P') { actionTogglePlayback(); return 0; }
     }
 
     LRESULT lr = prev ? CallWindowProcA(prev, hwnd, msg, wParam, lParam)
@@ -1539,10 +1809,17 @@ static LRESULT CALLBACK mainFrameCamWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
             mii.fState = MFS_ENABLED;
             SetMenuItemInfoA(hPopup, kCmdCamKeysWindow, FALSE, &mii);
             SetMenuItemInfoA(hPopup, kCmdCamSetKey, FALSE, &mii);
+            mii.fState = MFS_ENABLED | (g_freeCamEnabled ? MFS_CHECKED : MFS_UNCHECKED);
+            SetMenuItemInfoA(hPopup, kCmdCamToggleFreeCam, FALSE, &mii);
             mii.fState = MFS_ENABLED | (g_playbackEnabled ? MFS_CHECKED : MFS_UNCHECKED);
             SetMenuItemInfoA(hPopup, kCmdCamTogglePlay, FALSE, &mii);
         }
     } else if (msg == WM_NCDESTROY && hwnd == g_mainHwnd) {
+        if (g_freeCamGetMsgHook) {
+            UnhookWindowsHookEx(g_freeCamGetMsgHook);
+            g_freeCamGetMsgHook = nullptr;
+        }
+        g_freeCamEnabled = false;
         if (prev) SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(prev));
         g_origMainWndProc = nullptr;
         g_mainHwnd = nullptr;
@@ -1556,7 +1833,13 @@ static void ensureSubclassed(HWND hWnd) {
     if (!cur || cur == &mainFrameCamWndProc) return;
     g_origMainWndProc = reinterpret_cast<WNDPROC>(
         SetWindowLongPtrA(hWnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&mainFrameCamWndProc)));
-    if (g_origMainWndProc) g_mainHwnd = hWnd;
+    if (g_origMainWndProc) {
+        g_mainHwnd = hWnd;
+        if (!g_freeCamGetMsgHook) {
+            DWORD tid = GetWindowThreadProcessId(hWnd, nullptr);
+            g_freeCamGetMsgHook = SetWindowsHookExA(WH_GETMESSAGE, &freeCamGetMsgProc, nullptr, tid);
+        }
+    }
 }
 
 static BOOL WINAPI hook_SetMenu(HWND hWnd, HMENU hMenu) {

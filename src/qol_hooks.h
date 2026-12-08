@@ -1187,8 +1187,11 @@ static bool restoreSceneSnapshot(const std::string& snapPath) {
 // ---- Hook 1 & 2: OnUpdateEditUndo (0x004345B0) & OnUpdateEditRedo (0x004345E0) ----
 static void __fastcall hook_OnUpdateEditUndo(void* /*frame*/, void* /*edx*/, void* pCmdUI) {
     if (!pCmdUI) return;
-    int enable = (isSceneLoaded() && !isFgSimRunning() &&
-                  (getNativeUndoCount() > 0 || g_undoHistory.canUndo())) ? 1 : 0;
+    // Always allow native Undo (matches stock Endorphin 0x004345B0 — required during Active Pose editing
+    // where rt+0x290 live pose physics is active); only gate snapshot fallback on !isFgSimRunning().
+    bool canNative = (getNativeUndoCount() > 0);
+    bool canSnap   = (isSceneLoaded() && !isFgSimRunning() && g_undoHistory.canUndo());
+    int enable     = (canNative || canSnap) ? 1 : 0;
     auto vtbl = *reinterpret_cast<void***>(pCmdUI);
     if (vtbl && vtbl[0]) {
         reinterpret_cast<FnCmdUIEnable>(vtbl[0])(pCmdUI, nullptr, enable);
@@ -1197,8 +1200,9 @@ static void __fastcall hook_OnUpdateEditUndo(void* /*frame*/, void* /*edx*/, voi
 
 static void __fastcall hook_OnUpdateEditRedo(void* /*frame*/, void* /*edx*/, void* pCmdUI) {
     if (!pCmdUI) return;
-    int enable = (isSceneLoaded() && !isFgSimRunning() &&
-                  (getNativeRedoCount() > 0 || g_undoHistory.canRedo())) ? 1 : 0;
+    bool canNative = (getNativeRedoCount() > 0);
+    bool canSnap   = (isSceneLoaded() && !isFgSimRunning() && g_undoHistory.canRedo());
+    int enable     = (canNative || canSnap) ? 1 : 0;
     auto vtbl = *reinterpret_cast<void***>(pCmdUI);
     if (vtbl && vtbl[0]) {
         reinterpret_cast<FnCmdUIEnable>(vtbl[0])(pCmdUI, nullptr, enable);
@@ -1207,7 +1211,6 @@ static void __fastcall hook_OnUpdateEditRedo(void* /*frame*/, void* /*edx*/, voi
 
 // ---- Hook 3 & 4: OnEditUndo (0x00435270) & OnEditRedo (0x00435290) ----
 static void __fastcall hook_OnEditUndo(void* frame, void* /*edx*/) {
-    if (!isSceneLoaded() || isFgSimRunning()) return;
     if (getNativeUndoCount() > 0) {
         reinterpret_cast<FnThisVoid>(kAddrFramePreEdit)(frame, nullptr);
         void* vmcs = reinterpret_cast<FnCdeclPtr>(kAddrGetVmcsEngine)();
@@ -1216,7 +1219,7 @@ static void __fastcall hook_OnEditUndo(void* frame, void* /*edx*/) {
         g_undoHistory.onNativeUndoOrRedo(getNativeUndoCount(), GetTickCount64());
         return;
     }
-    if (g_undoHistory.canUndo()) {
+    if (isSceneLoaded() && !isFgSimRunning() && g_undoHistory.canUndo()) {
         if (g_undoHistory.undo(saveSceneSilentAllowPoseExit, restoreSceneSnapshot)) {
             InterlockedIncrement(&g_stats.snapUndoRestores);
         }
@@ -1224,7 +1227,6 @@ static void __fastcall hook_OnEditUndo(void* frame, void* /*edx*/) {
 }
 
 static void __fastcall hook_OnEditRedo(void* frame, void* /*edx*/) {
-    if (!isSceneLoaded() || isFgSimRunning()) return;
     if (getNativeRedoCount() > 0) {
         reinterpret_cast<FnThisVoid>(kAddrFramePreEdit)(frame, nullptr);
         void* vmcs = reinterpret_cast<FnCdeclPtr>(kAddrGetVmcsEngine)();
@@ -1233,7 +1235,7 @@ static void __fastcall hook_OnEditRedo(void* frame, void* /*edx*/) {
         g_undoHistory.onNativeUndoOrRedo(getNativeUndoCount(), GetTickCount64());
         return;
     }
-    if (g_undoHistory.canRedo()) {
+    if (isSceneLoaded() && !isFgSimRunning() && g_undoHistory.canRedo()) {
         if (g_undoHistory.redo(saveSceneSilentAllowPoseExit, restoreSceneSnapshot)) {
             InterlockedIncrement(&g_stats.snapRedoRestores);
         }

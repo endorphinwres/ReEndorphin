@@ -14,7 +14,7 @@
 #include <string>
 
 #ifndef REENDO_VERSION
-#define REENDO_VERSION "1.0.15"
+#define REENDO_VERSION "1.0.16"
 #endif
 
 namespace EndorphinSplash {

@@ -55,6 +55,7 @@ static constexpr uintptr_t kVtblGraphicData             = 0x0095AC64; // NMData:
 static constexpr uintptr_t kVtblParam0RW                = 0x0095FFD4; // ReadWriteMethodType<Geometry, param0> vftable (48 slots)
 static constexpr uintptr_t kVtblDynamicEnumMat          = 0x0096552C; // DynamicEnumType<CollisionModelDataBase, Material> vftable (48 slots)
 static constexpr uintptr_t kVtblBoolRW                  = 0x00964E1C; // ReadWriteMethodType<CollisionModelData, bool> vftable (reads byte at +0x19C)
+static constexpr uintptr_t kVtblIntRW                   = 0x0093B24C; // ReadWriteMethodType<ImageExporter, int> vftable (reads int32 at +0x18 across all 48 slots!)
 static constexpr uintptr_t kPtrMatListBegin             = 0x00B44C08; // std::vector<msvc8::string>::_Myfirst (stride 0x1C)
 static constexpr uintptr_t kPtrMatListEnd               = 0x00B44C0C; // std::vector<msvc8::string>::_Mylast
 static constexpr uintptr_t kVtblSlotMeshTypeGetProp     = 0x009608A4; // MeshType::vftable[0x48] -> 0x005B43B0
@@ -73,6 +74,8 @@ static constexpr uint32_t kPropIdScale0   = 0x318; // "scale0" -> MeshType::para
 static constexpr uint32_t kPropIdScale1   = 0x319; // "scale1" -> MeshType::param1 (Y)
 static constexpr uint32_t kPropIdScale2   = 0x31A; // "scale2" -> MeshType::param2 (Z)
 static constexpr uint32_t kPropIdWidth    = 0x37E; // "width"
+static constexpr uint32_t kPropIdObjColour  = 0x7F01; // Synthetic: Per-object Colour dropdown
+static constexpr uint32_t kPropIdObjOpacity = 0x7F02; // Synthetic: Per-object Opacity dropdown
 
 // Endorphin's MSVCP80 std::string IAT slots
 static constexpr uintptr_t kIatMsvc8StrCtorCStr = 0x00924FE4;
@@ -121,6 +124,7 @@ typedef const char* (__fastcall *FnMsvc8CStr)(const void* str, void* edx);
 typedef void        (__fastcall *FnMsvc8Dtor)(void* str, void* edx);
 
 static FnPopulateChildren g_origPopulateChildren = nullptr;
+static FnIterGetAttrVal   g_origIterGetAttrVal   = nullptr;
 static FnMeshTypeGetProp  g_origMeshTypeGetProp  = nullptr;
 static FnGeomSetParam     g_origSetParam0        = nullptr;
 static FnGeomSetParam     g_origSetParam1        = nullptr;
@@ -130,6 +134,195 @@ static FnGeomSetParam     g_origSetParam2        = nullptr;
 static uint8_t* g_scaleAttrDefs[4] = { nullptr, nullptr, nullptr, nullptr };
 static uint8_t* g_materialAttrDef  = nullptr;
 static uint8_t* g_collisionAttrDef = nullptr;
+static uint8_t* g_objColourAttrDef  = nullptr;
+static uint8_t* g_objOpacityAttrDef = nullptr;
+
+// Static enum option entry (0x38 bytes: two MSVCP80 std::strings at +0x00 and +0x1C, per 0x0060E860 / 0x0041CD10)
+struct alignas(8) StaticEnumOptEntry {
+    uint8_t displayStr[0x1C];
+    uint8_t valueStr[0x1C];
+};
+static_assert(sizeof(StaticEnumOptEntry) == 0x38, "StaticEnumOptEntry must be 0x38 bytes");
+
+static StaticEnumOptEntry g_colourEnumEntries[2 + EndorphinObjColor::kColorPresetCount] = {};
+static StaticEnumOptEntry g_opacityEnumEntries[6] = {};
+
+static void*  g_objColourVtblRaw[49]  = {};
+static void*  g_objColourTypeObj      = nullptr;
+static bool   g_objColourVtblInit     = false;
+
+static void*  g_objOpacityVtblRaw[49] = {};
+static void*  g_objOpacityTypeObj     = nullptr;
+static bool   g_objOpacityVtblInit    = false;
+
+// Proxy layout matching kVtblIntRW (0x0093B24C): ALL 48 vtable slots read *(int32_t*)(this + 0x18) safely!
+struct alignas(8) ObjColorIntProxy {
+    uint8_t pad0[0x18];
+    int32_t enumIndex; // +0x18
+    void*   geom;      // +0x1C: owning Geometry*
+};
+static_assert(offsetof(ObjColorIntProxy, enumIndex) == 0x18, "enumIndex must be at +0x18");
+
+static std::unordered_map<void*, ObjColorIntProxy*> g_colourProxies;
+static std::unordered_map<void*, ObjColorIntProxy*> g_opacityProxies;
+
+// Short-lived cache so picking "Custom Colour..." with multiple objects selected opens the picker ONCE
+static ULONGLONG g_lastPickTickMs = 0;
+static bool      g_lastPickOk     = false;
+static uint8_t   g_lastPickRgb[3] = { 220, 55, 55 };
+
+static int computeGeomColourIdx(void* geom) {
+    if (!geom || !EndorphinObjColor::isGeomCustomColored(geom)) return 0; // Class Default
+    float rgba[4] = { 0.7f, 0.7f, 0.7f, 1.0f };
+    EndorphinObjColor::getGeomCurrentRgba(geom, rgba);
+    uint8_t r = EndorphinObjColor::floatToU8(rgba[0]);
+    uint8_t g = EndorphinObjColor::floatToU8(rgba[1]);
+    uint8_t b = EndorphinObjColor::floatToU8(rgba[2]);
+    for (size_t i = 0; i < EndorphinObjColor::kColorPresetCount; ++i) {
+        const auto& p = EndorphinObjColor::kColorPresets[i];
+        int dr = static_cast<int>(r) - static_cast<int>(p.r);
+        int dg = static_cast<int>(g) - static_cast<int>(p.g);
+        int db = static_cast<int>(b) - static_cast<int>(p.b);
+        if (dr >= -4 && dr <= 4 && dg >= -4 && dg <= 4 && db >= -4 && db <= 4) {
+            return static_cast<int>(2 + i);
+        }
+    }
+    return 1; // Custom Colour...
+}
+
+static int computeGeomOpacityIdx(void* geom) {
+    if (!geom || !EndorphinObjColor::isGeomCustomColored(geom)) return 0; // Class Default
+    float rgba[4] = { 0.7f, 0.7f, 0.7f, 1.0f };
+    EndorphinObjColor::getGeomCurrentRgba(geom, rgba);
+    float a = rgba[3];
+    if (a >= 0.90f) return 1; // 100%
+    if (a >= 0.62f) return 2; // 75%
+    if (a >= 0.37f) return 3; // 50%
+    if (a >= 0.17f) return 4; // 25%
+    return 5;                 // 10%
+}
+
+static ObjColorIntProxy* getOrCreateColourProxy(void* geom, bool isOpacity) {
+    if (!geom) return nullptr;
+    auto& mapRef = isOpacity ? g_opacityProxies : g_colourProxies;
+    auto it = mapRef.find(geom);
+    ObjColorIntProxy* proxy = (it != mapRef.end()) ? it->second : nullptr;
+    if (!proxy) {
+        proxy = new ObjColorIntProxy();
+        memset(proxy, 0, sizeof(ObjColorIntProxy));
+        proxy->geom = geom;
+        mapRef[geom] = proxy;
+    }
+    proxy->enumIndex = isOpacity ? computeGeomOpacityIdx(geom) : computeGeomColourIdx(geom);
+    return proxy;
+}
+
+static void __fastcall objColour_setValue(void* /*valType*/, void* /*edx*/, ValPtr* dst, ValPtr* src) {
+    if (!dst || !dst->data || !src || !src->type) return;
+    auto* proxy = reinterpret_cast<ObjColorIntProxy*>(dst->data);
+    void* geom = proxy->geom;
+    if (!geom) return;
+    void** srcVtbl = *reinterpret_cast<void***>(src->type);
+    if (!srcVtbl || !srcVtbl[2]) return;
+    int idx = reinterpret_cast<FnValGetInt>(srcVtbl[2])(src->type, nullptr, src);
+
+    if (idx == 0) {
+        EndorphinObjColor::resetGeomToClassColor(geom, nullptr, true);
+    } else if (idx == 1) {
+        ULONGLONG now = GetTickCount64();
+        if (now - g_lastPickTickMs > 600) {
+            float rgba[4] = { 0.7f, 0.7f, 0.7f, 1.0f };
+            EndorphinObjColor::getGeomCurrentRgba(geom, rgba);
+            uint8_t r = EndorphinObjColor::floatToU8(rgba[0]);
+            uint8_t g = EndorphinObjColor::floatToU8(rgba[1]);
+            uint8_t b = EndorphinObjColor::floatToU8(rgba[2]);
+            g_lastPickOk = EndorphinObjColor::promptWindowsColorPicker(nullptr, r, g, b);
+            if (g_lastPickOk) {
+                g_lastPickRgb[0] = r;
+                g_lastPickRgb[1] = g;
+                g_lastPickRgb[2] = b;
+            }
+            g_lastPickTickMs = GetTickCount64();
+        }
+        if (g_lastPickOk) {
+            EndorphinObjColor::setGeomCustomRgb(geom, g_lastPickRgb[0], g_lastPickRgb[1], g_lastPickRgb[2], true);
+        }
+    } else if (idx >= 2 && idx < static_cast<int>(2 + EndorphinObjColor::kColorPresetCount)) {
+        const auto& p = EndorphinObjColor::kColorPresets[idx - 2];
+        EndorphinObjColor::setGeomCustomRgb(geom, p.r, p.g, p.b, true);
+    }
+    proxy->enumIndex = computeGeomColourIdx(geom);
+}
+
+static void ensureObjColourVtbl() {
+    if (g_objColourVtblInit) return;
+    memcpy(g_objColourVtblRaw, reinterpret_cast<const void*>(kVtblIntRW - sizeof(void*)), sizeof(g_objColourVtblRaw));
+    g_objColourVtblRaw[1 + (0xA4/4)] = reinterpret_cast<void*>(&objColour_setValue);
+    g_objColourTypeObj = &g_objColourVtblRaw[1];
+    g_objColourVtblInit = true;
+}
+
+static void __fastcall objOpacity_setValue(void* /*valType*/, void* /*edx*/, ValPtr* dst, ValPtr* src) {
+    if (!dst || !dst->data || !src || !src->type) return;
+    auto* proxy = reinterpret_cast<ObjColorIntProxy*>(dst->data);
+    void* geom = proxy->geom;
+    if (!geom) return;
+    void** srcVtbl = *reinterpret_cast<void***>(src->type);
+    if (!srcVtbl || !srcVtbl[2]) return;
+    int idx = reinterpret_cast<FnValGetInt>(srcVtbl[2])(src->type, nullptr, src);
+
+    if (idx == 0) {
+        if (EndorphinObjColor::isGeomCustomColored(geom)) {
+            const char* clsName = EndorphinObjColor::resolveDefaultClassMat(geom, nullptr);
+            void* clsMat = EndorphinObjColor::resolveMaterialByName(clsName);
+            float clsAlpha = 1.0f;
+            if (clsMat && *reinterpret_cast<const uintptr_t*>(clsMat) == EndorphinObjColor::kVtblMaterial) {
+                clsAlpha = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(clsMat) + 0x14);
+            }
+            EndorphinObjColor::setGeomCustomOpacity(geom, clsAlpha, true);
+        }
+    } else {
+        static constexpr float kAlphaSteps[5] = { 1.00f, 0.75f, 0.50f, 0.25f, 0.10f };
+        if (idx >= 1 && idx <= 5) {
+            EndorphinObjColor::setGeomCustomOpacity(geom, kAlphaSteps[idx - 1], true);
+        }
+    }
+    proxy->enumIndex = computeGeomOpacityIdx(geom);
+}
+
+static void ensureObjOpacityVtbl() {
+    if (g_objOpacityVtblInit) return;
+    memcpy(g_objOpacityVtblRaw, reinterpret_cast<const void*>(kVtblIntRW - sizeof(void*)), sizeof(g_objOpacityVtblRaw));
+    g_objOpacityVtblRaw[1 + (0xA4/4)] = reinterpret_cast<void*>(&objOpacity_setValue);
+    g_objOpacityTypeObj = &g_objOpacityVtblRaw[1];
+    g_objOpacityVtblInit = true;
+}
+
+static ValPtr* __fastcall hook_IterGetAttrVal(PropIter* it, void* /*edx*/, ValPtr* out, void* attrDef) {
+    if (it && out && attrDef) {
+        uint32_t pid = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(attrDef) + 0x4C);
+        if (pid == kPropIdObjColour || pid == kPropIdObjOpacity) {
+            void* src = reinterpret_cast<FnIterGetSource>(kAddrIterGetSource)(it, nullptr);
+            if (src && *reinterpret_cast<const uintptr_t*>(src) == kVtblGeometry) {
+                bool isOpacity = (pid == kPropIdObjOpacity);
+                ObjColorIntProxy* proxy = getOrCreateColourProxy(src, isOpacity);
+                if (proxy) {
+                    if (isOpacity) {
+                        ensureObjOpacityVtbl();
+                        out->data = proxy;
+                        out->type = &g_objOpacityTypeObj;
+                    } else {
+                        ensureObjColourVtbl();
+                        out->data = proxy;
+                        out->type = &g_objColourTypeObj;
+                    }
+                    return out;
+                }
+            }
+        }
+    }
+    return g_origIterGetAttrVal ? g_origIterGetAttrVal(it, nullptr, out, attrDef) : out;
+}
 
 // Custom ValueType singleton for Uniform Scale (clones param0_RW vtable, overrides setValue [0xA4])
 static void*  g_uniformScaleVtbl[48] = {};
@@ -565,6 +758,106 @@ static bool ensureCollisionAttrDef() {
     return true;
 }
 
+static void initStaticEnumEntry(StaticEnumOptEntry& e, const char* label) {
+    auto fnCtor = *reinterpret_cast<FnMsvc8Ctor const*>(kIatMsvc8StrCtorCStr);
+    if (!fnCtor) return;
+    memset(&e, 0, sizeof(e));
+    fnCtor(e.displayStr, nullptr, label);
+    fnCtor(e.valueStr,   nullptr, label);
+}
+
+static bool ensureObjColourAttrDef() {
+    if (g_objColourAttrDef) return true;
+    static constexpr uint32_t kValKindStaticEnum = 9u; // Verified: case 0x9 in 0x0041E5A0
+
+    initStaticEnumEntry(g_colourEnumEntries[0], "Class Default");
+    initStaticEnumEntry(g_colourEnumEntries[1], "Custom Colour...");
+    for (size_t i = 0; i < EndorphinObjColor::kColorPresetCount; ++i) {
+        initStaticEnumEntry(g_colourEnumEntries[2 + i], EndorphinObjColor::kColorPresets[i].name);
+    }
+
+    auto fnNew  = reinterpret_cast<FnExeNew>(kAddrExeNew);
+    auto fnCtor = reinterpret_cast<FnAttrDefCtor>(kAddrAttrDefCtor);
+    uint8_t* def = reinterpret_cast<uint8_t*>(fnNew(0x158));
+    if (!def) return false;
+    fnCtor(def, nullptr, 0, 0);
+    setMsvc8String(def + 0x10, "objectColour");
+    setMsvc8String(def + 0x54, "Colour");
+    setMsvc8String(def + 0x78, "Custom viewport colour for this object (saved in scene & character files).");
+    *reinterpret_cast<uint32_t*>(def + 0x48) = kValKindStaticEnum;
+    *reinterpret_cast<uint32_t*>(def + 0x4C) = kPropIdObjColour;
+    constexpr size_t kCnt = 2 + EndorphinObjColor::kColorPresetCount;
+    *reinterpret_cast<void**>(def + 0x118 + 4)  = &g_colourEnumEntries[0];
+    *reinterpret_cast<void**>(def + 0x118 + 8)  = &g_colourEnumEntries[kCnt];
+    *reinterpret_cast<void**>(def + 0x118 + 12) = &g_colourEnumEntries[kCnt];
+    def[0xB1] = 1;
+    def[0xBB] = 1;
+    g_objColourAttrDef = def;
+    return true;
+}
+
+static bool ensureObjOpacityAttrDef() {
+    if (g_objOpacityAttrDef) return true;
+    static constexpr uint32_t kValKindStaticEnum = 9u;
+
+    initStaticEnumEntry(g_opacityEnumEntries[0], "Class Default");
+    initStaticEnumEntry(g_opacityEnumEntries[1], "100% (Opaque)");
+    initStaticEnumEntry(g_opacityEnumEntries[2], "75%");
+    initStaticEnumEntry(g_opacityEnumEntries[3], "50% (Glass)");
+    initStaticEnumEntry(g_opacityEnumEntries[4], "25%");
+    initStaticEnumEntry(g_opacityEnumEntries[5], "10%");
+
+    auto fnNew  = reinterpret_cast<FnExeNew>(kAddrExeNew);
+    auto fnCtor = reinterpret_cast<FnAttrDefCtor>(kAddrAttrDefCtor);
+    uint8_t* def = reinterpret_cast<uint8_t*>(fnNew(0x158));
+    if (!def) return false;
+    fnCtor(def, nullptr, 0, 0);
+    setMsvc8String(def + 0x10, "objectOpacity");
+    setMsvc8String(def + 0x54, "Opacity");
+    setMsvc8String(def + 0x78, "Custom transparency / opacity for this object.");
+    *reinterpret_cast<uint32_t*>(def + 0x48) = kValKindStaticEnum;
+    *reinterpret_cast<uint32_t*>(def + 0x4C) = kPropIdObjOpacity;
+    *reinterpret_cast<void**>(def + 0x118 + 4)  = &g_opacityEnumEntries[0];
+    *reinterpret_cast<void**>(def + 0x118 + 8)  = &g_opacityEnumEntries[6];
+    *reinterpret_cast<void**>(def + 0x118 + 12) = &g_opacityEnumEntries[6];
+    def[0xB1] = 1;
+    def[0xBB] = 1;
+    g_objOpacityAttrDef = def;
+    return true;
+}
+
+static void addColourAndOpacityRows(void* propMgr, void* geomPropItem, PropIter* geomIter, PropIter* parentIter) {
+    if (!propMgr || !geomPropItem || !geomIter || !parentIter) return;
+    if (!g_origIterGetAttrVal) return;
+
+    void* geomSrc = reinterpret_cast<FnIterGetSource>(kAddrIterGetSource)(geomIter, nullptr);
+    if (!geomSrc || *reinterpret_cast<const uintptr_t*>(geomSrc) != kVtblGeometry) return;
+
+    auto fnCtorDef = *reinterpret_cast<FnMsvc8CtorDef const*>(kIatMsvc8StrCtorDef);
+    auto fnDtor    = *reinterpret_cast<FnMsvc8Dtor const*>(kIatMsvc8StrDtor);
+    if (!fnCtorDef || !fnDtor) return;
+
+    alignas(8) uint8_t emptyStr[64];
+    memset(emptyStr, 0, sizeof(emptyStr));
+    fnCtorDef(emptyStr, nullptr);
+
+    void* nullValType = *reinterpret_cast<void* const*>(kPtrNullValType);
+    auto fnAddRow     = reinterpret_cast<FnAddPropertyRow>(kAddrPropMgrAddPropertyRow);
+
+    auto addOneRow = [&](uint8_t* attrDef) {
+        if (!attrDef) return;
+        ValPtr vp = { nullptr, nullptr };
+        hook_IterGetAttrVal(geomIter, nullptr, &vp, attrDef);
+        if (vp.type && vp.type != nullValType) {
+            fnAddRow(propMgr, nullptr, attrDef, &vp, geomPropItem, geomIter, parentIter, emptyStr);
+        }
+    };
+
+    if (ensureObjColourAttrDef())  addOneRow(g_objColourAttrDef);
+    if (ensureObjOpacityAttrDef()) addOneRow(g_objOpacityAttrDef);
+    fnDtor(emptyStr, nullptr);
+}
+
 static void addCollisionAndMaterialRows(void* propMgr, void* parentUiItem, PropIter* geomIter, PropIter* parentIter) {
     if (!propMgr || !parentUiItem || !geomIter || !parentIter) return;
 
@@ -659,9 +952,10 @@ static void __fastcall hook_PopulateChildren(void* propMgr, void* /*edx*/,
 
     uint8_t* listHead = nullptr;
     uint8_t* prevTail = nullptr;
-    const bool isGraphic = (sNode && nodePropId == kPropIdGraphic);
-    if (isGraphic && propMgr) {
-        InterlockedIncrement(&g_stats.graphicVisits);
+    const bool isGraphic  = (sNode && nodePropId == kPropIdGraphic);
+    const bool isGeometry = (sNode && nodePropId == kPropIdGeometry);
+    if ((isGraphic || isGeometry) && propMgr) {
+        if (isGraphic) InterlockedIncrement(&g_stats.graphicVisits);
         listHead = *reinterpret_cast<uint8_t* const*>(reinterpret_cast<const uint8_t*>(propMgr) + 0x18);
         if (listHead) {
             prevTail = *reinterpret_cast<uint8_t* const*>(listHead + 4); // head->_Prev
@@ -669,6 +963,15 @@ static void __fastcall hook_PopulateChildren(void* propMgr, void* /*edx*/,
     }
 
     g_origPopulateChildren(propMgr, nullptr, schemaNode, iterType, objPtr, parentUiItem, parentIterPtr);
+
+    if (isGeometry && propMgr && listHead && prevTail) {
+        uint8_t* firstNewNode = *reinterpret_cast<uint8_t* const*>(prevTail);
+        void* geomPropItem = (firstNewNode && firstNewNode != listHead) ? (firstNewNode + 8) : parentUiItem;
+        PropIter geomIter = { iterType, objPtr };
+        PropIter fallbackPar = { iterType, objPtr };
+        PropIter* parIt = parentIterPtr ? reinterpret_cast<PropIter*>(parentIterPtr) : &fallbackPar;
+        addColourAndOpacityRows(propMgr, geomPropItem, &geomIter, parIt);
+    }
 
     if (isGraphic && propMgr && listHead && prevTail && !schemaHasChildPropId(sNode, kPropIdGeometry)) {
         uint8_t* firstNewNode = *reinterpret_cast<uint8_t* const*>(prevTail); // prevTail->_Next
@@ -707,6 +1010,7 @@ static void __fastcall hook_PopulateChildren(void* propMgr, void* /*edx*/,
         bool needAxes    = !schemaHasAttrPropId(geomSchema, kPropIdScale0);
         addScaleRowsToGeomUi(propMgr, geomSchema, schemaDb, geomPropItem, &geomIter, &srcIter,
                              needUniform, needAxes);
+        addColourAndOpacityRows(propMgr, geomPropItem, &geomIter, &srcIter);
         addCollisionAndMaterialRows(propMgr, graphicPropItem, &geomIter, &srcIter);
     }
 }
@@ -774,6 +1078,14 @@ static void install(MatchFn matchBytes, DetourFn writeJumpDetour) {
                                   7, &tr);
         g_origPopulateChildren = reinterpret_cast<FnPopulateChildren>(tr);
         g_stats.active = ok;
+    }
+
+    static const uint8_t kSigGetAttrVal[7] = { 0x6A, 0xFF, 0x68, 0xA9, 0x28, 0x8B, 0x00 };
+    if (g_stats.active && matchBytes(kAddrIterGetAttrVal, kSigGetAttrVal, sizeof(kSigGetAttrVal))) {
+        void* tr = nullptr;
+        if (writeJumpDetour(kAddrIterGetAttrVal, reinterpret_cast<void*>(&hook_IterGetAttrVal), 7, &tr)) {
+            g_origIterGetAttrVal = reinterpret_cast<FnIterGetAttrVal>(tr);
+        }
     }
 
     static const uint8_t kSigSetParam[7] = { 0x6A, 0xFF, 0x68, 0xC8, 0x33, 0x8A, 0x00 };

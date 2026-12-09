@@ -13,6 +13,7 @@
 #include "qol_hooks.h"
 #include "mesh_collision.h"
 #include "mesh_fast_opt.h"
+#include "object_color_hook.h"
 #include "mesh_scale_prop.h"
 #include "movie_res_hook.h"
 #include "karma_solver_opt.h"
@@ -488,6 +489,9 @@ static void install() {
     // 14. Custom Default Folders for Characters / Poses / Environments / Scenes file dialogs
     EndorphinDefaultFolders::install();
 
+    // 15. Per-Object Colour & Opacity (saves in .els/.elc via #RRGGBBAA renderMaterial)
+    EndorphinObjColor::install();
+
     // Wire cross-module heavy-scene & 32-bit VA cache eviction callbacks
     EndorphinMeshFast::setHeavyObjCallback(&EndorphinQoL::notifyHeavySceneHint);
     EndorphinQoL::setSceneResetCallback(&EndorphinMeshCol::clearBvhCache);
@@ -591,6 +595,9 @@ static void flushDiagLog() {
     char defFldBuf[256];
     EndorphinDefaultFolders::formatDiagSummary(defFldBuf, sizeof(defFldBuf));
     fprintf(fp, "%s\n", defFldBuf);
+    char objColBuf[256];
+    EndorphinObjColor::formatDiagSummary(objColBuf, sizeof(objColBuf));
+    fprintf(fp, "%s\n", objColBuf);
     fclose(fp);
 }
 

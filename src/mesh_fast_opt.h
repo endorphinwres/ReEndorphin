@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace EndorphinMeshFast {
@@ -344,6 +345,8 @@ struct FastMeshStats {
     volatile LONG lastDirectBakeMs = 0;
     volatile LONG fastVecSaves = 0;
     volatile LONG fastFaceSaves = 0;
+    volatile LONG extObjSaves = 0;
+    volatile LONG extObjLoads = 0;
 };
 
 static FastMeshStats g_stats;
@@ -512,6 +515,38 @@ static bool populateMeshTypeFromFastObj(void* geomObj, const FastObjData& parsed
     return true;
 }
 
+static SRWLOCK g_meshPathLock = SRWLOCK_INIT;
+static std::unordered_map<void*, std::string> g_meshSourcePath;
+
+static void recordMeshSourcePath(void* geomObj, const char* path) {
+    if (!geomObj || !path || !path[0]) return;
+    void* meshType = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(geomObj) + 0x0C);
+    if (!meshType) return;
+    AcquireSRWLockExclusive(&g_meshPathLock);
+    g_meshSourcePath[meshType] = path;
+    ReleaseSRWLockExclusive(&g_meshPathLock);
+}
+
+static std::string lookupMeshSourcePath(void* meshType) {
+    if (!meshType) return {};
+    std::string out;
+    AcquireSRWLockShared(&g_meshPathLock);
+    auto it = g_meshSourcePath.find(meshType);
+    if (it != g_meshSourcePath.end()) out = it->second;
+    ReleaseSRWLockShared(&g_meshPathLock);
+    return out;
+}
+
+static void copyMeshSourcePath(void* dstMeshType, void* srcMeshType) {
+    if (!dstMeshType || !srcMeshType) return;
+    std::string p = lookupMeshSourcePath(srcMeshType);
+    if (!p.empty()) {
+        AcquireSRWLockExclusive(&g_meshPathLock);
+        g_meshSourcePath[dstMeshType] = p;
+        ReleaseSRWLockExclusive(&g_meshPathLock);
+    }
+}
+
 static bool fastLoadObjFromFilePath(void* geomObj, const char* path) {
     if (!geomObj || !path || !path[0]) return false;
     HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
@@ -519,7 +554,7 @@ static bool fastLoadObjFromFilePath(void* geomObj, const char* path) {
     if (h == INVALID_HANDLE_VALUE) return false;
 
     LARGE_INTEGER szLi = {};
-    if (!GetFileSizeEx(h, &szLi) || szLi.QuadPart <= 0 || szLi.QuadPart > 256LL * 1024 * 1024) {
+    if (!GetFileSizeEx(h, &szLi) || szLi.QuadPart <= 0 || szLi.QuadPart > 512LL * 1024 * 1024) {
         CloseHandle(h);
         return false;
     }
@@ -549,8 +584,11 @@ static bool fastLoadObjFromFilePath(void* geomObj, const char* path) {
         buf.shrink_to_fit();
 
         bool ok = populateMeshTypeFromFastObj(geomObj, parsed);
-        if (ok && isHeavyObj && g_onHeavyObjCb) {
-            g_onHeavyObjCb();
+        if (ok) {
+            recordMeshSourcePath(geomObj, path);
+            if (isHeavyObj && g_onHeavyObjCb) {
+                g_onHeavyObjCb();
+            }
         }
         return ok;
     } catch (...) {
@@ -635,14 +673,25 @@ static void __fastcall hook_PrimMeshDraw(void* primMesh, void* /*edx*/, uint32_t
 // ostringstream loops with single-allocation LUT hex & stack decimal formatting.
 static constexpr uintptr_t kAddrWriteVec3ArrayXml = 0x0067F130; // __cdecl void(const vec*, void* xml, const char* tag, const char* attr)
 static constexpr uintptr_t kAddrFaceSaveToXml     = 0x005B3E90; // __thiscall void*(const Face*, void* faceXml) [RET 4]
+static constexpr uintptr_t kAddrGeomSaveToXml     = 0x005B44B0; // __thiscall void*(void* geom, void* parentXml) [RET 4]
+static constexpr uintptr_t kAddrGeomLoadFromXml   = 0x005B5E50; // __thiscall void(void* geom, void* xmlNode) [RET 4]
 static constexpr uintptr_t kAddrXmlAppendChild    = 0x006404E0; // __thiscall void*(void* xml, const char* tag) [RET 4]
 static constexpr uintptr_t kAddrXmlGetOrCreateAt  = 0x00640110; // __thiscall void*(void* xml, const char* attrName) [RET 4]
 static constexpr uintptr_t kAddrXmlAttrSetCStr    = 0x00427550; // __thiscall void(void** attrSlot, const char* val) [RET 4]
 static constexpr uintptr_t kPtrFaceAttrNames      = 0x00B43C44; // const char*[3]
+static constexpr uintptr_t kIatMsvc8StrDtor       = 0x00924FF4; // msvcp80!std::string::~string()
+static constexpr size_t    kHugeMeshExtRefFaces   = 120000u;    // Above 120k faces, embed external .obj ref to avoid 2 GB XML DOM OOM
 
+typedef void* (__fastcall *FnGeomSaveToXml)(void* geom, void* edx, void* parentXml);
+typedef void  (__fastcall *FnGeomLoadFromXml)(void* geom, void* edx, void* xmlNode);
+typedef void* (__fastcall *FnXmlAttrGetVal)(void* attrObj, void* edx, void* outMsvc8Str);
+typedef void  (__fastcall *FnMsvc8StrDtor)(void* str, void* edx);
 typedef void* (__fastcall *FnXmlAppendChild)(void* xml, void* edx, const char* tag);
 typedef void* (__fastcall *FnXmlGetOrCreateAt)(void* xml, void* edx, const char* attrName);
 typedef void  (__fastcall *FnXmlAttrSetCStr)(void** attrSlot, void* edx, const char* val);
+
+static FnGeomSaveToXml   g_origGeomSaveToXml   = nullptr;
+static FnGeomLoadFromXml g_origGeomLoadFromXml = nullptr;
 
 static inline char* writeU32DecSpace(char* dst, uint32_t v) {
     char tmp[12];
@@ -734,6 +783,106 @@ static void* __fastcall hook_FaceSaveToXml(const uint8_t* face, void* /*edx*/, v
     return faceXml;
 }
 
+static bool sehReadXmlAttrBuf(void* xmlNode, const char* targetAttrName, char* outBuf, size_t cap) {
+    if (!xmlNode || !targetAttrName || !outBuf || cap == 0) return false;
+    outBuf[0] = '\0';
+    __try {
+        auto fnCStr = *reinterpret_cast<FnMsvc8CStr const*>(kIatMsvc8StrCStr);
+        auto fnDtor = *reinterpret_cast<FnMsvc8StrDtor const*>(kIatMsvc8StrDtor);
+        if (!fnCStr || !fnDtor) return false;
+
+        void* const* beg = *reinterpret_cast<void* const* const*>(reinterpret_cast<const uint8_t*>(xmlNode) + 0x40);
+        void* const* end = *reinterpret_cast<void* const* const*>(reinterpret_cast<const uint8_t*>(xmlNode) + 0x44);
+        if (!beg || end <= beg) return false;
+
+        for (void* const* it = beg; it < end; ++it) {
+            void* attrObj = *it;
+            if (!attrObj) continue;
+            const char* name = fnCStr(reinterpret_cast<const uint8_t*>(attrObj) + 0x04, nullptr);
+            if (name && strcmp(name, targetAttrName) == 0) {
+                void** vtbl = *reinterpret_cast<void***>(attrObj);
+                if (vtbl && vtbl[2]) {
+                    alignas(8) uint8_t valStr[32] = {};
+                    reinterpret_cast<FnXmlAttrGetVal>(vtbl[2])(attrObj, nullptr, valStr);
+                    const char* val = fnCStr(valStr, nullptr);
+                    if (val && val[0]) {
+                        strncpy_s(outBuf, cap, val, _TRUNCATE);
+                    }
+                    fnDtor(valStr, nullptr);
+                }
+                return outBuf[0] != '\0';
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return false;
+}
+
+static std::string readXmlAttrString(void* xmlNode, const char* targetAttrName) {
+    char buf[MAX_PATH * 4] = {};
+    if (sehReadXmlAttrBuf(xmlNode, targetAttrName, buf, sizeof(buf))) {
+        return std::string(buf);
+    }
+    return {};
+}
+
+static void* __fastcall hook_GeomSaveToXml(void* geom, void* /*edx*/, void* parentXml) {
+    if (geom && *reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(geom) + 0x08) == 0x0F) {
+        void* meshType = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(geom) + 0x0C);
+        if (meshType && *reinterpret_cast<const uintptr_t*>(meshType) == kVtblMeshType) {
+            uint8_t* mt = reinterpret_cast<uint8_t*>(meshType);
+            const uint8_t* fBeg = *reinterpret_cast<const uint8_t* const*>(mt + 0x38);
+            const uint8_t* fEnd = *reinterpret_cast<const uint8_t* const*>(mt + 0x3C);
+            size_t faceCount = (fBeg && fEnd > fBeg) ? static_cast<size_t>(fEnd - fBeg) / 0x30u : 0u;
+            if (faceCount >= kHugeMeshExtRefFaces) {
+                std::string srcPath = lookupMeshSourcePath(meshType);
+                if (!srcPath.empty() && GetFileAttributesA(srcPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    // Temporarily hide the 4 vectors while Geometry::saveToXml runs so Endorphin doesn't
+                    // allocate millions of <Face> XML DOM nodes and OOM the 2 GB 32-bit process!
+                    uint8_t savedVecs[0x40];
+                    memcpy(savedVecs, mt + 0x04, sizeof(savedVecs));
+                    *reinterpret_cast<void**>(mt + 0x08) = nullptr; *reinterpret_cast<void**>(mt + 0x0C) = nullptr;
+                    *reinterpret_cast<void**>(mt + 0x18) = nullptr; *reinterpret_cast<void**>(mt + 0x1C) = nullptr;
+                    *reinterpret_cast<void**>(mt + 0x28) = nullptr; *reinterpret_cast<void**>(mt + 0x2C) = nullptr;
+                    *reinterpret_cast<void**>(mt + 0x38) = nullptr; *reinterpret_cast<void**>(mt + 0x3C) = nullptr;
+
+                    void* geomXml = g_origGeomSaveToXml(geom, nullptr, parentXml);
+
+                    memcpy(mt + 0x04, savedVecs, sizeof(savedVecs));
+                    if (geomXml) {
+                        void* attr = reinterpret_cast<FnXmlGetOrCreateAt>(kAddrXmlGetOrCreateAt)(geomXml, nullptr, "reendoObjPath");
+                        reinterpret_cast<FnXmlAttrSetCStr>(kAddrXmlAttrSetCStr)(&attr, nullptr, srcPath.c_str());
+                        InterlockedIncrement(&g_stats.extObjSaves);
+                    }
+                    return geomXml;
+                }
+            }
+        }
+    }
+    return g_origGeomSaveToXml(geom, nullptr, parentXml);
+}
+
+static void __fastcall hook_GeomLoadFromXml(void* geom, void* /*edx*/, void* xmlNode) {
+    g_origGeomLoadFromXml(geom, nullptr, xmlNode);
+    if (!geom || !xmlNode) return;
+    if (*reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(geom) + 0x08) != 0x0F) return;
+
+    void* meshType = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(geom) + 0x0C);
+    if (!meshType || *reinterpret_cast<const uintptr_t*>(meshType) != kVtblMeshType) return;
+    const uint8_t* mt = reinterpret_cast<const uint8_t*>(meshType);
+    const uint8_t* fBeg = *reinterpret_cast<const uint8_t* const*>(mt + 0x38);
+    const uint8_t* fEnd = *reinterpret_cast<const uint8_t* const*>(mt + 0x3C);
+    if (fBeg && fEnd > fBeg) return; // Already loaded embedded faces
+
+    std::string objPath = readXmlAttrString(xmlNode, "reendoObjPath");
+    if (!objPath.empty() && GetFileAttributesA(objPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (fastLoadObjFromFilePath(geom, objPath.c_str())) {
+            *reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(geom) + 0x04) = 1; // dirty
+            InterlockedIncrement(&g_stats.extObjLoads);
+        }
+    }
+}
+
 template <typename MatchFn, typename DetourFn>
 static void install(MatchFn matchBytes, DetourFn writeJumpDetour) {
     if (GetEnvironmentVariableA("ENDORPHIN_NO_FAST_MESH", nullptr, 0) > 0) {
@@ -744,6 +893,8 @@ static void install(MatchFn matchBytes, DetourFn writeJumpDetour) {
     static const uint8_t kSigObjParse[6] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8 };
     static const uint8_t kSigMeshDraw[6] = { 0x83, 0xEC, 0x28, 0x53, 0x55, 0x56 };
     static const uint8_t kSigSehProl[6]  = { 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00 };
+    static const uint8_t kSigGeomSave[7] = { 0x6A, 0xFF, 0x68, 0x80, 0x35, 0x8A, 0x00 };
+    static const uint8_t kSigGeomLoad[7] = { 0x6A, 0xFF, 0x68, 0x74, 0x37, 0x8A, 0x00 };
 
     if (matchBytes(kAddrObjLoadFromFile, kSigObjLoad, sizeof(kSigObjLoad)) &&
         matchBytes(kAddrObjParseStream, kSigObjParse, sizeof(kSigObjParse))) {
@@ -772,13 +923,24 @@ static void install(MatchFn matchBytes, DetourFn writeJumpDetour) {
         g_stats.saveHooksActive = (ok4 && ok5);
     }
 
+    if (matchBytes(kAddrGeomSaveToXml,   kSigGeomSave, sizeof(kSigGeomSave)) &&
+        matchBytes(kAddrGeomLoadFromXml, kSigGeomLoad, sizeof(kSigGeomLoad))) {
+        void* trGS = nullptr;
+        void* trGL = nullptr;
+        if (writeJumpDetour(kAddrGeomSaveToXml,   reinterpret_cast<void*>(&hook_GeomSaveToXml),   7, &trGS) &&
+            writeJumpDetour(kAddrGeomLoadFromXml, reinterpret_cast<void*>(&hook_GeomLoadFromXml), 7, &trGL)) {
+            g_origGeomSaveToXml   = reinterpret_cast<FnGeomSaveToXml>(trGS);
+            g_origGeomLoadFromXml = reinterpret_cast<FnGeomLoadFromXml>(trGL);
+        }
+    }
+
     g_stats.active = (g_stats.objHooksActive || g_stats.drawHookActive || g_stats.saveHooksActive);
 }
 
 static inline void formatDiagSummary(char* buf, size_t cap) {
     snprintf(buf, cap,
              "fastMeshActive=%d objHooks=%d drawHook=%d saveHooks=%d objFast=%ld objFallback=%ld objMs=%ld "
-             "directBakes=%ld directTris=%ld bakeMs=%ld fastVecSaves=%ld fastFaceSaves=%ld",
+             "directBakes=%ld directTris=%ld bakeMs=%ld fastVecSaves=%ld fastFaceSaves=%ld extObjSaves=%ld extObjLoads=%ld",
              g_stats.active ? 1 : 0,
              g_stats.objHooksActive ? 1 : 0,
              g_stats.drawHookActive ? 1 : 0,
@@ -790,7 +952,9 @@ static inline void formatDiagSummary(char* buf, size_t cap) {
              g_stats.directBakeTris,
              g_stats.lastDirectBakeMs,
              g_stats.fastVecSaves,
-             g_stats.fastFaceSaves);
+             g_stats.fastFaceSaves,
+             g_stats.extObjSaves,
+             g_stats.extObjLoads);
 }
 #endif // !REENDO_FAST_OBJ_CORE_ONLY
 

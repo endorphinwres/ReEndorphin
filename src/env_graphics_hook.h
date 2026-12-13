@@ -385,6 +385,7 @@ static void* __fastcall hook_GeometryAssign(void* dstGeom, void* /*edx*/, const 
                 const void* srcMesh = *reinterpret_cast<const void* const*>(s + 0x0C);
                 void* dstMesh = *reinterpret_cast<void* const*>(d + 0x0C);
                 deepCopyMeshType(dstMesh, srcMesh);
+                EndorphinMeshFast::copyMeshSourcePath(dstMesh, const_cast<void*>(srcMesh));
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }

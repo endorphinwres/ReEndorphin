@@ -454,6 +454,7 @@ static constexpr UINT kCmdCamKeysWindow    = 0x8F50;
 static constexpr UINT kCmdCamSetKey        = 0x8F51;
 static constexpr UINT kCmdCamTogglePlay    = 0x8F52;
 static constexpr UINT kCmdCamToggleFreeCam = 0x8F53;
+static constexpr UINT kCmdToggleSsao       = 0x8F54;
 static constexpr UINT kCmdSaveViewport     = 0x812E; // View -> Save Viewport...
 
 // Floating panel child control IDs
@@ -1857,6 +1858,37 @@ static int findTopLevelPosForCharacterMenu(HMENU hMainMenu) {
     return -1;
 }
 
+static std::string getSsaoIniPath() {
+    char exePath[MAX_PATH * 2] = {};
+    DWORD len = GetModuleFileNameA(nullptr, exePath, static_cast<DWORD>(sizeof(exePath)));
+    if (len == 0 || len >= sizeof(exePath) - 32) return "reendo_ssao.ini";
+    char* slash = exePath;
+    for (char* p = exePath; *p; ++p) {
+        if (*p == '\\' || *p == '/') slash = p;
+    }
+    *(slash + 1) = '\0';
+    return std::string(exePath) + "reendo_ssao.ini";
+}
+
+static void loadSsaoConfig() {
+    std::string ini = getSsaoIniPath();
+    // Default ON (1) so subtle ambient occlusion depth is immediately visible; user can toggle anytime
+    UINT val = GetPrivateProfileIntA("SSAO", "Enabled", 1, ini.c_str());
+    VkBackend::setSsaoEnabled(val != 0);
+}
+
+static void saveSsaoConfig(bool enabled) {
+    std::string ini = getSsaoIniPath();
+    WritePrivateProfileStringA("SSAO", "Enabled", enabled ? "1" : "0", ini.c_str());
+}
+
+static void actionToggleSsao() {
+    bool next = !VkBackend::isSsaoEnabled();
+    VkBackend::setSsaoEnabled(next);
+    saveSsaoConfig(next);
+    forceViewportRepaint();
+}
+
 static void injectCameraMenuItems(HWND hWnd, HMENU hMainMenu) {
     if (!hMainMenu) return;
     // Only inject into Scene-mode menu (has View -> Save Viewport... or Character menu)
@@ -1879,6 +1911,16 @@ static void injectCameraMenuItems(HWND hWnd, HMENU hMainMenu) {
                     reinterpret_cast<UINT_PTR>(camMenu), "Ca&mera");
         if (hWnd && IsWindow(hWnd)) DrawMenuBar(hWnd);
     }
+
+    // Add toggleable "Ambient Occlusion" item to the View menu
+    if (GetMenuState(hMainMenu, kCmdToggleSsao, MF_BYCOMMAND) == static_cast<UINT>(-1)) {
+        HMENU viewMenu = findSubmenuContainingId(hMainMenu, kCmdSaveViewport, nullptr);
+        if (viewMenu) {
+            AppendMenuA(viewMenu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuA(viewMenu, MF_STRING | (VkBackend::isSsaoEnabled() ? MF_CHECKED : MF_UNCHECKED),
+                        kCmdToggleSsao, "&Ambient Occlusion");
+        }
+    }
 }
 
 static LRESULT CALLBACK mainFrameCamWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1889,6 +1931,7 @@ static LRESULT CALLBACK mainFrameCamWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
         if (id == kCmdCamToggleFreeCam) { actionToggleFreeCam(); return 0; }
         if (id == kCmdCamSetKey)        { actionSetKeyframeAtCurrentFrame(); return 0; }
         if (id == kCmdCamTogglePlay)    { actionTogglePlayback(); return 0; }
+        if (id == kCmdToggleSsao)       { actionToggleSsao(); return 0; }
     } else if (msg == WM_MOUSEWHEEL && (GetAsyncKeyState(VK_CAPITAL) & 0x8000)) {
         short delta = GET_WHEEL_DELTA_WPARAM(wParam);
         if (delta != 0) {
@@ -1913,6 +1956,13 @@ static LRESULT CALLBACK mainFrameCamWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
             SetMenuItemInfoA(hPopup, kCmdCamToggleFreeCam, FALSE, &mii);
             mii.fState = MFS_ENABLED | (g_playbackEnabled ? MFS_CHECKED : MFS_UNCHECKED);
             SetMenuItemInfoA(hPopup, kCmdCamTogglePlay, FALSE, &mii);
+        }
+        if (GetMenuState(hPopup, kCmdToggleSsao, MF_BYCOMMAND) != static_cast<UINT>(-1)) {
+            MENUITEMINFOA mii = {};
+            mii.cbSize = sizeof(mii);
+            mii.fMask  = MIIM_STATE;
+            mii.fState = MFS_ENABLED | (VkBackend::isSsaoEnabled() ? MFS_CHECKED : MFS_UNCHECKED);
+            SetMenuItemInfoA(hPopup, kCmdToggleSsao, FALSE, &mii);
         }
     } else if (msg == WM_NCDESTROY && hwnd == g_mainHwnd) {
         if (g_freeCamGetMsgHook) {
@@ -1953,6 +2003,8 @@ static BOOL WINAPI hook_SetMenu(HWND hWnd, HMENU hMenu) {
 
 static void install() {
     if (GetEnvironmentVariableA("ENDORPHIN_NO_CAM_KEYS", nullptr, 0) > 0) return;
+
+    loadSsaoConfig();
 
     auto* iatSlot = reinterpret_cast<FnSetMenu*>(kIatUser32SetMenu);
     if (iatSlot && *iatSlot) {

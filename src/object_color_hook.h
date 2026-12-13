@@ -690,6 +690,201 @@ static bool resetGeomToClassColor(void* geom, const char* fallbackHint = nullptr
     return ok;
 }
 
+// ============================================================================
+// Whole-Character Colouring (colours every MassObject, CollisionObject,
+// GraphicData mesh & FluidObject inside a CharacterData subtree at once!)
+// ============================================================================
+struct CharNodeGeom {
+    void*       objNode;
+    void*       geom;
+    const char* fallbackClassMat;
+};
+
+static void sehCollectSubtreeColorableGeoms(void* node, CharNodeGeom* outBuf, int& outCount, int maxOut, int depth) {
+    if (!node || depth > 256 || outCount >= maxOut) return;
+    __try {
+        ColorableGeom cg{};
+        if (extractColorableGeomFromObjectNode(node, cg)) {
+            bool dup = false;
+            for (int i = 0; i < outCount; ++i) {
+                if (outBuf[i].geom == cg.geom && outBuf[i].objNode == node) { dup = true; break; }
+            }
+            if (!dup && outCount < maxOut) {
+                outBuf[outCount++] = { node, cg.geom, cg.fallbackClassMat };
+            }
+        }
+        uint8_t* p = reinterpret_cast<uint8_t*>(node);
+        void* const* cBeg = *reinterpret_cast<void* const* const*>(p + 0x80);
+        void* const* cEnd = *reinterpret_cast<void* const* const*>(p + 0x84);
+        if (cBeg && cEnd && cEnd > cBeg) {
+            size_t n = static_cast<size_t>(cEnd - cBeg);
+            if (n > 2048) n = 2048;
+            for (size_t i = 0; i < n && outCount < maxOut; ++i) {
+                if (cBeg[i]) {
+                    sehCollectSubtreeColorableGeoms(cBeg[i], outBuf, outCount, maxOut, depth + 1);
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+static bool patchNodeLiveRenderObj(void* objNode, void* newMat) {
+    if (!objNode || !newMat) return false;
+    __try {
+        void* vpPrim = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(objNode) + 0x10);
+        return patchRenderObjMaterial(vpPrim, newMat);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static void* getCharacterFirstColorableGeom(void* charNode) {
+    if (!charNode) return nullptr;
+    CharNodeGeom items[64] = {};
+    int count = 0;
+    sehCollectSubtreeColorableGeoms(charNode, items, count, 64, 0);
+    for (int i = 0; i < count; ++i) {
+        if (isGeomCustomColored(items[i].geom)) return items[i].geom;
+    }
+    return (count > 0) ? items[0].geom : nullptr;
+}
+
+static int setCharacterCustomRgb(void* charNode, uint8_t r, uint8_t g, uint8_t b) {
+    if (!charNode) return 0;
+    std::vector<CharNodeGeom> items(4096);
+    int count = 0;
+    sehCollectSubtreeColorableGeoms(charNode, items.data(), count, 4096, 0);
+    if (count == 0) return 0;
+
+    int applied = 0;
+    for (int i = 0; i < count; ++i) {
+        float itemRgba[4] = { 1, 1, 1, 1 };
+        getGeomCurrentRgba(items[i].geom, itemRgba);
+        uint8_t a = floatToU8(itemRgba[3]);
+        if (a < 10) a = 255;
+        char hex[10] = {};
+        formatHexColorBytes(r, g, b, a, hex);
+        if (applyRenderMaterialSingleGeom(items[i].geom, hex)) {
+            void* newMat = resolveMaterialByName(hex);
+            if (newMat) patchNodeLiveRenderObj(items[i].objNode, newMat);
+            ++applied;
+        }
+    }
+    if (applied > 0) {
+        InterlockedIncrement(&g_stats.colorEdits);
+        triggerViewportRedraw();
+    }
+    return applied;
+}
+
+static int setCharacterCustomOpacity(void* charNode, float alpha, bool resetToClassAlpha = false) {
+    if (!charNode) return 0;
+    std::vector<CharNodeGeom> items(4096);
+    int count = 0;
+    sehCollectSubtreeColorableGeoms(charNode, items.data(), count, 4096, 0);
+    if (count == 0) return 0;
+
+    int applied = 0;
+    for (int i = 0; i < count; ++i) {
+        if (resetToClassAlpha && !isGeomCustomColored(items[i].geom)) continue;
+        float useAlpha = alpha;
+        if (resetToClassAlpha) {
+            const char* clsName = resolveDefaultClassMat(items[i].geom, items[i].fallbackClassMat);
+            void* clsMat = resolveMaterialByName(clsName);
+            useAlpha = 1.0f;
+            if (clsMat && *reinterpret_cast<const uintptr_t*>(clsMat) == kVtblMaterial) {
+                useAlpha = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(clsMat) + 0x14);
+            }
+        }
+        float cur[4] = { 0.7f, 0.7f, 0.7f, 1.0f };
+        getGeomCurrentRgba(items[i].geom, cur);
+        char hex[10] = {};
+        formatHexColorFloat(cur[0], cur[1], cur[2], useAlpha, hex);
+        if (applyRenderMaterialSingleGeom(items[i].geom, hex)) {
+            void* newMat = resolveMaterialByName(hex);
+            if (newMat) patchNodeLiveRenderObj(items[i].objNode, newMat);
+            ++applied;
+        }
+    }
+    if (applied > 0) {
+        InterlockedIncrement(&g_stats.opacityEdits);
+        triggerViewportRedraw();
+    }
+    return applied;
+}
+
+static bool promptWindowsColorPicker(HWND owner, uint8_t& ioR, uint8_t& ioG, uint8_t& ioB);
+
+static int setCharacterColorWithPicker(void* charNode, HWND ownerHwnd = nullptr) {
+    if (!charNode) return 0;
+    std::vector<CharNodeGeom> items(4096);
+    int count = 0;
+    sehCollectSubtreeColorableGeoms(charNode, items.data(), count, 4096, 0);
+    if (count == 0) return 0;
+
+    // Seed picker with first custom-coloured part (or first part)
+    float cur[4] = { 0.8f, 0.25f, 0.25f, 1.0f };
+    bool seeded = false;
+    for (int i = 0; i < count; ++i) {
+        if (isGeomCustomColored(items[i].geom) && getGeomCurrentRgba(items[i].geom, cur)) {
+            seeded = true;
+            break;
+        }
+    }
+    if (!seeded) {
+        getGeomCurrentRgba(items[0].geom, cur);
+    }
+    uint8_t r = floatToU8(cur[0]);
+    uint8_t g = floatToU8(cur[1]);
+    uint8_t b = floatToU8(cur[2]);
+
+    if (!promptWindowsColorPicker(ownerHwnd, r, g, b)) return -1; // cancelled
+
+    int applied = 0;
+    for (int i = 0; i < count; ++i) {
+        float itemRgba[4] = { 1, 1, 1, 1 };
+        getGeomCurrentRgba(items[i].geom, itemRgba);
+        uint8_t a = floatToU8(itemRgba[3]);
+        if (a < 10) a = 255;
+        char hex[10] = {};
+        formatHexColorBytes(r, g, b, a, hex);
+        if (applyRenderMaterialSingleGeom(items[i].geom, hex)) {
+            void* newMat = resolveMaterialByName(hex);
+            if (newMat) patchNodeLiveRenderObj(items[i].objNode, newMat);
+            ++applied;
+        }
+    }
+    if (applied > 0) {
+        InterlockedIncrement(&g_stats.colorEdits);
+        triggerViewportRedraw();
+    }
+    return applied;
+}
+
+static int resetCharacterColor(void* charNode) {
+    if (!charNode) return 0;
+    std::vector<CharNodeGeom> items(4096);
+    int count = 0;
+    sehCollectSubtreeColorableGeoms(charNode, items.data(), count, 4096, 0);
+    if (count == 0) return 0;
+
+    int resetCount = 0;
+    for (int i = 0; i < count; ++i) {
+        const char* cls = resolveDefaultClassMat(items[i].geom, items[i].fallbackClassMat);
+        if (applyRenderMaterialSingleGeom(items[i].geom, cls)) {
+            void* newMat = resolveMaterialByName(cls);
+            if (newMat) patchNodeLiveRenderObj(items[i].objNode, newMat);
+            ++resetCount;
+        }
+    }
+    if (resetCount > 0) {
+        InterlockedIncrement(&g_stats.colorResets);
+        triggerViewportRedraw();
+    }
+    return resetCount;
+}
+
 static HWND getMainWindowHwnd() {
     __try {
         void* mf = *reinterpret_cast<void* const*>(kPtrMainFrame);

@@ -335,12 +335,15 @@ struct FastMeshStats {
     bool active = false;
     bool objHooksActive = false;
     bool drawHookActive = false;
+    bool saveHooksActive = false;
     volatile LONG objFastLoads = 0;
     volatile LONG objFallbacks = 0;
     volatile LONG lastObjLoadMs = 0;
     volatile LONG directBakes = 0;
     volatile LONG directBakeTris = 0;
     volatile LONG lastDirectBakeMs = 0;
+    volatile LONG fastVecSaves = 0;
+    volatile LONG fastFaceSaves = 0;
 };
 
 static FastMeshStats g_stats;
@@ -625,6 +628,112 @@ static void __fastcall hook_PrimMeshDraw(void* primMesh, void* /*edx*/, uint32_t
     g_origPrimMeshDraw(primMesh, nullptr, drawMode);
 }
 
+// ============================================================================
+// Fast Mesh XML Serialization (0x0067F130 Vec3 arrays + 0x005B3E90 Faces)
+// ============================================================================
+// Replaces Endorphin's O(N) unreserved std::string::operator+= + _snprintf +
+// ostringstream loops with single-allocation LUT hex & stack decimal formatting.
+static constexpr uintptr_t kAddrWriteVec3ArrayXml = 0x0067F130; // __cdecl void(const vec*, void* xml, const char* tag, const char* attr)
+static constexpr uintptr_t kAddrFaceSaveToXml     = 0x005B3E90; // __thiscall void*(const Face*, void* faceXml) [RET 4]
+static constexpr uintptr_t kAddrXmlAppendChild    = 0x006404E0; // __thiscall void*(void* xml, const char* tag) [RET 4]
+static constexpr uintptr_t kAddrXmlGetOrCreateAt  = 0x00640110; // __thiscall void*(void* xml, const char* attrName) [RET 4]
+static constexpr uintptr_t kAddrXmlAttrSetCStr    = 0x00427550; // __thiscall void(void** attrSlot, const char* val) [RET 4]
+static constexpr uintptr_t kPtrFaceAttrNames      = 0x00B43C44; // const char*[3]
+
+typedef void* (__fastcall *FnXmlAppendChild)(void* xml, void* edx, const char* tag);
+typedef void* (__fastcall *FnXmlGetOrCreateAt)(void* xml, void* edx, const char* attrName);
+typedef void  (__fastcall *FnXmlAttrSetCStr)(void** attrSlot, void* edx, const char* val);
+
+static inline char* writeU32DecSpace(char* dst, uint32_t v) {
+    char tmp[12];
+    int n = 0;
+    do {
+        tmp[n++] = static_cast<char>('0' + (v % 10u));
+        v /= 10u;
+    } while (v != 0u);
+    while (n > 0) {
+        *dst++ = tmp[--n];
+    }
+    *dst++ = ' ';
+    return dst;
+}
+
+static void __cdecl hook_WriteVec3ArrayToXml(const uint8_t* vec, void* parentXml,
+                                             const char* elemTag, const char* attrName) {
+    if (!vec || !parentXml || !elemTag || !attrName) return;
+    const uint32_t* first = *reinterpret_cast<const uint32_t* const*>(vec + 4);
+    const uint32_t* last  = *reinterpret_cast<const uint32_t* const*>(vec + 8);
+    if (!first || last <= first) return;
+
+    size_t numBytes = static_cast<size_t>(reinterpret_cast<const uint8_t*>(last) -
+                                          reinterpret_cast<const uint8_t*>(first));
+    size_t numVecs = numBytes / 12u;
+    if (numVecs == 0) return;
+
+    void* childXml = reinterpret_cast<FnXmlAppendChild>(kAddrXmlAppendChild)(parentXml, nullptr, elemTag);
+    if (!childXml) return;
+
+    static constexpr char kHex[16] = {
+        '0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f'
+    };
+
+    const size_t nFloats = numVecs * 3u;
+    std::string buf;
+    buf.resize(nFloats * 9u);
+    char* dst = &buf[0];
+    for (size_t i = 0; i < nFloats; ++i) {
+        uint32_t v = first[i];
+        dst[0] = kHex[(v >> 28) & 0xFu];
+        dst[1] = kHex[(v >> 24) & 0xFu];
+        dst[2] = kHex[(v >> 20) & 0xFu];
+        dst[3] = kHex[(v >> 16) & 0xFu];
+        dst[4] = kHex[(v >> 12) & 0xFu];
+        dst[5] = kHex[(v >>  8) & 0xFu];
+        dst[6] = kHex[(v >>  4) & 0xFu];
+        dst[7] = kHex[ v        & 0xFu];
+        dst[8] = ' ';
+        dst += 9;
+    }
+
+    void* attr = reinterpret_cast<FnXmlGetOrCreateAt>(kAddrXmlGetOrCreateAt)(childXml, nullptr, attrName);
+    reinterpret_cast<FnXmlAttrSetCStr>(kAddrXmlAttrSetCStr)(&attr, nullptr, buf.c_str());
+    InterlockedIncrement(&g_stats.fastVecSaves);
+}
+
+static void* __fastcall hook_FaceSaveToXml(const uint8_t* face, void* /*edx*/, void* faceXml) {
+    if (!face || !faceXml) return faceXml;
+
+    const char* const* attrNames = reinterpret_cast<const char* const*>(kPtrFaceAttrNames);
+    bool anyAttr = false;
+    for (int k = 0; k < 3; ++k) {
+        const uint32_t* beg = *reinterpret_cast<const uint32_t* const*>(face + k * 0x10 + 4);
+        const uint32_t* end = *reinterpret_cast<const uint32_t* const*>(face + k * 0x10 + 8);
+        if (!beg || end <= beg) continue;
+        anyAttr = true;
+
+        size_t cnt = static_cast<size_t>(end - beg);
+        char stackBuf[256];
+        std::string heapBuf;
+        char* outStart = stackBuf;
+        if (cnt > 20) {
+            heapBuf.resize(cnt * 12u + 1u);
+            outStart = &heapBuf[0];
+        }
+        char* p = outStart;
+        for (size_t i = 0; i < cnt; ++i) {
+            p = writeU32DecSpace(p, beg[i]);
+        }
+        *p = '\0';
+
+        void* attr = reinterpret_cast<FnXmlGetOrCreateAt>(kAddrXmlGetOrCreateAt)(faceXml, nullptr, attrNames[k]);
+        reinterpret_cast<FnXmlAttrSetCStr>(kAddrXmlAttrSetCStr)(&attr, nullptr, outStart);
+    }
+    if (anyAttr) {
+        InterlockedIncrement(&g_stats.fastFaceSaves);
+    }
+    return faceXml;
+}
+
 template <typename MatchFn, typename DetourFn>
 static void install(MatchFn matchBytes, DetourFn writeJumpDetour) {
     if (GetEnvironmentVariableA("ENDORPHIN_NO_FAST_MESH", nullptr, 0) > 0) {
@@ -634,6 +743,7 @@ static void install(MatchFn matchBytes, DetourFn writeJumpDetour) {
     static const uint8_t kSigObjLoad[7]  = { 0x6A, 0xFF, 0x68, 0xDD, 0xD8, 0x89, 0x00 };
     static const uint8_t kSigObjParse[6] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8 };
     static const uint8_t kSigMeshDraw[6] = { 0x83, 0xEC, 0x28, 0x53, 0x55, 0x56 };
+    static const uint8_t kSigSehProl[6]  = { 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00 };
 
     if (matchBytes(kAddrObjLoadFromFile, kSigObjLoad, sizeof(kSigObjLoad)) &&
         matchBytes(kAddrObjParseStream, kSigObjParse, sizeof(kSigObjParse))) {
@@ -653,22 +763,34 @@ static void install(MatchFn matchBytes, DetourFn writeJumpDetour) {
         g_stats.drawHookActive = ok3;
     }
 
-    g_stats.active = (g_stats.objHooksActive || g_stats.drawHookActive);
+    if (matchBytes(kAddrWriteVec3ArrayXml, kSigSehProl, sizeof(kSigSehProl)) &&
+        matchBytes(kAddrFaceSaveToXml,     kSigSehProl, sizeof(kSigSehProl))) {
+        void* trVec  = nullptr;
+        void* trFace = nullptr;
+        bool ok4 = writeJumpDetour(kAddrWriteVec3ArrayXml, reinterpret_cast<void*>(&hook_WriteVec3ArrayToXml), 6, &trVec);
+        bool ok5 = writeJumpDetour(kAddrFaceSaveToXml,     reinterpret_cast<void*>(&hook_FaceSaveToXml),       6, &trFace);
+        g_stats.saveHooksActive = (ok4 && ok5);
+    }
+
+    g_stats.active = (g_stats.objHooksActive || g_stats.drawHookActive || g_stats.saveHooksActive);
 }
 
 static inline void formatDiagSummary(char* buf, size_t cap) {
     snprintf(buf, cap,
-             "fastMeshActive=%d objHooks=%d drawHook=%d objFast=%ld objFallback=%ld objMs=%ld "
-             "directBakes=%ld directTris=%ld bakeMs=%ld",
+             "fastMeshActive=%d objHooks=%d drawHook=%d saveHooks=%d objFast=%ld objFallback=%ld objMs=%ld "
+             "directBakes=%ld directTris=%ld bakeMs=%ld fastVecSaves=%ld fastFaceSaves=%ld",
              g_stats.active ? 1 : 0,
              g_stats.objHooksActive ? 1 : 0,
              g_stats.drawHookActive ? 1 : 0,
+             g_stats.saveHooksActive ? 1 : 0,
              g_stats.objFastLoads,
              g_stats.objFallbacks,
              g_stats.lastObjLoadMs,
              g_stats.directBakes,
              g_stats.directBakeTris,
-             g_stats.lastDirectBakeMs);
+             g_stats.lastDirectBakeMs,
+             g_stats.fastVecSaves,
+             g_stats.fastFaceSaves);
 }
 #endif // !REENDO_FAST_OBJ_CORE_ONLY
 

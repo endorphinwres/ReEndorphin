@@ -117,9 +117,11 @@ static constexpr uintptr_t kRttiPropertySource  = 0x00A2E2D8; // RTTI: PropertyS
 static constexpr uintptr_t kRttiCharacterData   = 0x00A2FB54; // RTTI: NMData::CharacterData
 
 // Custom Win32 command IDs (unused by Endorphin's menus)
-static constexpr UINT kCmdSaveCharacter    = 0x8F40;
-static constexpr UINT kCmdMergeSceneToChar = 0x8F41;
-static constexpr UINT kCmdAddCharacter     = 0x810E; // Character -> Add Character...
+static constexpr UINT kCmdSaveCharacter        = 0x8F40;
+static constexpr UINT kCmdMergeSceneToChar     = 0x8F41;
+static constexpr UINT kCmdSetCharacterColour   = 0x8F42;
+static constexpr UINT kCmdResetCharacterColour = 0x8F43;
+static constexpr UINT kCmdAddCharacter         = 0x810E; // Character -> Add Character...
 static constexpr UINT kCmdOpenCharacter  = 0x8161; // File -> Open Character...
 
 typedef BOOL  (WINAPI *FnSetMenu)(HWND hWnd, HMENU hMenu);
@@ -685,6 +687,16 @@ static void injectSaveCharacterMenuItems(HWND hWnd, HMENU hMainMenu) {
             injectedAny = true;
         }
     }
+    if (GetMenuState(charMenu, kCmdSetCharacterColour, MF_BYCOMMAND) == static_cast<UINT>(-1)) {
+        if (InsertMenuA(charMenu, static_cast<UINT>(addCharPos + 3),
+                        MF_BYPOSITION | MF_STRING, kCmdSetCharacterColour, "Set Character &Colour...")) {
+            injectedAny = true;
+        }
+        if (InsertMenuA(charMenu, static_cast<UINT>(addCharPos + 4),
+                        MF_BYPOSITION | MF_STRING, kCmdResetCharacterColour, "Reset Character Colour")) {
+            injectedAny = true;
+        }
+    }
 
     // 2. Also insert "Save &Character..." right under "Open Character..." in the File menu
     int openCharPos = -1;
@@ -724,6 +736,39 @@ static void updateSaveCharMenuState(HMENU hMenu) {
     if (GetMenuState(hMenu, kCmdMergeSceneToChar, MF_BYCOMMAND) != static_cast<UINT>(-1)) {
         SetMenuItemInfoA(hMenu, kCmdMergeSceneToChar, FALSE, &mii);
     }
+    if (GetMenuState(hMenu, kCmdSetCharacterColour, MF_BYCOMMAND) != static_cast<UINT>(-1)) {
+        mii.fState = (canSave && nChars > 0) ? MFS_ENABLED : (MFS_DISABLED | MFS_GRAYED);
+        SetMenuItemInfoA(hMenu, kCmdSetCharacterColour, FALSE, &mii);
+        SetMenuItemInfoA(hMenu, kCmdResetCharacterColour, FALSE, &mii);
+    }
+}
+
+static void handleCharacterColourCommand(HWND ownerHwnd, bool resetOnly) {
+    SceneCharEntry chars[64] = {};
+    size_t nChars = sehCollectSceneCharacters(chars, 64);
+    if (nChars == 0) {
+        MessageBoxA(ownerHwnd, "No characters were found in this scene.",
+                    resetOnly ? "Reset Character Colour" : "Set Character Colour",
+                    MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    uint32_t charIndex = 0;
+    void* charNode = nullptr;
+    int res = sehResolveTargetCharacter(chars, nChars, &charNode, &charIndex);
+    if (res != 1 || !charNode) {
+        MessageBoxA(ownerHwnd,
+                    "Please select a character (or any body part / rope segment of it) first.",
+                    resetOnly ? "Reset Character Colour" : "Set Character Colour",
+                    MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    if (resetOnly) {
+        EndorphinObjColor::resetCharacterColor(charNode);
+    } else {
+        EndorphinObjColor::setCharacterColorWithPicker(charNode, ownerHwnd);
+    }
 }
 
 static LRESULT CALLBACK mainFrameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -736,6 +781,14 @@ static LRESULT CALLBACK mainFrameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         }
         if (cmd == kCmdMergeSceneToChar) {
             handleMergeSceneToCharacterCommand(hwnd);
+            return 0;
+        }
+        if (cmd == kCmdSetCharacterColour) {
+            handleCharacterColourCommand(hwnd, false);
+            return 0;
+        }
+        if (cmd == kCmdResetCharacterColour) {
+            handleCharacterColourCommand(hwnd, true);
             return 0;
         }
         if (EndorphinDefaultFolders::handleCommandIfOurs(hwnd, cmd)) {

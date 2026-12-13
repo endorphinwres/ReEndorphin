@@ -1,10 +1,53 @@
 #include "vk_backend.h"
 #include "viewport_vert_spv.h"
 #include "viewport_frag_spv.h"
+#include "ssao_vert_spv.h"
+#include "ssao_frag_spv.h"
+#include "ssao_blur_frag_spv.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <cstdio>
+
+static volatile LONG g_vkSsaoEnabled = 0;
+
+void VkBackend::setSsaoEnabled(bool enabled) {
+    InterlockedExchange(&g_vkSsaoEnabled, enabled ? 1 : 0);
+}
+
+bool VkBackend::isSsaoEnabled() {
+    return InterlockedCompareExchange(&g_vkSsaoEnabled, 0, 0) != 0;
+}
+
+static bool invertMat4f(const float m[16], float invOut[16]) {
+    double inv[16];
+    inv[0]  =  (double)m[5]*m[10]*m[15] - (double)m[5]*m[11]*m[14] - (double)m[9]*m[6]*m[15] + (double)m[9]*m[7]*m[14] + (double)m[13]*m[6]*m[11] - (double)m[13]*m[7]*m[10];
+    inv[4]  = -(double)m[4]*m[10]*m[15] + (double)m[4]*m[11]*m[14] + (double)m[8]*m[6]*m[15] - (double)m[8]*m[7]*m[14] - (double)m[12]*m[6]*m[11] + (double)m[12]*m[7]*m[10];
+    inv[8]  =  (double)m[4]*m[9]*m[15]  - (double)m[4]*m[11]*m[13] - (double)m[8]*m[5]*m[15] + (double)m[8]*m[7]*m[13] + (double)m[12]*m[5]*m[11] - (double)m[12]*m[7]*m[9];
+    inv[12] = -(double)m[4]*m[9]*m[14]  + (double)m[4]*m[10]*m[13] + (double)m[8]*m[5]*m[14] - (double)m[8]*m[6]*m[13] - (double)m[12]*m[5]*m[10] + (double)m[12]*m[6]*m[9];
+
+    inv[1]  = -(double)m[1]*m[10]*m[15] + (double)m[1]*m[11]*m[14] + (double)m[9]*m[2]*m[15] - (double)m[9]*m[3]*m[14] - (double)m[13]*m[2]*m[11] + (double)m[13]*m[3]*m[10];
+    inv[5]  =  (double)m[0]*m[10]*m[15] - (double)m[0]*m[11]*m[14] - (double)m[8]*m[2]*m[15] + (double)m[8]*m[3]*m[14] + (double)m[12]*m[2]*m[11] - (double)m[12]*m[3]*m[10];
+    inv[9]  = -(double)m[0]*m[9]*m[15]  + (double)m[0]*m[11]*m[13] + (double)m[8]*m[1]*m[15] - (double)m[8]*m[3]*m[13] - (double)m[12]*m[1]*m[11] + (double)m[12]*m[3]*m[9];
+    inv[13] =  (double)m[0]*m[9]*m[14]  - (double)m[0]*m[10]*m[13] - (double)m[8]*m[1]*m[14] + (double)m[8]*m[2]*m[13] + (double)m[12]*m[1]*m[10] - (double)m[12]*m[2]*m[9];
+
+    inv[2]  =  (double)m[1]*m[6]*m[15]  - (double)m[1]*m[7]*m[14]  - (double)m[5]*m[2]*m[15] + (double)m[5]*m[3]*m[14] + (double)m[13]*m[2]*m[7]  - (double)m[13]*m[3]*m[6];
+    inv[6]  = -(double)m[0]*m[6]*m[15]  + (double)m[0]*m[7]*m[14]  + (double)m[4]*m[2]*m[15] - (double)m[4]*m[3]*m[14] - (double)m[12]*m[2]*m[7]  + (double)m[12]*m[3]*m[6];
+    inv[10] =  (double)m[0]*m[5]*m[15]  - (double)m[0]*m[7]*m[13]  - (double)m[4]*m[1]*m[15] + (double)m[4]*m[3]*m[13] + (double)m[12]*m[1]*m[7]  - (double)m[12]*m[3]*m[5];
+    inv[14] = -(double)m[0]*m[5]*m[14]  + (double)m[0]*m[6]*m[13]  + (double)m[4]*m[1]*m[14] - (double)m[4]*m[2]*m[13] - (double)m[12]*m[1]*m[6]  + (double)m[12]*m[2]*m[5];
+
+    inv[3]  = -(double)m[1]*m[6]*m[11]  + (double)m[1]*m[7]*m[10]  + (double)m[5]*m[2]*m[11] - (double)m[5]*m[3]*m[10] - (double)m[9]*m[2]*m[7]   + (double)m[9]*m[3]*m[6];
+    inv[7]  =  (double)m[0]*m[6]*m[11]  - (double)m[0]*m[7]*m[10]  - (double)m[4]*m[2]*m[11] + (double)m[4]*m[3]*m[10] + (double)m[8]*m[2]*m[7]   - (double)m[8]*m[3]*m[6];
+    inv[11] = -(double)m[0]*m[5]*m[11]  + (double)m[0]*m[7]*m[9]   + (double)m[4]*m[1]*m[11] - (double)m[4]*m[3]*m[9]  - (double)m[8]*m[1]*m[7]   + (double)m[8]*m[3]*m[5];
+    inv[15] =  (double)m[0]*m[5]*m[10]  - (double)m[0]*m[6]*m[9]   - (double)m[4]*m[1]*m[10] + (double)m[4]*m[2]*m[9]  + (double)m[8]*m[1]*m[6]   - (double)m[8]*m[2]*m[5];
+
+    double det = (double)m[0]*inv[0] + (double)m[1]*inv[4] + (double)m[2]*inv[8] + (double)m[3]*inv[12];
+    if (fabs(det) < 1e-12) return false;
+    double invDet = 1.0 / det;
+    for (int i = 0; i < 16; ++i) invOut[i] = static_cast<float>(inv[i] * invDet);
+    return true;
+}
 
 #define LOAD_INST(name) pfn##name = reinterpret_cast<PFN_vk##name>(pfnGetInstanceProcAddr(m_instance, "vk" #name))
 #define LOAD_DEV(name)  pfn##name = reinterpret_cast<PFN_vk##name>(pfnGetDeviceProcAddr(m_device, "vk" #name))
@@ -380,6 +423,76 @@ bool VkBackend::createRenderPasses() {
         rpci.pDependencies = &dep;
         if (pfnCreateRenderPass(m_device, &rpci, nullptr, &m_renderPassLoad) != VK_SUCCESS) return false;
     }
+
+    if (m_ssaoRenderPass == VK_NULL_HANDLE) {
+        VkAttachmentDescription att = {};
+        att.format = m_colorFormat;
+        att.samples = VK_SAMPLE_COUNT_1_BIT;
+        att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        att.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+        VkAttachmentReference colorRef = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+        VkSubpassDescription subpass = {};
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.colorAttachmentCount = 1;
+        subpass.pColorAttachments = &colorRef;
+
+        VkSubpassDependency dep = {};
+        dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+        dep.dstSubpass = 0;
+        dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+        VkRenderPassCreateInfo rpci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+        rpci.attachmentCount = 1;
+        rpci.pAttachments = &att;
+        rpci.subpassCount = 1;
+        rpci.pSubpasses = &subpass;
+        rpci.dependencyCount = 1;
+        rpci.pDependencies = &dep;
+        if (pfnCreateRenderPass(m_device, &rpci, nullptr, &m_ssaoRenderPass) != VK_SUCCESS) return false;
+    }
+
+    if (m_ssaoRawRenderPass == VK_NULL_HANDLE) {
+        VkAttachmentDescription att = {};
+        att.format = VK_FORMAT_R8_UNORM;
+        att.samples = VK_SAMPLE_COUNT_1_BIT;
+        att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        att.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        VkAttachmentReference colorRef = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+        VkSubpassDescription subpass = {};
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.colorAttachmentCount = 1;
+        subpass.pColorAttachments = &colorRef;
+
+        VkSubpassDependency dep = {};
+        dep.srcSubpass = 0;
+        dep.dstSubpass = VK_SUBPASS_EXTERNAL;
+        dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        dep.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+
+        VkRenderPassCreateInfo rpci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+        rpci.attachmentCount = 1;
+        rpci.pAttachments = &att;
+        rpci.subpassCount = 1;
+        rpci.pSubpasses = &subpass;
+        rpci.dependencyCount = 1;
+        rpci.pDependencies = &dep;
+        if (pfnCreateRenderPass(m_device, &rpci, nullptr, &m_ssaoRawRenderPass) != VK_SUCCESS) return false;
+    }
     return true;
 }
 
@@ -593,7 +706,7 @@ bool VkBackend::createSwapchainAndDepth() {
     dici.arrayLayers = 1;
     dici.samples = VK_SAMPLE_COUNT_1_BIT;
     dici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    dici.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    dici.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     dici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     dici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (pfnCreateImage(m_device, &dici, nullptr, &m_depthImage) != VK_SUCCESS) return false;
@@ -634,11 +747,30 @@ bool VkBackend::createSwapchainAndDepth() {
         if (pfnCreateFramebuffer(m_device, &fbci, nullptr, &m_framebuffers[i]) != VK_SUCCESS) return false;
     }
 
+    m_ssaoFramebuffers.resize(actualCount, VK_NULL_HANDLE);
+    if (m_ssaoRenderPass != VK_NULL_HANDLE) {
+        for (uint32_t i = 0; i < actualCount; ++i) {
+            VkFramebufferCreateInfo fbci = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+            fbci.renderPass = m_ssaoRenderPass;
+            fbci.attachmentCount = 1;
+            fbci.pAttachments = &m_swapViews[i];
+            fbci.width = m_extent.width;
+            fbci.height = m_extent.height;
+            fbci.layers = 1;
+            pfnCreateFramebuffer(m_device, &fbci, nullptr, &m_ssaoFramebuffers[i]);
+        }
+    }
+    updateSsaoDepthDescriptor(false);
+
     m_swapchainDirty = false;
     return true;
 }
 
 void VkBackend::destroySwapchainAndDepth() {
+    for (auto fb : m_ssaoFramebuffers) {
+        if (fb) pfnDestroyFramebuffer(m_device, fb, nullptr);
+    }
+    m_ssaoFramebuffers.clear();
     for (auto fb : m_framebuffers) pfnDestroyFramebuffer(m_device, fb, nullptr);
     m_framebuffers.clear();
     if (m_depthView) { pfnDestroyImageView(m_device, m_depthView, nullptr); m_depthView = VK_NULL_HANDLE; }
@@ -788,6 +920,7 @@ bool VkBackend::init(HWND hwnd) {
     if (!createDescriptorResources()) return false;
     if (!createFrameResources()) return false;
     if (!createShaderModules()) return false;
+    createSsaoResources();
     m_initialized = true;
     if (!createDefaultWhiteTexture()) { m_initialized = false; return false; }
     QueryPerformanceCounter(&t1);
@@ -872,6 +1005,7 @@ void VkBackend::shutdown() {
     if (!m_device) return;
     pfnDeviceWaitIdle(m_device);
     destroyOffscreenCapture();
+    destroySsaoResources();
 
     for (int i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
         m_deferredFrees[i].clear();
@@ -1328,7 +1462,7 @@ bool VkBackend::ensureOffscreenTarget(uint32_t w, uint32_t h) {
     dici.arrayLayers = 1;
     dici.samples = VK_SAMPLE_COUNT_1_BIT;
     dici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    dici.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    dici.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     dici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     dici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (pfnCreateImage(m_device, &dici, nullptr, &m_offscreenDepthImg) != VK_SUCCESS) {
@@ -1369,6 +1503,18 @@ bool VkBackend::ensureOffscreenTarget(uint32_t w, uint32_t h) {
         destroyOffscreenCapture();
         return false;
     }
+
+    if (m_ssaoRenderPass != VK_NULL_HANDLE) {
+        VkFramebufferCreateInfo sfbci = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+        sfbci.renderPass = m_ssaoRenderPass;
+        sfbci.attachmentCount = 1;
+        sfbci.pAttachments = &m_offscreenColorView;
+        sfbci.width = w;
+        sfbci.height = h;
+        sfbci.layers = 1;
+        pfnCreateFramebuffer(m_device, &sfbci, nullptr, &m_ssaoOffscreenFB);
+    }
+    updateSsaoDepthDescriptor(true);
 
     VkDeviceSize bufSize = (VkDeviceSize)w * h * 4;
     // Prefer HOST_CACHED + HOST_COHERENT for 50x-100x faster CPU readback (avoids uncached WC PCIe stalls!)
@@ -1430,6 +1576,7 @@ void VkBackend::destroyOffscreenCapture() {
     if (m_offscreenStaging) { pfnDestroyBuffer(m_device, m_offscreenStaging, nullptr); m_offscreenStaging = VK_NULL_HANDLE; }
     if (m_offscreenStagingMem) { pfnFreeMemory(m_device, m_offscreenStagingMem, nullptr); m_offscreenStagingMem = VK_NULL_HANDLE; }
     m_offscreenStagingSize = 0;
+    if (m_ssaoOffscreenFB) { pfnDestroyFramebuffer(m_device, m_ssaoOffscreenFB, nullptr); m_ssaoOffscreenFB = VK_NULL_HANDLE; }
     if (m_offscreenFB) { pfnDestroyFramebuffer(m_device, m_offscreenFB, nullptr); m_offscreenFB = VK_NULL_HANDLE; }
     if (m_offscreenDepthView) { pfnDestroyImageView(m_device, m_offscreenDepthView, nullptr); m_offscreenDepthView = VK_NULL_HANDLE; }
     if (m_offscreenDepthImg) { pfnDestroyImage(m_device, m_offscreenDepthImg, nullptr); m_offscreenDepthImg = VK_NULL_HANDLE; }
@@ -1500,6 +1647,7 @@ bool VkBackend::ensureFrameStarted(const float clearColor[4], float clearDepth) 
     m_curCullBackDraws = 0;
     m_curCullNoneDraws = 0;
     m_curPolyLineDraws = 0;
+    m_ssaoViews.clear();
 
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     pfnBeginCommandBuffer(f.cmdBuf, &bi);
@@ -1688,6 +1836,7 @@ void VkBackend::submitDraw(const PipelineStateKey& key,
     rebuildSamplerIfNeeded(it->second);
 
     m_curFrameDraws++;
+    recordSsaoView(vx, vy, vw, vh, key, ubo);
     if (key.blendEnable) m_curBlendDraws++;
     if (!key.depthWrite) m_curDepthNoWriteDraws++;
     if (key.cullMode == 1) m_curCullFrontDraws++;
@@ -1964,6 +2113,7 @@ void VkBackend::submitStaticDraw(const StaticVramSlice& slice,
     m_curFrameDraws++;
     m_curStaticDraws++;
     m_curStaticVerts += slice.vertexCount;
+    recordSsaoView(vx, vy, vw, vh, key, ubo);
     if (key.blendEnable) m_curBlendDraws++;
     if (!key.depthWrite) m_curDepthNoWriteDraws++;
     if (key.cullMode == 1) m_curCullFrontDraws++;
@@ -2026,6 +2176,10 @@ void VkBackend::present() {
 
     auto& f = m_frames[m_curFrame];
     pfnCmdEndRenderPass(f.cmdBuf);
+
+    if (isSsaoEnabled() && m_ssaoPipeline != VK_NULL_HANDLE && !m_ssaoViews.empty()) {
+        recordSsaoPass(f.cmdBuf);
+    }
 
     if (m_frameIsOffscreen) {
         pfnEndCommandBuffer(f.cmdBuf);
@@ -2157,6 +2311,10 @@ void VkBackend::readPixels(int x, int y, int w, int h, uint32_t glFormat, uint32
             // + live aspect-preserving GPU blit preview to the viewport swapchain in ONE submit!
             auto& f = m_frames[m_curFrame];
             pfnCmdEndRenderPass(f.cmdBuf);
+
+            if (isSsaoEnabled() && m_ssaoPipeline != VK_NULL_HANDLE && !m_ssaoViews.empty()) {
+                recordSsaoPass(f.cmdBuf);
+            }
 
             VkImageMemoryBarrier b1 = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
             b1.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -2450,4 +2608,499 @@ void VkBackend::readPixels(int x, int y, int w, int h, uint32_t glFormat, uint32
         pfnDestroyBuffer(m_device, tempStaging, nullptr);
         pfnFreeMemory(m_device, tempStagingMem, nullptr);
     }
+}
+
+
+// ============================================================================
+// Screen-Space Ambient Occlusion (SSAO) Post-Pass
+// ============================================================================
+struct SsaoPushConst {
+    float invProj[16];
+    float vpRect[4]; // xy = vpTopLeftPx, zw = invVpSize
+    float params[4]; // xy = invTexSize, z = worldRadius, w = intensity
+};
+static_assert(sizeof(SsaoPushConst) == 96, "SsaoPushConst must be 96 bytes");
+
+struct SsaoBlurPushConst {
+    float texelAndVp[4]; // xy = invTexSize (1/w, 1/h)
+};
+
+bool VkBackend::createSsaoResources() {
+    if (!m_device || !m_ssaoRenderPass || !m_ssaoRawRenderPass) return false;
+
+    VkSamplerCreateInfo sci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+    sci.magFilter = VK_FILTER_NEAREST;
+    sci.minFilter = VK_FILTER_NEAREST;
+    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.maxLod = 1.0f;
+    if (pfnCreateSampler(m_device, &sci, nullptr, &m_ssaoSampler) != VK_SUCCESS) return false;
+
+    // Pass 1 layout: binding 0 = uDepth
+    VkDescriptorSetLayoutBinding bRaw = {};
+    bRaw.binding = 0;
+    bRaw.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bRaw.descriptorCount = 1;
+    bRaw.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutCreateInfo dslci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    dslci.bindingCount = 1;
+    dslci.pBindings = &bRaw;
+    if (pfnCreateDescriptorSetLayout(m_device, &dslci, nullptr, &m_ssaoDescLayout) != VK_SUCCESS) return false;
+
+    // Pass 2 layout: binding 0 = uSsaoRaw, binding 1 = uDepth
+    VkDescriptorSetLayoutBinding bBlur[2] = {};
+    bBlur[0].binding = 0;
+    bBlur[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bBlur[0].descriptorCount = 1;
+    bBlur[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    bBlur[1].binding = 1;
+    bBlur[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bBlur[1].descriptorCount = 1;
+    bBlur[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutCreateInfo bdslci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    bdslci.bindingCount = 2;
+    bdslci.pBindings = bBlur;
+    if (pfnCreateDescriptorSetLayout(m_device, &bdslci, nullptr, &m_ssaoBlurDescLayout) != VK_SUCCESS) return false;
+
+    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6 };
+    VkDescriptorPoolCreateInfo dpci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dpci.maxSets = 3;
+    dpci.poolSizeCount = 1;
+    dpci.pPoolSizes = &ps;
+    if (pfnCreateDescriptorPool(m_device, &dpci, nullptr, &m_ssaoDescPool) != VK_SUCCESS) return false;
+
+    VkDescriptorSetLayout layouts[3] = { m_ssaoDescLayout, m_ssaoDescLayout, m_ssaoBlurDescLayout };
+    VkDescriptorSetAllocateInfo dsai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    dsai.descriptorPool = m_ssaoDescPool;
+    dsai.descriptorSetCount = 3;
+    dsai.pSetLayouts = layouts;
+    VkDescriptorSet sets[3] = {};
+    if (pfnAllocateDescriptorSets(m_device, &dsai, sets) != VK_SUCCESS) return false;
+    m_ssaoDepthDescSet = sets[0];
+    m_ssaoOffscreenDepthDescSet = sets[1];
+    m_ssaoBlurDescSet = sets[2];
+
+    // Pass 1 pipeline layout (raw SSAO -> R8_UNORM)
+    VkPushConstantRange pcr = {};
+    pcr.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    pcr.offset = 0;
+    pcr.size = sizeof(SsaoPushConst);
+    VkPipelineLayoutCreateInfo plci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &m_ssaoDescLayout;
+    plci.pushConstantRangeCount = 1;
+    plci.pPushConstantRanges = &pcr;
+    if (pfnCreatePipelineLayout(m_device, &plci, nullptr, &m_ssaoPipeLayout) != VK_SUCCESS) return false;
+
+    // Pass 2 pipeline layout (bilateral blur -> multiplicative blend onto color)
+    VkPushConstantRange bpcr = {};
+    bpcr.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    bpcr.offset = 0;
+    bpcr.size = sizeof(SsaoBlurPushConst);
+    VkPipelineLayoutCreateInfo bplci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    bplci.setLayoutCount = 1;
+    bplci.pSetLayouts = &m_ssaoBlurDescLayout;
+    bplci.pushConstantRangeCount = 1;
+    bplci.pPushConstantRanges = &bpcr;
+    if (pfnCreatePipelineLayout(m_device, &bplci, nullptr, &m_ssaoBlurPipeLayout) != VK_SUCCESS) return false;
+
+    VkShaderModuleCreateInfo vci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+    vci.codeSize = sizeof(kSsaoVertSpv);
+    vci.pCode = kSsaoVertSpv;
+    if (pfnCreateShaderModule(m_device, &vci, nullptr, &m_ssaoVertShader) != VK_SUCCESS) return false;
+
+    VkShaderModuleCreateInfo fci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+    fci.codeSize = sizeof(kSsaoFragSpv);
+    fci.pCode = kSsaoFragSpv;
+    if (pfnCreateShaderModule(m_device, &fci, nullptr, &m_ssaoFragShader) != VK_SUCCESS) return false;
+
+    VkShaderModuleCreateInfo bfci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+    bfci.codeSize = sizeof(kSsaoBlurFragSpv);
+    bfci.pCode = kSsaoBlurFragSpv;
+    if (pfnCreateShaderModule(m_device, &bfci, nullptr, &m_ssaoBlurFragShader) != VK_SUCCESS) return false;
+
+    VkPipelineShaderStageCreateInfo stages[2] = {};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = m_ssaoVertShader;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = m_ssaoFragShader;
+    stages[1].pName = "main";
+
+    VkPipelineVertexInputStateCreateInfo vis = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+    VkPipelineInputAssemblyStateCreateInfo ias = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+    ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+    VkPipelineViewportStateCreateInfo vps = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+    vps.viewportCount = 1;
+    vps.scissorCount = 1;
+
+    VkPipelineRasterizationStateCreateInfo rs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+
+    VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    VkPipelineDepthStencilStateCreateInfo dss = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+    dss.depthTestEnable = VK_FALSE;
+    dss.depthWriteEnable = VK_FALSE;
+
+    VkDynamicState dynStates[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo ds = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+    ds.dynamicStateCount = 2;
+    ds.pDynamicStates = dynStates;
+
+    // Pass 1 pipeline: opaque write into R8_UNORM
+    VkPipelineColorBlendAttachmentState cbaRaw = {};
+    cbaRaw.blendEnable = VK_FALSE;
+    cbaRaw.colorWriteMask = VK_COLOR_COMPONENT_R_BIT;
+    VkPipelineColorBlendStateCreateInfo cbsRaw = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+    cbsRaw.attachmentCount = 1;
+    cbsRaw.pAttachments = &cbaRaw;
+
+    VkGraphicsPipelineCreateInfo gpci = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+    gpci.stageCount = 2;
+    gpci.pStages = stages;
+    gpci.pVertexInputState = &vis;
+    gpci.pInputAssemblyState = &ias;
+    gpci.pViewportState = &vps;
+    gpci.pRasterizationState = &rs;
+    gpci.pMultisampleState = &ms;
+    gpci.pDepthStencilState = &dss;
+    gpci.pColorBlendState = &cbsRaw;
+    gpci.pDynamicState = &ds;
+    gpci.layout = m_ssaoPipeLayout;
+    gpci.renderPass = m_ssaoRawRenderPass;
+    gpci.subpass = 0;
+
+    if (pfnCreateGraphicsPipelines(m_device, VK_NULL_HANDLE, 1, &gpci, nullptr, &m_ssaoPipeline) != VK_SUCCESS) {
+        return false;
+    }
+
+    // Pass 2 pipeline: 5x5 bilateral blur + multiplicative blend onto scene color
+    stages[1].module = m_ssaoBlurFragShader;
+    VkPipelineColorBlendAttachmentState cbaBlur = {};
+    cbaBlur.blendEnable = VK_TRUE;
+    cbaBlur.srcColorBlendFactor = VK_BLEND_FACTOR_DST_COLOR;
+    cbaBlur.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+    cbaBlur.colorBlendOp = VK_BLEND_OP_ADD;
+    cbaBlur.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    cbaBlur.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    cbaBlur.alphaBlendOp = VK_BLEND_OP_ADD;
+    cbaBlur.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+    VkPipelineColorBlendStateCreateInfo cbsBlur = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+    cbsBlur.attachmentCount = 1;
+    cbsBlur.pAttachments = &cbaBlur;
+
+    gpci.pColorBlendState = &cbsBlur;
+    gpci.layout = m_ssaoBlurPipeLayout;
+    gpci.renderPass = m_ssaoRenderPass;
+    if (pfnCreateGraphicsPipelines(m_device, VK_NULL_HANDLE, 1, &gpci, nullptr, &m_ssaoBlurPipeline) != VK_SUCCESS) {
+        return false;
+    }
+
+    if (m_depthView != VK_NULL_HANDLE) {
+        updateSsaoDepthDescriptor(false);
+    }
+    return true;
+}
+
+bool VkBackend::ensureSsaoRawTarget(uint32_t w, uint32_t h) {
+    if (!m_device || !m_ssaoRawRenderPass || w == 0 || h == 0) return false;
+    if (m_ssaoRawImg && m_ssaoRawExtent.width == w && m_ssaoRawExtent.height == h) return true;
+    pfnDeviceWaitIdle(m_device);
+    destroySsaoRawTarget();
+
+    VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R8_UNORM;
+    ici.extent = { w, h, 1 };
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (pfnCreateImage(m_device, &ici, nullptr, &m_ssaoRawImg) != VK_SUCCESS) return false;
+
+    VkMemoryRequirements req = {};
+    pfnGetImageMemoryRequirements(m_device, m_ssaoRawImg, &req);
+    VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (pfnAllocateMemory(m_device, &mai, nullptr, &m_ssaoRawMem) != VK_SUCCESS) {
+        destroySsaoRawTarget();
+        return false;
+    }
+    pfnBindImageMemory(m_device, m_ssaoRawImg, m_ssaoRawMem, 0);
+
+    VkImageViewCreateInfo ivci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+    ivci.image = m_ssaoRawImg;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = VK_FORMAT_R8_UNORM;
+    ivci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    if (pfnCreateImageView(m_device, &ivci, nullptr, &m_ssaoRawView) != VK_SUCCESS) {
+        destroySsaoRawTarget();
+        return false;
+    }
+
+    VkFramebufferCreateInfo fbci = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+    fbci.renderPass = m_ssaoRawRenderPass;
+    fbci.attachmentCount = 1;
+    fbci.pAttachments = &m_ssaoRawView;
+    fbci.width = w;
+    fbci.height = h;
+    fbci.layers = 1;
+    if (pfnCreateFramebuffer(m_device, &fbci, nullptr, &m_ssaoRawFB) != VK_SUCCESS) {
+        destroySsaoRawTarget();
+        return false;
+    }
+
+    m_ssaoRawExtent = { w, h };
+    m_ssaoBlurBoundDepth = VK_NULL_HANDLE; // force descriptor refresh
+    return true;
+}
+
+void VkBackend::destroySsaoRawTarget() {
+    if (!m_device) return;
+    if (m_ssaoRawFB)   { pfnDestroyFramebuffer(m_device, m_ssaoRawFB, nullptr); m_ssaoRawFB = VK_NULL_HANDLE; }
+    if (m_ssaoRawView) { pfnDestroyImageView(m_device, m_ssaoRawView, nullptr); m_ssaoRawView = VK_NULL_HANDLE; }
+    if (m_ssaoRawImg)  { pfnDestroyImage(m_device, m_ssaoRawImg, nullptr); m_ssaoRawImg = VK_NULL_HANDLE; }
+    if (m_ssaoRawMem)  { pfnFreeMemory(m_device, m_ssaoRawMem, nullptr); m_ssaoRawMem = VK_NULL_HANDLE; }
+    m_ssaoRawExtent = { 0, 0 };
+    m_ssaoBlurBoundDepth = VK_NULL_HANDLE;
+}
+
+void VkBackend::destroySsaoResources() {
+    if (!m_device) return;
+    destroySsaoRawTarget();
+    if (m_ssaoBlurPipeline)   { pfnDestroyPipeline(m_device, m_ssaoBlurPipeline, nullptr); m_ssaoBlurPipeline = VK_NULL_HANDLE; }
+    if (m_ssaoPipeline)       { pfnDestroyPipeline(m_device, m_ssaoPipeline, nullptr); m_ssaoPipeline = VK_NULL_HANDLE; }
+    if (m_ssaoBlurFragShader) { pfnDestroyShaderModule(m_device, m_ssaoBlurFragShader, nullptr); m_ssaoBlurFragShader = VK_NULL_HANDLE; }
+    if (m_ssaoVertShader)     { pfnDestroyShaderModule(m_device, m_ssaoVertShader, nullptr); m_ssaoVertShader = VK_NULL_HANDLE; }
+    if (m_ssaoFragShader)     { pfnDestroyShaderModule(m_device, m_ssaoFragShader, nullptr); m_ssaoFragShader = VK_NULL_HANDLE; }
+    if (m_ssaoBlurPipeLayout) { pfnDestroyPipelineLayout(m_device, m_ssaoBlurPipeLayout, nullptr); m_ssaoBlurPipeLayout = VK_NULL_HANDLE; }
+    if (m_ssaoPipeLayout)     { pfnDestroyPipelineLayout(m_device, m_ssaoPipeLayout, nullptr); m_ssaoPipeLayout = VK_NULL_HANDLE; }
+    if (m_ssaoDescPool)       { pfnDestroyDescriptorPool(m_device, m_ssaoDescPool, nullptr); m_ssaoDescPool = VK_NULL_HANDLE; }
+    m_ssaoDepthDescSet = VK_NULL_HANDLE;
+    m_ssaoOffscreenDepthDescSet = VK_NULL_HANDLE;
+    m_ssaoBlurDescSet = VK_NULL_HANDLE;
+    if (m_ssaoBlurDescLayout) { pfnDestroyDescriptorSetLayout(m_device, m_ssaoBlurDescLayout, nullptr); m_ssaoBlurDescLayout = VK_NULL_HANDLE; }
+    if (m_ssaoDescLayout)     { pfnDestroyDescriptorSetLayout(m_device, m_ssaoDescLayout, nullptr); m_ssaoDescLayout = VK_NULL_HANDLE; }
+    if (m_ssaoSampler)        { pfnDestroySampler(m_device, m_ssaoSampler, nullptr); m_ssaoSampler = VK_NULL_HANDLE; }
+    for (auto fb : m_ssaoFramebuffers) {
+        if (fb) pfnDestroyFramebuffer(m_device, fb, nullptr);
+    }
+    m_ssaoFramebuffers.clear();
+    if (m_ssaoRawRenderPass)  { pfnDestroyRenderPass(m_device, m_ssaoRawRenderPass, nullptr); m_ssaoRawRenderPass = VK_NULL_HANDLE; }
+    if (m_ssaoRenderPass)     { pfnDestroyRenderPass(m_device, m_ssaoRenderPass, nullptr); m_ssaoRenderPass = VK_NULL_HANDLE; }
+}
+
+void VkBackend::updateSsaoDepthDescriptor(bool offscreen) {
+    if (!m_device || !m_ssaoSampler) return;
+    VkDescriptorSet dst = offscreen ? m_ssaoOffscreenDepthDescSet : m_ssaoDepthDescSet;
+    VkImageView view = offscreen ? m_offscreenDepthView : m_depthView;
+    if (!dst || !view) return;
+
+    VkDescriptorImageInfo dii = {};
+    dii.sampler = m_ssaoSampler;
+    dii.imageView = view;
+    dii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    VkWriteDescriptorSet w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+    w.dstSet = dst;
+    w.dstBinding = 0;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w.pImageInfo = &dii;
+    pfnUpdateDescriptorSets(m_device, 1, &w, 0, nullptr);
+    m_ssaoBlurBoundDepth = VK_NULL_HANDLE;
+}
+
+void VkBackend::updateSsaoBlurDescriptor(VkImageView depthView) {
+    if (!m_device || !m_ssaoSampler || !m_ssaoBlurDescSet || !m_ssaoRawView || !depthView) return;
+    if (m_ssaoBlurBoundDepth == depthView) return;
+
+    VkDescriptorImageInfo dii[2] = {};
+    dii[0].sampler = m_ssaoSampler;
+    dii[0].imageView = m_ssaoRawView;
+    dii[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    dii[1].sampler = m_ssaoSampler;
+    dii[1].imageView = depthView;
+    dii[1].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    VkWriteDescriptorSet w[2] = {};
+    w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w[0].dstSet = m_ssaoBlurDescSet;
+    w[0].dstBinding = 0;
+    w[0].descriptorCount = 1;
+    w[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w[0].pImageInfo = &dii[0];
+
+    w[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w[1].dstSet = m_ssaoBlurDescSet;
+    w[1].dstBinding = 1;
+    w[1].descriptorCount = 1;
+    w[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w[1].pImageInfo = &dii[1];
+
+    pfnUpdateDescriptorSets(m_device, 2, w, 0, nullptr);
+    m_ssaoBlurBoundDepth = depthView;
+}
+
+void VkBackend::recordSsaoView(int vx, int vy, int vw, int vh, const PipelineStateKey& key, const SceneUBO& ubo) {
+    if (!isSsaoEnabled()) return;
+    if (!key.depthTest || !key.depthWrite || vw < 64 || vh < 64) return;
+    // Only capture 3D projections (perspective has proj[11] == -1; 3D ortho draws solid triangles)
+    bool isPersp = (fabsf(ubo.proj[11] + 1.0f) < 0.01f && fabsf(ubo.proj[15]) < 0.01f);
+    bool isOrtho3D = (!isPersp && key.topology == 0 && fabsf(ubo.proj[15] - 1.0f) < 0.01f && fabsf(ubo.proj[10]) > 1e-6f);
+    if (!isPersp && !isOrtho3D) return;
+
+    for (auto& e : m_ssaoViews) {
+        if (e.vx == vx && e.vy == vy && e.vw == vw && e.vh == vh) {
+            // Prefer perspective projection over ortho if both appear in the same rect
+            if (isPersp && !e.isPersp) {
+                memcpy(e.proj, ubo.proj, sizeof(e.proj));
+                e.isPersp = true;
+            }
+            return;
+        }
+    }
+    if (m_ssaoViews.size() < 4) {
+        SsaoViewEntry e = {};
+        e.vx = vx; e.vy = vy; e.vw = vw; e.vh = vh;
+        memcpy(e.proj, ubo.proj, sizeof(e.proj));
+        e.isPersp = isPersp;
+        m_ssaoViews.push_back(e);
+    }
+}
+
+void VkBackend::recordSsaoPass(VkCommandBuffer cmd) {
+    VkImage depthImg = m_frameIsOffscreen ? m_offscreenDepthImg : m_depthImage;
+    VkImageView depthView = m_frameIsOffscreen ? m_offscreenDepthView : m_depthView;
+    VkFramebuffer fb = m_frameIsOffscreen
+        ? m_ssaoOffscreenFB
+        : ((m_curImageIdx < m_ssaoFramebuffers.size()) ? m_ssaoFramebuffers[m_curImageIdx] : VK_NULL_HANDLE);
+    VkDescriptorSet desc = m_frameIsOffscreen ? m_ssaoOffscreenDepthDescSet : m_ssaoDepthDescSet;
+    VkExtent2D ext = activeExtent();
+    if (!depthImg || !depthView || !fb || !desc || !m_ssaoBlurPipeline || ext.width == 0 || ext.height == 0) return;
+    if (!ensureSsaoRawTarget(ext.width, ext.height)) return;
+    updateSsaoBlurDescriptor(depthView);
+
+    // 1. Transition depth image: DEPTH_STENCIL_ATTACHMENT_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL
+    VkImageMemoryBarrier bToRead = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+    bToRead.oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    bToRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    bToRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bToRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bToRead.image = depthImg;
+    bToRead.subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 };
+    bToRead.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    bToRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    pfnCmdPipelineBarrier(cmd,
+                          VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                          0, 0, nullptr, 0, nullptr, 1, &bToRead);
+
+    // 2. Pass 1: Render raw 16-tap IGN-rotated SSAO into R8_UNORM buffer (auto-transitions to SHADER_READ_ONLY_OPTIMAL)
+    VkClearValue rawClear = {};
+    rawClear.color.float32[0] = 1.0f;
+    VkRenderPassBeginInfo rawRpbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    rawRpbi.renderPass = m_ssaoRawRenderPass;
+    rawRpbi.framebuffer = m_ssaoRawFB;
+    rawRpbi.renderArea.offset = { 0, 0 };
+    rawRpbi.renderArea.extent = ext;
+    rawRpbi.clearValueCount = 1;
+    rawRpbi.pClearValues = &rawClear;
+    pfnCmdBeginRenderPass(cmd, &rawRpbi, VK_SUBPASS_CONTENTS_INLINE);
+
+    pfnCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_ssaoPipeline);
+    pfnCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_ssaoPipeLayout, 0, 1, &desc, 0, nullptr);
+
+    for (const auto& v : m_ssaoViews) {
+        SsaoPushConst pc = {};
+        if (!invertMat4f(v.proj, pc.invProj)) continue;
+
+        int topY = (int)ext.height - (v.vy + v.vh);
+        int x0 = std::max(0, v.vx);
+        int y0 = std::max(0, topY);
+        int x1 = std::min((int)ext.width, v.vx + v.vw);
+        int y1 = std::min((int)ext.height, topY + v.vh);
+        if (x1 <= x0 || y1 <= y0) continue;
+
+        VkViewport vp = {};
+        vp.x = (float)v.vx;
+        vp.y = (float)topY;
+        vp.width = (float)v.vw;
+        vp.height = (float)v.vh;
+        vp.minDepth = 0.0f;
+        vp.maxDepth = 1.0f;
+        pfnCmdSetViewport(cmd, 0, 1, &vp);
+
+        VkRect2D sc = {};
+        sc.offset = { x0, y0 };
+        sc.extent = { (uint32_t)(x1 - x0), (uint32_t)(y1 - y0) };
+        pfnCmdSetScissor(cmd, 0, 1, &sc);
+
+        pc.vpRect[0] = (float)v.vx;
+        pc.vpRect[1] = (float)topY;
+        pc.vpRect[2] = 1.0f / (float)v.vw;
+        pc.vpRect[3] = 1.0f / (float)v.vh;
+        pc.params[0] = 1.0f / (float)ext.width;
+        pc.params[1] = 1.0f / (float)ext.height;
+        pc.params[2] = 0.55f; // world-space radius (meters)
+        pc.params[3] = 0.85f; // contact shadow & crease depth strength
+
+        pfnCmdPushConstants(cmd, m_ssaoPipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+        pfnCmdDraw(cmd, 3, 1, 0, 0);
+    }
+
+    pfnCmdEndRenderPass(cmd);
+
+    // 3. Pass 2: 5x5 edge-preserving bilateral blur + multiplicative blend onto scene color
+    VkRenderPassBeginInfo blurRpbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    blurRpbi.renderPass = m_ssaoRenderPass;
+    blurRpbi.framebuffer = fb;
+    blurRpbi.renderArea.offset = { 0, 0 };
+    blurRpbi.renderArea.extent = ext;
+    pfnCmdBeginRenderPass(cmd, &blurRpbi, VK_SUBPASS_CONTENTS_INLINE);
+
+    pfnCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_ssaoBlurPipeline);
+    pfnCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_ssaoBlurPipeLayout, 0, 1, &m_ssaoBlurDescSet, 0, nullptr);
+
+    VkViewport fullVp = { 0.0f, 0.0f, (float)ext.width, (float)ext.height, 0.0f, 1.0f };
+    VkRect2D fullSc = { {0, 0}, ext };
+    pfnCmdSetViewport(cmd, 0, 1, &fullVp);
+    pfnCmdSetScissor(cmd, 0, 1, &fullSc);
+
+    SsaoBlurPushConst bpc = {};
+    bpc.texelAndVp[0] = 1.0f / (float)ext.width;
+    bpc.texelAndVp[1] = 1.0f / (float)ext.height;
+    pfnCmdPushConstants(cmd, m_ssaoBlurPipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(bpc), &bpc);
+    pfnCmdDraw(cmd, 3, 1, 0, 0);
+
+    pfnCmdEndRenderPass(cmd);
+
+    // 4. Transition depth image back to DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+    VkImageMemoryBarrier bToDepth = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+    bToDepth.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    bToDepth.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    bToDepth.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bToDepth.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bToDepth.image = depthImg;
+    bToDepth.subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 };
+    bToDepth.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    bToDepth.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    pfnCmdPipelineBarrier(cmd,
+                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                          VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+                          0, 0, nullptr, 0, nullptr, 1, &bToDepth);
 }

@@ -242,6 +242,10 @@ public:
     void present();
     void readPixels(int x, int y, int w, int h, uint32_t glFormat, uint32_t glType, void* outPixels);
 
+    // Toggleable Screen-Space Ambient Occlusion (SSAO)
+    static void setSsaoEnabled(bool enabled);
+    static bool isSsaoEnabled();
+
     // Textures
     uint32_t createTexture(uint32_t texId, uint32_t w, uint32_t h, const uint8_t* rgbaData,
                            VkFilter minF = VK_FILTER_LINEAR, VkFilter magF = VK_FILTER_LINEAR,
@@ -271,6 +275,14 @@ private:
     bool createFrameResources();
     bool createShaderModules();
     bool createDefaultWhiteTexture();
+    bool createSsaoResources();
+    void destroySsaoResources();
+    bool ensureSsaoRawTarget(uint32_t w, uint32_t h);
+    void destroySsaoRawTarget();
+    void updateSsaoDepthDescriptor(bool offscreen);
+    void updateSsaoBlurDescriptor(VkImageView depthView);
+    void recordSsaoView(int vx, int vy, int vw, int vh, const PipelineStateKey& key, const SceneUBO& ubo);
+    void recordSsaoPass(VkCommandBuffer cmd);
     VkPipeline getOrCreatePipeline(const PipelineStateKey& key);
 
     uint32_t findMemoryType(uint32_t typeBits, VkMemoryPropertyFlags props) const;
@@ -343,10 +355,42 @@ private:
     VkDeviceMemory m_offscreenDepthMem = VK_NULL_HANDLE;
     VkImageView m_offscreenDepthView = VK_NULL_HANDLE;
     VkFramebuffer m_offscreenFB = VK_NULL_HANDLE;
+    VkFramebuffer m_ssaoOffscreenFB = VK_NULL_HANDLE;
     VkBuffer m_offscreenStaging = VK_NULL_HANDLE;
     VkDeviceMemory m_offscreenStagingMem = VK_NULL_HANDLE;
     uint8_t* m_offscreenStagingMapped = nullptr;
     VkDeviceSize m_offscreenStagingSize = 0;
+
+    // Screen-Space Ambient Occlusion (SSAO) post-pass resources
+    struct SsaoViewEntry {
+        int vx, vy, vw, vh;
+        float proj[16];
+        bool isPersp;
+    };
+    std::vector<SsaoViewEntry> m_ssaoViews;
+    VkRenderPass m_ssaoRenderPass = VK_NULL_HANDLE;
+    VkRenderPass m_ssaoRawRenderPass = VK_NULL_HANDLE;
+    std::vector<VkFramebuffer> m_ssaoFramebuffers;
+    VkExtent2D m_ssaoRawExtent = {0, 0};
+    VkImage m_ssaoRawImg = VK_NULL_HANDLE;
+    VkDeviceMemory m_ssaoRawMem = VK_NULL_HANDLE;
+    VkImageView m_ssaoRawView = VK_NULL_HANDLE;
+    VkFramebuffer m_ssaoRawFB = VK_NULL_HANDLE;
+    VkSampler m_ssaoSampler = VK_NULL_HANDLE;
+    VkDescriptorSetLayout m_ssaoDescLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout m_ssaoBlurDescLayout = VK_NULL_HANDLE;
+    VkDescriptorPool m_ssaoDescPool = VK_NULL_HANDLE;
+    VkDescriptorSet m_ssaoDepthDescSet = VK_NULL_HANDLE;
+    VkDescriptorSet m_ssaoOffscreenDepthDescSet = VK_NULL_HANDLE;
+    VkDescriptorSet m_ssaoBlurDescSet = VK_NULL_HANDLE;
+    VkImageView m_ssaoBlurBoundDepth = VK_NULL_HANDLE;
+    VkPipelineLayout m_ssaoPipeLayout = VK_NULL_HANDLE;
+    VkPipelineLayout m_ssaoBlurPipeLayout = VK_NULL_HANDLE;
+    VkShaderModule m_ssaoVertShader = VK_NULL_HANDLE;
+    VkShaderModule m_ssaoFragShader = VK_NULL_HANDLE;
+    VkShaderModule m_ssaoBlurFragShader = VK_NULL_HANDLE;
+    VkPipeline m_ssaoPipeline = VK_NULL_HANDLE;
+    VkPipeline m_ssaoBlurPipeline = VK_NULL_HANDLE;
 
     std::unordered_map<uint32_t, VkTextureObj> m_textures;
     uint32_t m_nextInternalTexId = 0x40000000u;

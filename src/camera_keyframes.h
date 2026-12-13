@@ -488,11 +488,38 @@ static int       g_lastUiFrame     = -999999;
 static float     g_lastUiFov       = -1.0f;
 
 // Free Cam (WASD + Mouse Look) state
-static bool      g_freeCamEnabled     = false;
-static bool      g_freeCamRmbLook     = false;
-static float     g_freeCamSpeed       = 6.0f;  // meters per second
-static ULONGLONG g_freeCamLastTickMs  = 0;
-static HHOOK     g_freeCamGetMsgHook  = nullptr;
+static bool          g_freeCamEnabled      = false;
+static bool          g_freeCamRmbLook      = false;
+static float         g_freeCamSpeed        = 6.0f;  // meters per second
+static LARGE_INTEGER g_freeCamQpcFreq      = {};
+static LARGE_INTEGER g_freeCamLastQpc      = {};
+static float         g_freeCamVel[3]       = { 0.0f, 0.0f, 0.0f };
+static float         g_freeCamLookPendX    = 0.0f;
+static float         g_freeCamLookPendY    = 0.0f;
+static bool          g_freeCamHiResTimer   = false;
+static HHOOK         g_freeCamGetMsgHook   = nullptr;
+
+static void setFreeCamHighResTimer(bool enable) {
+    if (enable == g_freeCamHiResTimer) return;
+    HMODULE hWinmm = GetModuleHandleA("winmm.dll");
+    if (!hWinmm) hWinmm = LoadLibraryA("winmm.dll");
+    if (!hWinmm) return;
+    typedef UINT (WINAPI *FnTimePeriod)(UINT);
+    auto fn = reinterpret_cast<FnTimePeriod>(
+        GetProcAddress(hWinmm, enable ? "timeBeginPeriod" : "timeEndPeriod"));
+    if (fn) {
+        fn(1);
+        g_freeCamHiResTimer = enable;
+    }
+}
+
+static void resetFreeCamMotionState() {
+    g_freeCamVel[0] = g_freeCamVel[1] = g_freeCamVel[2] = 0.0f;
+    g_freeCamLookPendX = 0.0f;
+    g_freeCamLookPendY = 0.0f;
+    QueryPerformanceFrequency(&g_freeCamQpcFreq);
+    QueryPerformanceCounter(&g_freeCamLastQpc);
+}
 
 // Forward declarations for Free Cam / keyframe actions
 static void actionSetKeyframeAtCurrentFrame();
@@ -600,7 +627,7 @@ static void* sehGetActiveViewportCamera() {
     }
 }
 
-static bool sehApplyFreeLookDelta(int dx, int dy) {
+static bool sehApplyFreeLookDelta(float dx, float dy) {
     __try {
         void* cam = sehGetActiveViewportCamera();
         if (!cam) return false;
@@ -625,8 +652,8 @@ static bool sehApplyFreeLookDelta(int dx, int dy) {
         float savedEye[3] = { pEye[0], pEye[1], pEye[2] };
 
         constexpr float kSens = 0.0045f; // radians per pixel
-        *pYaw   -= static_cast<float>(dx) * kSens;
-        *pPitch -= static_cast<float>(dy) * kSens;
+        *pYaw   -= dx * kSens;
+        *pPitch -= dy * kSens;
         if (*pPitch < -1.56f) *pPitch = -1.56f;
         if (*pPitch >  1.56f) *pPitch =  1.56f;
 
@@ -645,7 +672,8 @@ static bool sehApplyFreeLookDelta(int dx, int dy) {
     }
 }
 
-static bool sehApplyFreeCamMove(float forwardAmt, float rightAmt, float upAmt) {
+static bool sehStepFreeCam(float inputFwd, float inputRgt, float inputUp,
+                           float targetSpeed, float lookDx, float lookDy, float dt) {
     __try {
         void* cam = sehGetActiveViewportCamera();
         if (!cam) return false;
@@ -659,43 +687,79 @@ static bool sehApplyFreeCamMove(float forwardAmt, float rightAmt, float upAmt) {
             if (camType == 1 && lockFlagPtr && *lockFlagPtr != 0) return false;
         }
 
+        auto fnUpdateCam = reinterpret_cast<void (__fastcall *)(void*, void*)>(vtbl[0x44 / 4]);
+        float* pPitch  = reinterpret_cast<float*>(base + 0x68);
+        float* pYaw    = reinterpret_cast<float*>(base + 0x6C);
         float* pLookat = reinterpret_cast<float*>(base + 0x80);
         float* pOffset = reinterpret_cast<float*>(base + 0xD8);
+        float* pEye    = reinterpret_cast<float*>(base + 0xE8);
 
-        // offset points from eye -> lookat (camera forward in Endorphin's Camera space)
-        float fx = pOffset[0], fy = pOffset[1], fz = pOffset[2];
-        float fLen = sqrtf(fx * fx + fy * fy + fz * fz);
-        if (fLen < 1e-6f) return false;
-        fx /= fLen; fy /= fLen; fz /= fLen;
+        bool changed = false;
 
-        bool zUp = false;
-        uint8_t* yUpPtr = *reinterpret_cast<uint8_t**>(base + 0x24);
-        if (yUpPtr && *yUpPtr == 0) zUp = true;
-
-        float ux = 0.0f, uy = zUp ? 0.0f : 1.0f, uz = zUp ? 1.0f : 0.0f;
-
-        // Right = normalize(Forward x Up)
-        float rx = fy * uz - fz * uy;
-        float ry = fz * ux - fx * uz;
-        float rz = fx * uy - fy * ux;
-        float rLen = sqrtf(rx * rx + ry * ry + rz * rz);
-        if (rLen > 1e-6f) {
-            rx /= rLen; ry /= rLen; rz /= rLen;
-        } else {
-            rx = 1.0f; ry = 0.0f; rz = 0.0f;
+        // 1. Apply smoothed mouse look delta first (pivoting around pinned eye)
+        if (fabsf(lookDx) > 1e-4f || fabsf(lookDy) > 1e-4f) {
+            float savedEye[3] = { pEye[0], pEye[1], pEye[2] };
+            constexpr float kSens = 0.0045f;
+            *pYaw   -= lookDx * kSens;
+            *pPitch -= lookDy * kSens;
+            if (*pPitch < -1.56f) *pPitch = -1.56f;
+            if (*pPitch >  1.56f) *pPitch =  1.56f;
+            fnUpdateCam(cam, nullptr);
+            pLookat[0] = savedEye[0] + pOffset[0];
+            pLookat[1] = savedEye[1] + pOffset[1];
+            pLookat[2] = savedEye[2] + pOffset[2];
+            changed = true;
         }
 
-        float dx = fx * forwardAmt + rx * rightAmt + ux * upAmt;
-        float dy = fy * forwardAmt + ry * rightAmt + uy * upAmt;
-        float dz = fz * forwardAmt + rz * rightAmt + uz * upAmt;
+        // 2. Compute target world-space velocity from camera basis + WASD/QE input
+        float targetVel[3] = { 0.0f, 0.0f, 0.0f };
+        bool hasInput = (inputFwd != 0.0f || inputRgt != 0.0f || inputUp != 0.0f);
+        if (hasInput) {
+            float fx = pOffset[0], fy = pOffset[1], fz = pOffset[2];
+            float fLen = sqrtf(fx * fx + fy * fy + fz * fz);
+            if (fLen > 1e-6f) {
+                fx /= fLen; fy /= fLen; fz /= fLen;
+                bool zUp = false;
+                uint8_t* yUpPtr = *reinterpret_cast<uint8_t**>(base + 0x24);
+                if (yUpPtr && *yUpPtr == 0) zUp = true;
 
-        pLookat[0] += dx;
-        pLookat[1] += dy;
-        pLookat[2] += dz;
+                float ux = 0.0f, uy = zUp ? 0.0f : 1.0f, uz = zUp ? 1.0f : 0.0f;
+                float rx = fy * uz - fz * uy;
+                float ry = fz * ux - fx * uz;
+                float rz = fx * uy - fy * ux;
+                float rLen = sqrtf(rx * rx + ry * ry + rz * rz);
+                if (rLen > 1e-6f) { rx /= rLen; ry /= rLen; rz /= rLen; }
+                else { rx = 1.0f; ry = 0.0f; rz = 0.0f; }
 
-        auto fnUpdateCam = reinterpret_cast<void (__fastcall *)(void*, void*)>(vtbl[0x44 / 4]);
-        fnUpdateCam(cam, nullptr);
-        return true;
+                targetVel[0] = (fx * inputFwd + rx * inputRgt + ux * inputUp) * targetSpeed;
+                targetVel[1] = (fy * inputFwd + ry * inputRgt + uy * inputUp) * targetSpeed;
+                targetVel[2] = (fz * inputFwd + rz * inputRgt + uz * inputUp) * targetSpeed;
+            }
+        }
+
+        // 3. Frame-rate independent exponential smoothing (silky acceleration & coast-to-stop)
+        float dampRate = hasInput ? 16.0f : 12.0f;
+        float alpha = 1.0f - expf(-dampRate * dt);
+        g_freeCamVel[0] += (targetVel[0] - g_freeCamVel[0]) * alpha;
+        g_freeCamVel[1] += (targetVel[1] - g_freeCamVel[1]) * alpha;
+        g_freeCamVel[2] += (targetVel[2] - g_freeCamVel[2]) * alpha;
+
+        float velSq = g_freeCamVel[0] * g_freeCamVel[0] +
+                      g_freeCamVel[1] * g_freeCamVel[1] +
+                      g_freeCamVel[2] * g_freeCamVel[2];
+        if (!hasInput && velSq < 1e-5f) {
+            g_freeCamVel[0] = g_freeCamVel[1] = g_freeCamVel[2] = 0.0f;
+        } else if (velSq > 1e-8f) {
+            pLookat[0] += g_freeCamVel[0] * dt;
+            pLookat[1] += g_freeCamVel[1] * dt;
+            pLookat[2] += g_freeCamVel[2] * dt;
+            changed = true;
+        }
+
+        if (changed) {
+            fnUpdateCam(cam, nullptr);
+        }
+        return changed;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -724,40 +788,65 @@ static bool isEndorphinForeground() {
 
 static void tickFreeCamMovement() {
     if (!g_freeCamEnabled) return;
-    ULONGLONG now = GetTickCount64();
-    float dt = (g_freeCamLastTickMs > 0 && now > g_freeCamLastTickMs)
-        ? static_cast<float>(now - g_freeCamLastTickMs) * 0.001f
-        : 0.016f;
-    g_freeCamLastTickMs = now;
-    if (dt > 0.05f) dt = 0.05f;
 
-    if (!isEndorphinForeground() || isTextInputFocused()) return;
-    // Don't move if Ctrl or Alt is held (so Ctrl+S, Ctrl+Z, Alt+Orbit etc. never fly)
-    if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) && !(GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
-        // Ctrl alone = slow creep only when a movement key is pressed, EXCEPT Ctrl+S/A/D/W/Z shortcuts:
-        // keep Ctrl free for standard shortcuts (Ctrl+S save, Ctrl+Z undo)!
+    if (g_freeCamQpcFreq.QuadPart == 0) {
+        QueryPerformanceFrequency(&g_freeCamQpcFreq);
+        QueryPerformanceCounter(&g_freeCamLastQpc);
         return;
     }
-    if (GetAsyncKeyState(VK_MENU) & 0x8000) return;
+    LARGE_INTEGER now = {};
+    QueryPerformanceCounter(&now);
+    float dt = static_cast<float>(now.QuadPart - g_freeCamLastQpc.QuadPart) /
+               static_cast<float>(g_freeCamQpcFreq.QuadPart);
+    g_freeCamLastQpc = now;
+    if (dt < 0.0005f) return;
+    if (dt > 0.05f)   dt = 0.05f;
+
+    if (!isEndorphinForeground() || isTextInputFocused()) {
+        g_freeCamVel[0] = g_freeCamVel[1] = g_freeCamVel[2] = 0.0f;
+        g_freeCamLookPendX = g_freeCamLookPendY = 0.0f;
+        return;
+    }
+
+    bool ctrlOnly = ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) &&
+                    ((GetAsyncKeyState(VK_SHIFT)   & 0x8000) == 0);
+    bool altDown  = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
 
     float fwd = 0.0f, rgt = 0.0f, up = 0.0f;
-    if (GetAsyncKeyState('W') & 0x8000) fwd += 1.0f;
-    if (GetAsyncKeyState('S') & 0x8000) fwd -= 1.0f;
-    if (GetAsyncKeyState('D') & 0x8000) rgt += 1.0f;
-    if (GetAsyncKeyState('A') & 0x8000) rgt -= 1.0f;
-    if ((GetAsyncKeyState('E') & 0x8000) || (GetAsyncKeyState(VK_SPACE) & 0x8000)) up += 1.0f;
-    if ((GetAsyncKeyState('Q') & 0x8000) || (GetAsyncKeyState('C') & 0x8000))       up -= 1.0f;
-
-    if (fwd == 0.0f && rgt == 0.0f && up == 0.0f) return;
+    if (!ctrlOnly && !altDown) {
+        if (GetAsyncKeyState('W') & 0x8000) fwd += 1.0f;
+        if (GetAsyncKeyState('S') & 0x8000) fwd -= 1.0f;
+        if (GetAsyncKeyState('D') & 0x8000) rgt += 1.0f;
+        if (GetAsyncKeyState('A') & 0x8000) rgt -= 1.0f;
+        if ((GetAsyncKeyState('E') & 0x8000) || (GetAsyncKeyState(VK_SPACE) & 0x8000)) up += 1.0f;
+        if ((GetAsyncKeyState('Q') & 0x8000) || (GetAsyncKeyState('C') & 0x8000))       up -= 1.0f;
+    }
 
     float len = sqrtf(fwd * fwd + rgt * rgt + up * up);
     if (len > 1.0f) { fwd /= len; rgt /= len; up /= len; }
 
-    float mult = 1.0f;
-    if (GetAsyncKeyState(VK_SHIFT) & 0x8000) mult = 2.5f;
-    float dist = g_freeCamSpeed * mult * dt;
+    float mult = (GetAsyncKeyState(VK_SHIFT) & 0x8000) ? 2.5f : 1.0f;
+    float targetSpeed = g_freeCamSpeed * mult;
 
-    if (sehApplyFreeCamMove(fwd * dist, rgt * dist, up * dist)) {
+    // Smoothly drain pending RMB mouse-look deltas in lockstep with WASD movement
+    float lookStepX = 0.0f, lookStepY = 0.0f;
+    if (fabsf(g_freeCamLookPendX) > 1e-3f || fabsf(g_freeCamLookPendY) > 1e-3f) {
+        float lookAlpha = 1.0f - expf(-30.0f * dt);
+        lookStepX = g_freeCamLookPendX * lookAlpha;
+        lookStepY = g_freeCamLookPendY * lookAlpha;
+        g_freeCamLookPendX -= lookStepX;
+        g_freeCamLookPendY -= lookStepY;
+        if (fabsf(g_freeCamLookPendX) < 1e-3f) g_freeCamLookPendX = 0.0f;
+        if (fabsf(g_freeCamLookPendY) < 1e-3f) g_freeCamLookPendY = 0.0f;
+    }
+
+    bool hasVel = (g_freeCamVel[0] != 0.0f || g_freeCamVel[1] != 0.0f || g_freeCamVel[2] != 0.0f);
+    if (fwd == 0.0f && rgt == 0.0f && up == 0.0f && !hasVel &&
+        lookStepX == 0.0f && lookStepY == 0.0f) {
+        return;
+    }
+
+    if (sehStepFreeCam(fwd, rgt, up, targetSpeed, lookStepX, lookStepY, dt)) {
         forceViewportRepaint();
     }
 }
@@ -853,7 +942,11 @@ static LRESULT CALLBACK viewportFovWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
         g_freeLookLastX = x;
         g_freeLookLastY = y;
         if (dx != 0 || dy != 0) {
-            if (sehApplyFreeLookDelta(dx, dy)) {
+            if (g_freeCamEnabled && g_freeCamRmbLook) {
+                // Accumulate for lockstep smoothed update in tickFreeCamMovement()
+                g_freeCamLookPendX += static_cast<float>(dx);
+                g_freeCamLookPendY += static_cast<float>(dy);
+            } else if (sehApplyFreeLookDelta(static_cast<float>(dx), static_cast<float>(dy))) {
                 forceViewportRepaint();
             }
         }
@@ -889,6 +982,7 @@ static LRESULT CALLBACK viewportFovWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
         return 0;
     } else if (msg == WM_NCDESTROY && hwnd == g_vpHwnd) {
         KillTimer(hwnd, kFreeCamTimerId);
+        setFreeCamHighResTimer(false);
         g_freeLookActive = false;
         g_freeCamRmbLook = false;
         g_freeCamEnabled = false;
@@ -909,7 +1003,8 @@ static void attachViewportHwnd(HWND vpHwnd) {
     if (g_origVpWndProc) {
         g_vpHwnd = vpHwnd;
         if (g_freeCamEnabled) {
-            SetTimer(g_vpHwnd, kFreeCamTimerId, 16, nullptr);
+            setFreeCamHighResTimer(true);
+            SetTimer(g_vpHwnd, kFreeCamTimerId, 8, nullptr);
         }
     }
 }
@@ -1112,6 +1207,8 @@ static void actionTogglePlayback() {
     if (!turningOff && g_freeCamEnabled) {
         g_freeCamEnabled = false;
         g_freeCamRmbLook = false;
+        resetFreeCamMotionState();
+        setFreeCamHighResTimer(false);
         if (g_vpHwnd && IsWindow(g_vpHwnd)) KillTimer(g_vpHwnd, kFreeCamTimerId);
     }
     if (turningOff && hasHoldPose) {
@@ -1127,14 +1224,17 @@ static void actionToggleFreeCam() {
         if (g_playbackEnabled) {
             actionTogglePlayback();
         }
-        g_freeCamEnabled    = true;
-        g_freeCamLastTickMs = GetTickCount64();
+        g_freeCamEnabled = true;
+        resetFreeCamMotionState();
+        setFreeCamHighResTimer(true);
         if (g_vpHwnd && IsWindow(g_vpHwnd)) {
-            SetTimer(g_vpHwnd, kFreeCamTimerId, 16, nullptr);
+            SetTimer(g_vpHwnd, kFreeCamTimerId, 8, nullptr);
         }
     } else {
         g_freeCamEnabled = false;
         g_freeCamRmbLook = false;
+        resetFreeCamMotionState();
+        setFreeCamHighResTimer(false);
         if (g_freeLookActive) {
             g_freeLookActive = false;
             if (g_vpHwnd && GetCapture() == g_vpHwnd) ReleaseCapture();

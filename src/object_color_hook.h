@@ -195,10 +195,16 @@ static FnTrackPopupMenuEx g_origTrackPopupMenuEx = nullptr;
 static void* g_lastMatMgr = nullptr;
 static CRITICAL_SECTION g_lock;
 static bool g_lockInit = false;
-static std::unordered_map<uint32_t, void*>            g_customMaterials;    // packed RGBA -> Material*
-static std::unordered_set<void*>                      g_customMaterialPtrs; // fast O(1) membership check in render hot path
-static std::unordered_map<void*, std::vector<void*>>  g_geomToRenderObjs;   // Geometry* -> all RenderObject*s
-static std::unordered_map<void*, std::string>         g_origClassMat;    // Geometry* -> original class renderMaterial
+struct TrackedRenderObj {
+    void*     ro;
+    uintptr_t vtbl;
+};
+
+static std::unordered_map<uint32_t, void*>                    g_customMaterials;    // packed RGBA -> Material*
+static std::unordered_set<void*>                              g_customMaterialPtrs; // fast O(1) membership check in render hot path
+static std::unordered_map<void*, std::vector<TrackedRenderObj>> g_geomToRenderObjs; // Geometry* -> live RenderObject*s
+static std::unordered_map<void*, void*>                       g_renderObjToGeom;    // reverse map: RenderObject* -> current owning Geometry*
+static std::unordered_map<void*, std::string>                 g_origClassMat;       // Geometry* -> original class renderMaterial
 static COLORREF g_customColorPalette[16] = {
     RGB(220, 55, 55), RGB(235, 135, 40), RGB(235, 210, 50), RGB(60, 195, 85),
     RGB(55, 200, 215), RGB(65, 125, 235), RGB(155, 80, 225), RGB(230, 95, 175),
@@ -322,11 +328,43 @@ static void* __fastcall hook_FindMaterial(void* matMgr, void* /*edx*/, const voi
 static void* __fastcall hook_CreateRenderObj(void* renderer, void* /*edx*/, void* geom, void* arg2, void* arg3) {
     void* ro = g_origCreateRenderObj ? g_origCreateRenderObj(renderer, nullptr, geom, arg2, arg3) : nullptr;
     if (geom && ro) {
+        uintptr_t vtbl = 0;
+        __try {
+            vtbl = *reinterpret_cast<const uintptr_t*>(ro);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            vtbl = 0;
+        }
         ensureLock();
         EnterCriticalSection(&g_lock);
+        // If this RenderObject* address was recycled by the heap from a previously destroyed object,
+        // evict it from its old Geometry* list so editing the old object can never recolour this one!
+        auto revIt = g_renderObjToGeom.find(ro);
+        if (revIt != g_renderObjToGeom.end() && revIt->second != geom) {
+            auto oldIt = g_geomToRenderObjs.find(revIt->second);
+            if (oldIt != g_geomToRenderObjs.end()) {
+                auto& oldVec = oldIt->second;
+                oldVec.erase(
+                    std::remove_if(oldVec.begin(), oldVec.end(),
+                                   [ro](const TrackedRenderObj& e) { return e.ro == ro; }),
+                    oldVec.end());
+                if (oldVec.empty()) {
+                    g_geomToRenderObjs.erase(oldIt);
+                }
+            }
+        }
+        g_renderObjToGeom[ro] = geom;
+
         auto& vec = g_geomToRenderObjs[geom];
-        if (std::find(vec.begin(), vec.end(), ro) == vec.end()) {
-            vec.push_back(ro);
+        bool found = false;
+        for (auto& e : vec) {
+            if (e.ro == ro) {
+                e.vtbl = vtbl;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            vec.push_back({ ro, vtbl });
         }
         LeaveCriticalSection(&g_lock);
     }
@@ -413,9 +451,7 @@ static void rememberOrigClassMatIfNeeded(void* geom) {
     if (!cur || !cur[0] || cur[0] == '#') return;
     ensureLock();
     EnterCriticalSection(&g_lock);
-    if (g_origClassMat.find(geom) == g_origClassMat.end()) {
-        g_origClassMat[geom] = cur;
-    }
+    g_origClassMat[geom] = cur;
     LeaveCriticalSection(&g_lock);
 }
 
@@ -450,7 +486,7 @@ static void triggerViewportRedraw() {
     }
 }
 
-static int copyRenderObjsForGeom(void* geom, void** outBuf, int maxOut) {
+static int copyRenderObjsForGeom(void* geom, TrackedRenderObj* outBuf, int maxOut) {
     ensureLock();
     int n = 0;
     EnterCriticalSection(&g_lock);
@@ -466,9 +502,12 @@ static int copyRenderObjsForGeom(void* geom, void** outBuf, int maxOut) {
     return n;
 }
 
-static bool patchRenderObjMaterial(void* ro, void* newMat) {
+static bool patchRenderObjMaterial(void* ro, void* newMat, uintptr_t expectedVtbl = 0) {
     if (!ro || !newMat) return false;
     __try {
+        if (expectedVtbl != 0 && *reinterpret_cast<const uintptr_t*>(ro) != expectedVtbl) {
+            return false;
+        }
         void* curMat = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(ro) + 0x24);
         if (curMat && *reinterpret_cast<const uintptr_t*>(curMat) == kVtblMaterial) {
             *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(ro) + 0x24) = newMat;
@@ -539,10 +578,10 @@ static bool applyRenderMaterialSingleGeom(void* geom, const char* matName) {
         writeMsvc8Str(reinterpret_cast<uint8_t*>(geom) + 0x28, matName);
         void* newMat = resolveMaterialByName(matName);
         if (newMat) {
-            void* ros[32] = {};
+            TrackedRenderObj ros[32] = {};
             int roCount = copyRenderObjsForGeom(geom, ros, 32);
             for (int i = 0; i < roCount; ++i) {
-                patchRenderObjMaterial(ros[i], newMat);
+                patchRenderObjMaterial(ros[i].ro, newMat, ros[i].vtbl);
             }
             patchLiveSelectedRenderObjsForGeom(geom, newMat);
         }

@@ -74,10 +74,15 @@ struct KarmaOptStats {
     volatile LONG maxRhs = 0;
     volatile LONG zeroFillSkipped = 0;
     bool chunkGuardActive = false;
+    bool poolSpillActive = false;
     volatile LONG oomHits = 0;
     volatile LONG oomRecoveredHeap = 0;
     volatile LONG oomRecoveredVa = 0;
     volatile LONG oomVaTrimmed = 0;
+    volatile LONG poolCapHits = 0;
+    volatile LONG poolSpills = 0;
+    volatile LONG poolSpillFrees = 0;
+    volatile LONG poolSpillPeakKB = 0;
 };
 
 static KarmaOptStats g_stats;
@@ -838,42 +843,78 @@ static void __fastcall hook_SolveUnit(KeaMatrixPcSparse* self, void* /*edx*/,
 }
 
 // ============================================================================
-// Karma MeChunk OOM Guard (0x007D6260 / 0x007D6290 / 0x007D62D0 / 0x007D6360)
+// Karma MeChunk OOM Guard + Spill-Capable KeaPool (High-Impact Crash Fix)
 // ============================================================================
-// Prevents 0x007F26AF (NULL + offset WRITE) crashes when Karma's LCP scratch
-// pool grows on heavy scenes and the 32-bit CRT heap fails to find a large
-// contiguous block. Zero overhead on normal allocations; only intervenes on
-// allocation failure (evicts BVH cache + retries CRT, else falls back to
-// VirtualAlloc and trims huge spike blocks back to Windows after the frame).
-static constexpr uintptr_t kAddrMeChunkTerm      = 0x007D6260; // __cdecl void(int* chunk)
-static constexpr uintptr_t kAddrMeChunkSetMode   = 0x007D6290; // __cdecl void(int* chunk, int mode)
-static constexpr uintptr_t kAddrMeChunkGetMemory = 0x007D62D0; // __cdecl void*(int* chunk, int size)
-static constexpr uintptr_t kAddrMeChunkPutMemory = 0x007D6360; // __cdecl void(int* chunk, void* ptr)
+// Fixes 0x007F2718 / 0x007F26AF (WRITE at 0x00000000) crashes on high-impact
+// collisions in Endorphin's 2 GB 32-bit address space:
+//   1. MdtKeaMemoryRequired (0x007DA220) computes ~21*N^2 bytes per thread and
+//      can ask for 150-500+ MB contiguous (or overflow signed 32-bit int at
+//      N >= 10,362), causing MeChunkGetMemory to return NULL and FUN_007F2660
+//      to write to Jstore = 0x00000000.
+//   2. We cap the contiguous MeChunk request at 32 MB (zero overhead on normal
+//      frames) and hook keaPoolAlloc (0x007D9680) / keaPoolPop (0x007D9610) /
+//      keaPoolInit (0x007D9630) so any giant per-partition matrix (A, Achol,
+//      Ainv) that doesn't fit in the contiguous pool spills cleanly to its own
+//      independent VirtualAlloc block and is VirtualFree'd immediately on
+//      keaPoolPop / step end.
+static constexpr uintptr_t kAddrMeChunkTerm          = 0x007D6260; // __cdecl void(int* chunk)
+static constexpr uintptr_t kAddrMeChunkSetMode       = 0x007D6290; // __cdecl void(int* chunk, int mode)
+static constexpr uintptr_t kAddrMeChunkGetMemory     = 0x007D62D0; // __cdecl void*(int* chunk, int size)
+static constexpr uintptr_t kAddrMeChunkPutMemory     = 0x007D6360; // __cdecl void(int* chunk, void* ptr)
+static constexpr uintptr_t kAddrKeaPoolPop           = 0x007D9610; // __cdecl void(uint32_t* pool)
+static constexpr uintptr_t kAddrKeaPoolInit          = 0x007D9630; // __stdcall void(uint32_t* pools, void* memPool, int totalSize, int numThreads)
+static constexpr uintptr_t kAddrKeaPoolAlloc         = 0x007D9680; // __cdecl void*(uint32_t* pool, int size, const char* name, void* ctx)
+static constexpr uintptr_t kAddrMdtKeaMemoryRequired = 0x007DA220; // __cdecl int(const uint32_t*, int, int, int, int, int)
+
+static constexpr int kMaxContiguousKeaPoolBytes = 32 * 1024 * 1024; // 32 MB
 
 typedef void  (__cdecl *FnMeChunkTerm)(int* chunk);
 typedef void  (__cdecl *FnMeChunkSetMode)(int* chunk, int mode);
 typedef void* (__cdecl *FnMeChunkGetMemory)(int* chunk, int size);
 typedef void  (__cdecl *FnMeChunkPutMemory)(int* chunk, void* ptr);
+typedef int   (__cdecl *FnMdtKeaMemoryRequired)(const uint32_t* rowsPerPart, int numParts,
+                                                int maxRows, int maxRowsExcPad,
+                                                int maxBodies, int numThreads);
 
-static FnMeChunkTerm      g_origMeChunkTerm      = nullptr;
-static FnMeChunkSetMode   g_origMeChunkSetMode   = nullptr;
-static FnMeChunkGetMemory g_origMeChunkGetMemory = nullptr;
-static FnMeChunkPutMemory g_origMeChunkPutMemory = nullptr;
+static FnMeChunkTerm          g_origMeChunkTerm          = nullptr;
+static FnMeChunkSetMode       g_origMeChunkSetMode       = nullptr;
+static FnMeChunkGetMemory     g_origMeChunkGetMemory     = nullptr;
+static FnMeChunkPutMemory     g_origMeChunkPutMemory     = nullptr;
+static FnMdtKeaMemoryRequired g_origMdtKeaMemoryRequired = nullptr;
+
+struct VaBlock {
+    void* ptr;
+    int   size;
+};
+
+struct PoolSpillEntry {
+    uint32_t* pool;
+    int       depth;
+    void*     ptr;
+    size_t    size;
+};
 
 static void (*g_oomEvictCb)() = nullptr;
 static CRITICAL_SECTION g_vaLock;
 static bool             g_vaLockInit = false;
 static volatile LONG    g_vaActiveCount = 0;
-static std::vector<void*> g_vaPtrs;
+static std::vector<VaBlock> g_vaPtrs;
+
+static CRITICAL_SECTION g_spillLock;
+static bool             g_spillLockInit = false;
+static volatile LONG    g_poolSpillCount = 0;
+static std::vector<PoolSpillEntry> g_poolSpills;
+static void* volatile   g_activeKeaPoolBase = nullptr;
+alignas(64) static uint8_t g_keaDummyZeroBuf[64] = {};
 
 static void setOomEvictCallback(void (*fn)()) {
     g_oomEvictCb = fn;
 }
 
-static void recordVaPtr(void* p) {
+static void recordVaPtr(void* p, int sz) {
     if (!p || !g_vaLockInit) return;
     EnterCriticalSection(&g_vaLock);
-    g_vaPtrs.push_back(p);
+    g_vaPtrs.push_back({ p, sz });
     InterlockedIncrement(&g_vaActiveCount);
     LeaveCriticalSection(&g_vaLock);
 }
@@ -883,7 +924,7 @@ static bool takeVaPtr(void* p) {
     bool found = false;
     EnterCriticalSection(&g_vaLock);
     for (size_t i = 0; i < g_vaPtrs.size(); ++i) {
-        if (g_vaPtrs[i] == p) {
+        if (g_vaPtrs[i].ptr == p) {
             g_vaPtrs[i] = g_vaPtrs.back();
             g_vaPtrs.pop_back();
             InterlockedDecrement(&g_vaActiveCount);
@@ -899,11 +940,151 @@ static bool hasVaPtr(void* p) {
     if (!p || g_vaActiveCount == 0 || !g_vaLockInit) return false;
     bool found = false;
     EnterCriticalSection(&g_vaLock);
-    for (void* q : g_vaPtrs) {
-        if (q == p) { found = true; break; }
+    for (const VaBlock& b : g_vaPtrs) {
+        if (b.ptr == p) { found = true; break; }
     }
     LeaveCriticalSection(&g_vaLock);
     return found;
+}
+
+static int lookupVaSize(void* p) {
+    if (!p || g_vaActiveCount == 0 || !g_vaLockInit) return 0;
+    int sz = 0;
+    EnterCriticalSection(&g_vaLock);
+    for (const VaBlock& b : g_vaPtrs) {
+        if (b.ptr == p) { sz = b.size; break; }
+    }
+    LeaveCriticalSection(&g_vaLock);
+    return sz;
+}
+
+static void freePoolSpillsForPool(uint32_t* pool, int newDepth) {
+    if (g_poolSpillCount == 0 || !g_spillLockInit) return;
+    EnterCriticalSection(&g_spillLock);
+    size_t i = 0;
+    while (i < g_poolSpills.size()) {
+        if (g_poolSpills[i].pool == pool && g_poolSpills[i].depth > newDepth) {
+            void* p = g_poolSpills[i].ptr;
+            g_poolSpills[i] = g_poolSpills.back();
+            g_poolSpills.pop_back();
+            InterlockedDecrement(&g_poolSpillCount);
+            InterlockedIncrement(&g_stats.poolSpillFrees);
+            if (p) VirtualFree(p, 0, MEM_RELEASE);
+        } else {
+            ++i;
+        }
+    }
+    LeaveCriticalSection(&g_spillLock);
+}
+
+static void flushAllPoolSpills() {
+    if (g_poolSpillCount == 0 || !g_spillLockInit) return;
+    EnterCriticalSection(&g_spillLock);
+    for (const PoolSpillEntry& e : g_poolSpills) {
+        if (e.ptr) VirtualFree(e.ptr, 0, MEM_RELEASE);
+        InterlockedIncrement(&g_stats.poolSpillFrees);
+    }
+    g_poolSpills.clear();
+    InterlockedExchange(&g_poolSpillCount, 0);
+    LeaveCriticalSection(&g_spillLock);
+}
+
+static void* __cdecl hook_KeaPoolAlloc(uint32_t* pool, int size, const char* /*name*/, void* /*ctx*/) {
+    if (size <= 0) {
+        if (pool && pool[0] != 0) {
+            return reinterpret_cast<void*>(static_cast<uintptr_t>(pool[0]));
+        }
+        return g_keaDummyZeroBuf;
+    }
+
+    const uint32_t uSize = static_cast<uint32_t>(size);
+    if (pool && pool[0] != 0) {
+        const uint64_t cur  = static_cast<uint64_t>(pool[0]);
+        const uint64_t end  = static_cast<uint64_t>(pool[1]);
+        const uint64_t next = cur + static_cast<uint64_t>(uSize);
+        if (next <= end) {
+            pool[0] = static_cast<uint32_t>(next);
+            return reinterpret_cast<void*>(static_cast<uintptr_t>(cur));
+        }
+    }
+
+    // Spill path: allocate this individual array (e.g. A, Achol, Ainv) via VirtualAlloc
+    void* va = VirtualAlloc(nullptr, static_cast<size_t>(uSize), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!va && g_oomEvictCb) {
+        g_oomEvictCb();
+        va = VirtualAlloc(nullptr, static_cast<size_t>(uSize), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    }
+    if (va) {
+        if (g_spillLockInit) {
+            EnterCriticalSection(&g_spillLock);
+            g_poolSpills.push_back({ pool, pool ? static_cast<int>(pool[2]) : 0, va, static_cast<size_t>(uSize) });
+            InterlockedIncrement(&g_poolSpillCount);
+            LeaveCriticalSection(&g_spillLock);
+        }
+        InterlockedIncrement(&g_stats.poolSpills);
+        updateAtomicMax(&g_stats.poolSpillPeakKB, static_cast<LONG>((uSize + 1023u) >> 10));
+        return va;
+    }
+    return nullptr;
+}
+
+static void __cdecl hook_KeaPoolPop(uint32_t* pool) {
+    if (!pool) return;
+    int depth = static_cast<int>(pool[2]);
+    if (depth > 0) {
+        int newDepth = depth - 1;
+        pool[0] = pool[3 + newDepth];
+        pool[2] = static_cast<uint32_t>(newDepth);
+        if (g_poolSpillCount > 0) {
+            freePoolSpillsForPool(pool, newDepth);
+        }
+    }
+}
+
+static void __stdcall hook_KeaPoolInit(uint32_t* pools, void* memPool, int totalSize, int numThreads) {
+    if (!pools || numThreads <= 0) return;
+    g_activeKeaPoolBase = memPool;
+
+    if (!memPool || totalSize <= 0) {
+        for (int i = 0; i < numThreads; ++i) {
+            pools[i * 6 + 0] = 0;
+            pools[i * 6 + 1] = 0;
+            pools[i * 6 + 2] = 0;
+        }
+        return;
+    }
+
+    int vaSz = lookupVaSize(memPool);
+    if (vaSz > 0 && vaSz < totalSize) {
+        totalSize = vaSz;
+    }
+
+    int perThread = totalSize / numThreads;
+    uintptr_t cur = reinterpret_cast<uintptr_t>(memPool);
+    for (int i = 0; i < numThreads; ++i) {
+        pools[i * 6 + 0] = static_cast<uint32_t>(cur);
+        pools[i * 6 + 1] = static_cast<uint32_t>(cur + static_cast<uintptr_t>(perThread));
+        pools[i * 6 + 2] = 0;
+        cur += static_cast<uintptr_t>(perThread);
+    }
+}
+
+static int __cdecl hook_MdtKeaMemoryRequired(const uint32_t* rowsPerPart, int numParts,
+                                             int maxRows, int maxRowsExcPad,
+                                             int maxBodies, int numThreads) {
+    // At maxRowsExcPad >= 1200, FUN_007D9C60 (~21*N^2) already exceeds 32 MB
+    // (and overflows signed 32-bit int at N >= 10,362). Cap contiguous MeChunk
+    // at 32 MB so giant matrices spill independently via hook_KeaPoolAlloc!
+    if (maxRowsExcPad >= 1200 || numThreads <= 0 || numThreads > 64) {
+        InterlockedIncrement(&g_stats.poolCapHits);
+        return kMaxContiguousKeaPoolBytes;
+    }
+    int orig = g_origMdtKeaMemoryRequired(rowsPerPart, numParts, maxRows, maxRowsExcPad, maxBodies, numThreads);
+    if (orig <= 0 || orig > kMaxContiguousKeaPoolBytes) {
+        InterlockedIncrement(&g_stats.poolCapHits);
+        return kMaxContiguousKeaPoolBytes;
+    }
+    return orig;
 }
 
 static void __cdecl hook_MeChunkTerm(int* chunk) {
@@ -934,6 +1115,11 @@ static void __cdecl hook_MeChunkSetMode(int* chunk, int mode) {
 }
 
 static void* __cdecl hook_MeChunkGetMemory(int* chunk, int size) {
+    // Guard against signed 32-bit overflow from callers
+    if (size <= 0) {
+        size = 4 * 1024 * 1024;
+    }
+
     // If growing a VirtualAlloc-backed chunk, release it via VirtualFree before native resize
     if (g_vaActiveCount > 0 && chunk && chunk[1] < size && chunk[0] != 0) {
         void* oldP = reinterpret_cast<void*>(static_cast<uintptr_t>(static_cast<uint32_t>(chunk[0])));
@@ -945,7 +1131,7 @@ static void* __cdecl hook_MeChunkGetMemory(int* chunk, int size) {
     }
 
     void* mem = g_origMeChunkGetMemory(chunk, size);
-    if (mem || !chunk || size <= 0) {
+    if (mem || !chunk) {
         return mem;
     }
 
@@ -964,12 +1150,25 @@ static void* __cdecl hook_MeChunkGetMemory(int* chunk, int size) {
 
     // Step 2: Fall back to page-aligned VirtualAlloc (bypasses CRT heap fragmentation!)
     void* va = VirtualAlloc(nullptr, static_cast<size_t>(size), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    int actualSz = size;
+    if (!va && g_stats.poolSpillActive && size > (4 * 1024 * 1024)) {
+        // Under severe 2 GB fragmentation, step down pool size so hook_KeaPoolAlloc can spill matrices
+        static const int kFallbacks[] = { 16 * 1024 * 1024, 8 * 1024 * 1024, 4 * 1024 * 1024, 1 * 1024 * 1024 };
+        for (int fb : kFallbacks) {
+            if (fb >= size) continue;
+            va = VirtualAlloc(nullptr, static_cast<size_t>(fb), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (va) {
+                actualSz = fb;
+                break;
+            }
+        }
+    }
     if (va) {
-        recordVaPtr(va);
+        recordVaPtr(va, actualSz);
         chunk[0] = static_cast<int>(reinterpret_cast<uintptr_t>(va));
-        chunk[1] = size;
+        chunk[1] = actualSz;
         chunk[5] = 1;
-        if (chunk[2] < size) chunk[2] = size;
+        if (chunk[2] < actualSz) chunk[2] = actualSz;
         InterlockedIncrement(&g_stats.oomRecoveredVa);
         return va;
     }
@@ -978,6 +1177,14 @@ static void* __cdecl hook_MeChunkGetMemory(int* chunk, int size) {
 }
 
 static void __cdecl hook_MeChunkPutMemory(int* chunk, void* ptr) {
+    if (g_poolSpillCount > 0) {
+        void* p = ptr ? ptr : (chunk ? reinterpret_cast<void*>(static_cast<uintptr_t>(static_cast<uint32_t>(chunk[0]))) : nullptr);
+        if (p == g_activeKeaPoolBase) {
+            flushAllPoolSpills();
+            g_activeKeaPoolBase = nullptr;
+        }
+    }
+
     if (g_vaActiveCount > 0 && chunk && chunk[5] != 0) {
         void* p = ptr ? ptr : reinterpret_cast<void*>(static_cast<uintptr_t>(static_cast<uint32_t>(chunk[0])));
         if (p && hasVaPtr(p)) {
@@ -999,16 +1206,12 @@ static void __cdecl hook_MeChunkPutMemory(int* chunk, void* ptr) {
     g_origMeChunkPutMemory(chunk, ptr);
 }
 
-static void* installMeChunkTrampoline(uintptr_t target, void* detour, uint8_t* trampSlot) {
-    static const uint8_t kSig[5] = { 0x56, 0x8B, 0x74, 0x24, 0x08 }; // PUSH ESI; MOV ESI, [ESP+8]
-    if (memcmp(reinterpret_cast<const void*>(target), kSig, 5) != 0) return nullptr;
-    memcpy(trampSlot, kSig, 5);
-    trampSlot[5] = 0xE9;
-    int32_t backRel = static_cast<int32_t>((target + 5) - (reinterpret_cast<uintptr_t>(trampSlot) + 10));
-    memcpy(trampSlot + 6, &backRel, 4);
-
+static bool patchDirectJump5(uintptr_t target, void* detour, const uint8_t* expectedSig, size_t sigLen) {
+    if (expectedSig && sigLen > 0 && memcmp(reinterpret_cast<const void*>(target), expectedSig, sigLen) != 0) {
+        return false;
+    }
     DWORD oldProt = 0, dummy = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(target), 5, PAGE_EXECUTE_READWRITE, &oldProt)) return nullptr;
+    if (!VirtualProtect(reinterpret_cast<void*>(target), 5, PAGE_EXECUTE_READWRITE, &oldProt)) return false;
     uint8_t jmp[5];
     jmp[0] = 0xE9;
     int32_t fwdRel = static_cast<int32_t>(reinterpret_cast<uintptr_t>(detour) - (target + 5));
@@ -1016,7 +1219,34 @@ static void* installMeChunkTrampoline(uintptr_t target, void* detour, uint8_t* t
     memcpy(reinterpret_cast<void*>(target), jmp, 5);
     VirtualProtect(reinterpret_cast<void*>(target), 5, oldProt, &dummy);
     FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(target), 5);
+    return true;
+}
+
+static void* installTrampolineN(uintptr_t target, void* detour, uint8_t* trampSlot,
+                                const uint8_t* expectedSig, size_t stealBytes) {
+    if (stealBytes < 5 || stealBytes > 10) return nullptr;
+    if (memcmp(reinterpret_cast<const void*>(target), expectedSig, stealBytes) != 0) return nullptr;
+    memcpy(trampSlot, expectedSig, stealBytes);
+    trampSlot[stealBytes] = 0xE9;
+    int32_t backRel = static_cast<int32_t>((target + stealBytes) - (reinterpret_cast<uintptr_t>(trampSlot) + stealBytes + 5));
+    memcpy(trampSlot + stealBytes + 1, &backRel, 4);
+
+    DWORD oldProt = 0, dummy = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(target), stealBytes, PAGE_EXECUTE_READWRITE, &oldProt)) return nullptr;
+    uint8_t jmp[10];
+    jmp[0] = 0xE9;
+    int32_t fwdRel = static_cast<int32_t>(reinterpret_cast<uintptr_t>(detour) - (target + 5));
+    memcpy(jmp + 1, &fwdRel, 4);
+    for (size_t i = 5; i < stealBytes; ++i) jmp[i] = 0x90;
+    memcpy(reinterpret_cast<void*>(target), jmp, stealBytes);
+    VirtualProtect(reinterpret_cast<void*>(target), stealBytes, oldProt, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(target), stealBytes);
     return trampSlot;
+}
+
+static void* installMeChunkTrampoline(uintptr_t target, void* detour, uint8_t* trampSlot) {
+    static const uint8_t kSig[5] = { 0x56, 0x8B, 0x74, 0x24, 0x08 }; // PUSH ESI; MOV ESI, [ESP+8]
+    return installTrampolineN(target, detour, trampSlot, kSig, 5);
 }
 
 static void install() {
@@ -1024,12 +1254,14 @@ static void install() {
         return;
     }
 
-    // Install Karma MeChunk OOM recovery guard (prevents 0x007F26AF NULL-pool crash on heavy scenes)
+    // Install Karma MeChunk OOM recovery guard + Spill-Capable KeaPool
     if (GetEnvironmentVariableA("ENDORPHIN_NO_KARMA_OOM_GUARD", nullptr, 0) == 0) {
         InitializeCriticalSection(&g_vaLock);
         g_vaLockInit = true;
+        InitializeCriticalSection(&g_spillLock);
+        g_spillLockInit = true;
         uint8_t* page = static_cast<uint8_t*>(
-            VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+            VirtualAlloc(nullptr, 128, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
         if (page) {
             void* t0 = installMeChunkTrampoline(kAddrMeChunkTerm,      reinterpret_cast<void*>(&hook_MeChunkTerm),      page + 0);
             void* t1 = installMeChunkTrampoline(kAddrMeChunkSetMode,   reinterpret_cast<void*>(&hook_MeChunkSetMode),   page + 16);
@@ -1040,6 +1272,23 @@ static void install() {
             g_origMeChunkGetMemory = reinterpret_cast<FnMeChunkGetMemory>(t2);
             g_origMeChunkPutMemory = reinterpret_cast<FnMeChunkPutMemory>(t3);
             g_stats.chunkGuardActive = (t0 && t1 && t2 && t3);
+
+            // Install Spill-Capable KeaPool hooks (0x007D9680 / 0x007D9610 / 0x007D9630 / 0x007DA220)
+            static const uint8_t kSigPoolAlloc[5] = { 0x56, 0x8B, 0x74, 0x24, 0x08 };
+            static const uint8_t kSigPoolPop[5]   = { 0x8B, 0x44, 0x24, 0x04, 0x8B };
+            static const uint8_t kSigPoolInit[5]  = { 0x8B, 0x44, 0x24, 0x0C, 0x56 };
+            static const uint8_t kSigMemReq[6]    = { 0x51, 0x53, 0x8B, 0x5C, 0x24, 0x10 };
+            bool pAlloc = patchDirectJump5(kAddrKeaPoolAlloc, reinterpret_cast<void*>(&hook_KeaPoolAlloc), kSigPoolAlloc, 5);
+            bool pPop   = patchDirectJump5(kAddrKeaPoolPop,   reinterpret_cast<void*>(&hook_KeaPoolPop),   kSigPoolPop,   5);
+            bool pInit  = patchDirectJump5(kAddrKeaPoolInit,  reinterpret_cast<void*>(&hook_KeaPoolInit),  kSigPoolInit,  5);
+            void* tReq  = nullptr;
+            if (pAlloc && pPop && pInit) {
+                tReq = installTrampolineN(kAddrMdtKeaMemoryRequired,
+                                          reinterpret_cast<void*>(&hook_MdtKeaMemoryRequired),
+                                          page + 64, kSigMemReq, 6);
+                g_origMdtKeaMemoryRequired = reinterpret_cast<FnMdtKeaMemoryRequired>(tReq);
+            }
+            g_stats.poolSpillActive = (pAlloc && pPop && pInit && tReq != nullptr);
         }
     }
 
@@ -1082,7 +1331,8 @@ static inline void formatDiagSummary(char* buf, size_t cap) {
     snprintf(buf, cap,
              "karmaOptActive=%d avx2=%d poolThreads=%d factorCalls=%ld parFactor=%ld "
              "solveUnitCalls=%ld parSolve=%ld rhsTotal=%ld maxBlocks=%ld maxRhs=%ld zeroFillSkipped=%ld "
-             "oomGuard=%d oomHits=%ld oomHeap=%ld oomVa=%ld oomTrim=%ld",
+             "oomGuard=%d oomHits=%ld oomHeap=%ld oomVa=%ld oomTrim=%ld "
+             "poolSpill=%d capHits=%ld spills=%ld spillFrees=%ld spillPeakKB=%ld",
              g_stats.active ? 1 : 0,
              g_stats.useAvx2 ? 1 : 0,
              g_stats.poolThreads,
@@ -1098,7 +1348,12 @@ static inline void formatDiagSummary(char* buf, size_t cap) {
              g_stats.oomHits,
              g_stats.oomRecoveredHeap,
              g_stats.oomRecoveredVa,
-             g_stats.oomVaTrimmed);
+             g_stats.oomVaTrimmed,
+             g_stats.poolSpillActive ? 1 : 0,
+             g_stats.poolCapHits,
+             g_stats.poolSpills,
+             g_stats.poolSpillFrees,
+             g_stats.poolSpillPeakKB);
 }
 
 } // namespace EndorphinKarmaOpt

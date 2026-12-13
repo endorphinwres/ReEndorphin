@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 #include "mp4_writer.h"
 
 // Implemented in gl_frontend.cpp to drive VkBackend's reusable offscreen high-res render target
@@ -57,6 +58,7 @@ static constexpr uintptr_t kAddrMovieExtCheckPush   = 0x004263B5; // 68 24 EE 92
 
 // Native Endorphin helpers used by AVIMovieExporter::exportMovie (0x00403F30..0x00404130)
 static constexpr uintptr_t kAddrGetWorld            = 0x00594000; // __cdecl void*()
+static constexpr uintptr_t kAddrSimGetFrameCount    = 0x00661A00; // __thiscall int(void* simObj)
 static constexpr uintptr_t kAddrSimGetFps           = 0x00661A30; // __thiscall float(void* simObj)
 static constexpr uintptr_t kAddrSimPrepPlay         = 0x00662120; // __thiscall void(void* simObj)
 static constexpr uintptr_t kAddrExporterPrep        = 0x00553760; // __thiscall void(void* exporter)
@@ -98,11 +100,27 @@ static constexpr int kCtrlIdGroupBox   = 0x7F00;
 static constexpr int kCtrlIdPresetCmb  = 0x7F01;
 static constexpr int kCtrlIdWidthEdit  = 0x7F02;
 static constexpr int kCtrlIdHeightEdit = 0x7F03;
-static constexpr int kCtrlIdHintStatic = 0x7F04;
-static constexpr int kCtrlIdFormatCmb  = 0x7F05;
+static constexpr int kCtrlIdHintStatic   = 0x7F04;
+static constexpr int kCtrlIdFormatCmb    = 0x7F05;
+static constexpr int kCtrlIdSlowMoChk    = 0x7F06;
+static constexpr int kCtrlIdSlowStartEd  = 0x7F07;
+static constexpr int kCtrlIdSlowEndEd    = 0x7F08;
+static constexpr int kCtrlIdSlowSpeedCmb = 0x7F09;
 
 static constexpr int kFmtMp4H264 = 0;
 static constexpr int kFmtAviVfw  = 1;
+
+struct SlowMoPreset {
+    const char* label;
+    double factor;
+};
+static constexpr SlowMoPreset kSlowMoPresets[] = {
+    { "0.5x",  0.50 },
+    { "0.33x", 0.3333333 },
+    { "0.25x", 0.25 },
+    { "0.15x", 0.15 }
+};
+static constexpr int kSlowMoPresetCount = static_cast<int>(sizeof(kSlowMoPresets) / sizeof(kSlowMoPresets[0]));
 
 struct ResPreset {
     const char* label;
@@ -157,12 +175,16 @@ static FnCaptureDIB        g_origCaptureDIB        = nullptr;
 static FnRenderToolOverlay g_origRenderToolOverlay = nullptr;
 static FnRenderViewportHUD g_origRenderViewportHUD = nullptr;
 
-// Session-remembered format & resolution selection
-static int      g_selectedFormat = kFmtMp4H264;
-static int      g_selectedPreset = kPresetViewportIdx;
-static bool     g_useCustomRes   = false;
-static uint32_t g_selectedW      = 1920;
-static uint32_t g_selectedH      = 1080;
+// Session-remembered format, resolution & slow-mo ramp selection
+static int      g_selectedFormat  = kFmtMp4H264;
+static int      g_selectedPreset  = kPresetViewportIdx;
+static bool     g_useCustomRes    = false;
+static uint32_t g_selectedW       = 1920;
+static uint32_t g_selectedH       = 1080;
+static bool     g_slowMoEnabled   = false;
+static int      g_slowMoStart     = 50;
+static int      g_slowMoEnd       = 100;
+static int      g_slowMoSpeedIdx  = 2; // 0.25x default when toggled on
 
 // Active export state (scoped to hook_ExportMovie)
 static bool          g_inMovieExport      = false;
@@ -265,6 +287,23 @@ static void syncControlsForPreset(HWND hDlg, int idx) {
     g_updatingControls = false;
 }
 
+static void syncSlowMoControls(HWND hDlg) {
+    if (!hDlg) return;
+    HWND hFmt = GetDlgItem(hDlg, kCtrlIdFormatCmb);
+    int fmt = hFmt ? static_cast<int>(SendMessageA(hFmt, CB_GETCURSEL, 0, 0)) : kFmtMp4H264;
+    bool isMp4 = (fmt == kFmtMp4H264);
+    HWND hChk = GetDlgItem(hDlg, kCtrlIdSlowMoChk);
+    bool chkOn = (hChk && SendMessageA(hChk, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    if (hChk) EnableWindow(hChk, isMp4 ? TRUE : FALSE);
+    BOOL subEn = (isMp4 && chkOn) ? TRUE : FALSE;
+    HWND hS = GetDlgItem(hDlg, kCtrlIdSlowStartEd);
+    HWND hE = GetDlgItem(hDlg, kCtrlIdSlowEndEd);
+    HWND hSp = GetDlgItem(hDlg, kCtrlIdSlowSpeedCmb);
+    if (hS) EnableWindow(hS, subEn);
+    if (hE) EnableWindow(hE, subEn);
+    if (hSp) EnableWindow(hSp, subEn);
+}
+
 static LRESULT CALLBACK movieResDlgProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     WNDPROC prevProc = g_origDlgProc;
     if (msg == WM_COMMAND) {
@@ -274,6 +313,11 @@ static LRESULT CALLBACK movieResDlgProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
             HWND hFmt = GetDlgItem(hWnd, kCtrlIdFormatCmb);
             int fmt = hFmt ? static_cast<int>(SendMessageA(hFmt, CB_GETCURSEL, 0, 0)) : kFmtMp4H264;
             updateFormatHint(hWnd, fmt);
+            syncSlowMoControls(hWnd);
+            return 0;
+        }
+        if (id == kCtrlIdSlowMoChk && code == BN_CLICKED && !g_updatingControls) {
+            syncSlowMoControls(hWnd);
             return 0;
         }
         if (id == kCtrlIdPresetCmb && code == CBN_SELCHANGE && !g_updatingControls) {
@@ -333,8 +377,8 @@ static void injectMovieResControls(HWND hDlg) {
     HFONT hFont = reinterpret_cast<HFONT>(SendMessageA(hDlg, WM_GETFONT, 0, 0));
     HINSTANCE hInst = reinterpret_cast<HINSTANCE>(GetWindowLongPtrA(hDlg, GWLP_HINSTANCE));
 
-    // Grow dialog height by 68 DLU and shift OK / Cancel down cleanly
-    constexpr int kExtraDlu = 68;
+    // Grow dialog height by 88 DLU and shift OK / Cancel down cleanly
+    constexpr int kExtraDlu = 88;
     RECT delta = dluToPx(hDlg, 0, 0, 0, kExtraDlu);
     int extraPx = delta.bottom;
 
@@ -374,7 +418,7 @@ static void injectMovieResControls(HWND hDlg) {
     // Groupbox sits cleanly below Password (y=257) & Create File From Template (y=257)
     makeCtrl(0, "BUTTON", "Movie Output",
              WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-             7, 260, 306, 64, kCtrlIdGroupBox);
+             7, 260, 306, 84, kCtrlIdGroupBox);
 
     // Row 1: Format selector
     makeCtrl(0, "STATIC", "Format:",
@@ -410,10 +454,52 @@ static void injectMovieResControls(HWND hDlg) {
              WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
              266, 292, 39, 13, kCtrlIdHeightEdit);
 
-    // Row 3: Compact status hint
+    // Row 3: Slow-Motion / Speed-Ramp controls (MP4)
+    HWND hSlowChk = makeCtrl(0, "BUTTON", "Slow-Mo Ramp:",
+                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                             15, 311, 64, 12, kCtrlIdSlowMoChk);
+
+    makeCtrl(0, "STATIC", "Frames:",
+             WS_CHILD | WS_VISIBLE | SS_LEFT,
+             82, 312, 26, 10, -1);
+
+    makeCtrl(WS_EX_CLIENTEDGE, "EDIT", "",
+             WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
+             110, 310, 34, 13, kCtrlIdSlowStartEd);
+
+    makeCtrl(0, "STATIC", "to",
+             WS_CHILD | WS_VISIBLE | SS_CENTER,
+             146, 312, 10, 10, -1);
+
+    makeCtrl(WS_EX_CLIENTEDGE, "EDIT", "",
+             WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
+             158, 310, 34, 13, kCtrlIdSlowEndEd);
+
+    makeCtrl(0, "STATIC", "Speed:",
+             WS_CHILD | WS_VISIBLE | SS_LEFT,
+             198, 312, 24, 10, -1);
+
+    HWND hSlowSpd = makeCtrl(0, "COMBOBOX", "",
+                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+                             224, 310, 46, 90, kCtrlIdSlowSpeedCmb);
+
+    // Row 4: Compact status hint
     makeCtrl(0, "STATIC", "",
              WS_CHILD | WS_VISIBLE | SS_LEFT,
-             15, 310, 292, 10, kCtrlIdHintStatic);
+             15, 329, 292, 10, kCtrlIdHintStatic);
+
+    if (hSlowChk) {
+        SendMessageA(hSlowChk, BM_SETCHECK, g_slowMoEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
+    setEditUint(hDlg, kCtrlIdSlowStartEd, static_cast<uint32_t>(g_slowMoStart >= 0 ? g_slowMoStart : 0));
+    setEditUint(hDlg, kCtrlIdSlowEndEd,   static_cast<uint32_t>(g_slowMoEnd >= 0 ? g_slowMoEnd : 100));
+    if (hSlowSpd) {
+        for (int i = 0; i < kSlowMoPresetCount; ++i) {
+            SendMessageA(hSlowSpd, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kSlowMoPresets[i].label));
+        }
+        int spIdx = (g_slowMoSpeedIdx >= 0 && g_slowMoSpeedIdx < kSlowMoPresetCount) ? g_slowMoSpeedIdx : 2;
+        SendMessageA(hSlowSpd, CB_SETCURSEL, static_cast<WPARAM>(spIdx), 0);
+    }
 
     if (hFmt) {
         SendMessageA(hFmt, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("MP4 (H.264 - Recommended)"));
@@ -444,6 +530,7 @@ static void injectMovieResControls(HWND hDlg) {
         g_updatingControls = false;
         syncControlsForPreset(hDlg, initSel);
     }
+    syncSlowMoControls(hDlg);
 
     g_activeDlg = hDlg;
     g_origDlgProc = reinterpret_cast<WNDPROC>(
@@ -487,6 +574,24 @@ static void __fastcall hook_ExportDlgOnOK(void* dlg, void* /*edx*/) {
                 g_selectedH = sanitizeDimension(rawH, g_dlgMaxDim, false);
                 g_useCustomRes = true;
             }
+        }
+        HWND hSlowChk = (hDlg && IsWindow(hDlg)) ? GetDlgItem(hDlg, kCtrlIdSlowMoChk) : nullptr;
+        HWND hSlowSpd = (hDlg && IsWindow(hDlg)) ? GetDlgItem(hDlg, kCtrlIdSlowSpeedCmb) : nullptr;
+        g_slowMoEnabled = (hSlowChk && SendMessageA(hSlowChk, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        if (hDlg && IsWindow(hDlg)) {
+            char sb[32] = {}, eb[32] = {};
+            if (GetDlgItemTextA(hDlg, kCtrlIdSlowStartEd, sb, static_cast<int>(sizeof(sb))) > 0) {
+                g_slowMoStart = atoi(sb);
+            }
+            if (GetDlgItemTextA(hDlg, kCtrlIdSlowEndEd, eb, static_cast<int>(sizeof(eb))) > 0) {
+                g_slowMoEnd = atoi(eb);
+            }
+            if (g_slowMoStart < 0) g_slowMoStart = 0;
+            if (g_slowMoEnd < g_slowMoStart) g_slowMoEnd = g_slowMoStart;
+        }
+        if (hSlowSpd) {
+            int spIdx = static_cast<int>(SendMessageA(hSlowSpd, CB_GETCURSEL, 0, 0));
+            if (spIdx >= 0 && spIdx < kSlowMoPresetCount) g_slowMoSpeedIdx = spIdx;
         }
     }
     if (g_origOnOK) {
@@ -689,29 +794,76 @@ private:
 };
 
 // ---- Native MP4 (H.264) export loop driving Endorphin's timeline, live viewport preview & progress bar ----
-static void runMp4Export(void* exporter, const char* rawPath, uint32_t targetW, uint32_t targetH) {
-    uint8_t* exp = reinterpret_cast<uint8_t*>(exporter);
-    int   startFrame = *reinterpret_cast<const int*>(exp + 0x16C);
-    int   endFrame   = *reinterpret_cast<const int*>(exp + 0x170);
-    float outFps     = *reinterpret_cast<const float*>(exp + 0x174);
-    void* progress   = *reinterpret_cast<void* const*>(exp + 0x424);
-
+static bool runMp4ExportCore(void* exporter, const char* rawPath,
+                             int startFrame, int endFrame, float outFps, void* progress,
+                             uint32_t targetW, uint32_t targetH, bool allowSlowMo,
+                             bool* outCancelled) {
+    if (outCancelled) *outCancelled = false;
     if (!(outFps > 0.5f && outFps <= 240.0f)) outFps = 30.0f;
     std::string mp4Path = replaceMovieExt(rawPath, ".mp4");
 
     // Match Endorphin's native frame-step calculation (0x00403FA9..0x00403FF5)
     void* world = reinterpret_cast<FnGetPtr0>(kAddrGetWorld)();
+    if (!world) return false;
     void* simObj = reinterpret_cast<uint8_t*>(world) + 0x168;
-    *reinterpret_cast<void**>(exp + 0x420) = simObj;
+    if (exporter) {
+        *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(exporter) + 0x420) = simObj;
+    }
     float simFps = reinterpret_cast<FnSimGetFps>(kAddrSimGetFps)(simObj, nullptr);
     int frameStep = static_cast<int>(floor(static_cast<double>(simFps) / static_cast<double>(outFps) + 0.5));
     if (frameStep < 1) frameStep = 1;
 
-    int totalSteps = (endFrame > startFrame) ? ((endFrame - startFrame + frameStep - 1) / frameStep) : 1;
+    // Build output timeline schedule (supports optional Slow-Motion / Speed-Ramp!)
+    const bool useSlowMo = allowSlowMo && g_slowMoEnabled && (g_slowMoEnd > g_slowMoStart);
+    const double slowFactor = (g_slowMoSpeedIdx >= 0 && g_slowMoSpeedIdx < kSlowMoPresetCount)
+        ? kSlowMoPresets[g_slowMoSpeedIdx].factor : 0.25;
+    const double baseStep = static_cast<double>(frameStep);
+
+    auto evalSpeedAt = [&](double simF) -> double {
+        if (!useSlowMo) return 1.0;
+        double s0 = static_cast<double>(g_slowMoStart);
+        double s1 = static_cast<double>(g_slowMoEnd);
+        if (simF <= s0 || simF >= s1) return 1.0;
+        double span = s1 - s0;
+        double ramp = span * 0.20;
+        if (ramp < 4.0)  ramp = 4.0;
+        if (ramp > 15.0) ramp = 15.0;
+        if (ramp * 2.0 > span) ramp = span * 0.5;
+        double w = 1.0; // 1 = full slow-mo, 0 = normal speed
+        if (simF < s0 + ramp) {
+            double t = (simF - s0) / ramp;
+            w = t * t * (3.0 - 2.0 * t);
+        } else if (simF > s1 - ramp) {
+            double t = (s1 - simF) / ramp;
+            w = t * t * (3.0 - 2.0 * t);
+        }
+        return 1.0 + (slowFactor - 1.0) * w;
+    };
+
+    std::vector<double> schedule;
+    schedule.reserve(static_cast<size_t>((endFrame > startFrame ? (endFrame - startFrame) : 1) * 4));
+    if (!useSlowMo) {
+        for (int f = startFrame; f < endFrame; f += frameStep) {
+            schedule.push_back(static_cast<double>(f));
+        }
+    } else {
+        double cur = static_cast<double>(startFrame);
+        const double endD = static_cast<double>(endFrame);
+        while (cur < endD && schedule.size() < 200000u) {
+            schedule.push_back(cur);
+            double spd = evalSpeedAt(cur);
+            double step = baseStep * spd;
+            if (step < 0.05) step = 0.05;
+            cur += step;
+        }
+    }
+    if (schedule.empty()) schedule.push_back(static_cast<double>(startFrame));
+    int totalSteps = static_cast<int>(schedule.size());
 
     // Show live progress window immediately so user sees instant feedback during encoder init
     ExportProgressWindow progWin;
-    progWin.open(ReEndoMovieBridge::getViewportOwnerWindow(), "MP4", targetW, targetH, totalSteps);
+    progWin.open(ReEndoMovieBridge::getViewportOwnerWindow(),
+                 useSlowMo ? "MP4 (Slow-Mo)" : "MP4", targetW, targetH, totalSteps);
 
     EndorphinMp4::Mp4Writer writer;
     if (!writer.open(mp4Path.c_str(), targetW, targetH, outFps)) {
@@ -722,12 +874,14 @@ static void runMp4Export(void* exporter, const char* rawPath, uint32_t targetW, 
                  "You can switch Format to 'AVI (Legacy VFW)' in Export Options.",
                  mp4Path.c_str(), writer.lastStep(), static_cast<unsigned long>(writer.lastHr()));
         MessageBoxA(nullptr, errMsg, "Export Movie (MP4)", MB_OK | MB_ICONERROR);
-        return;
+        return false;
     }
     progWin.setEncoderMode(writer.usedHardware());
 
     reinterpret_cast<FnVoidThis>(kAddrSimPrepPlay)(simObj, nullptr);
-    reinterpret_cast<FnVoidThis>(kAddrExporterPrep)(exporter, nullptr);
+    if (exporter) {
+        reinterpret_cast<FnVoidThis>(kAddrExporterPrep)(exporter, nullptr);
+    }
 
     auto getTimeline = []() -> void* {
         void* appCtrl = reinterpret_cast<FnGetPtr0>(kAddrGetAppCtrl)();
@@ -737,7 +891,8 @@ static void runMp4Export(void* exporter, const char* rawPath, uint32_t targetW, 
     void* tl = getTimeline();
     if (!tl) {
         writer.finalize();
-        return;
+        progWin.close();
+        return false;
     }
     void** tlVtbl = *reinterpret_cast<void***>(tl);
     auto tlSetFrame = reinterpret_cast<FnTimelineSetFrame>(tlVtbl[0x58 / 4]);
@@ -760,31 +915,103 @@ static void runMp4Export(void* exporter, const char* rawPath, uint32_t targetW, 
     // Enable zero-conversion direct top-down BGRA32 capture (skips BGR24 swizzle + double vertical flip!)
     ReEndoMovieBridge::setDirectBGRA(true);
 
-    int framesDone = 0;
-    int prevActualFrame = -1;
-    for (int targetFrame = startFrame; targetFrame < endFrame && !progWin.cancelled(); targetFrame += frameStep) {
+    const size_t frameBytes = static_cast<size_t>(targetW) * static_cast<size_t>(targetH) * 4u;
+    std::vector<uint8_t> cacheBuf[2];
+    int cacheFrameIdx[2] = { -1, -1 };
+    int cacheNextSlot = 0;
+    std::vector<uint8_t> blendBuf;
+    if (useSlowMo) {
+        cacheBuf[0].resize(frameBytes);
+        cacheBuf[1].resize(frameBytes);
+        blendBuf.resize(frameBytes);
+    }
+
+    int lastTimelineMaxFrame = -1;
+    bool hitTimelineEnd = false;
+
+    auto captureSimFrameToBgra = [&](int simFrame, uint8_t* outBuf) -> bool {
         tl = getTimeline();
-        if (!tl) break;
-        tlSetFrame(tl, nullptr, targetFrame);
+        if (!tl) return false;
+        tlSetFrame(tl, nullptr, simFrame);
         int actualFrame = tlGetFrame(tl, nullptr);
-        if (framesDone > 0 && actualFrame <= prevActualFrame) {
-            // Endorphin's timeline clamped at the last available frame — finish cleanly instead of looping!
-            break;
+        if (lastTimelineMaxFrame >= 0 && simFrame > lastTimelineMaxFrame && actualFrame <= lastTimelineMaxFrame) {
+            hitTimelineEnd = true;
+            return false;
         }
-        prevActualFrame = actualFrame;
+        if (actualFrame > lastTimelineMaxFrame) lastTimelineMaxFrame = actualFrame;
 
         void* vpMgr = fnGetVpMgr();
         void* dib = vpMgr ? fnCapVpFrame(reinterpret_cast<uint8_t*>(vpMgr) + 0x180, nullptr) : nullptr;
 
+        bool ok = false;
         uint32_t bgraW = 0, bgraH = 0;
         const uint8_t* directBgra = ReEndoMovieBridge::getOffscreenBGRA(bgraW, bgraH);
         if (directBgra && bgraW == targetW && bgraH == targetH) {
-            writer.writeFrameFromTopDownBGRA(directBgra, bgraW * 4u);
+            if (outBuf) {
+                memcpy(outBuf, directBgra, frameBytes);
+            } else {
+                writer.writeFrameFromTopDownBGRA(directBgra, bgraW * 4u);
+            }
+            ok = true;
         } else if (dib) {
-            writer.writeFrameFromDib(dib);
+            if (!outBuf) {
+                writer.writeFrameFromDib(dib);
+                ok = true;
+            }
         }
         if (dib && fnExeFree) {
             fnExeFree(dib);
+        }
+        return ok;
+    };
+
+    auto getCachedFrame = [&](int simFrame) -> const uint8_t* {
+        if (cacheFrameIdx[0] == simFrame) return cacheBuf[0].data();
+        if (cacheFrameIdx[1] == simFrame) return cacheBuf[1].data();
+        int slot = cacheNextSlot;
+        cacheNextSlot ^= 1;
+        if (!captureSimFrameToBgra(simFrame, cacheBuf[slot].data())) {
+            cacheFrameIdx[slot] = -1;
+            return nullptr;
+        }
+        cacheFrameIdx[slot] = simFrame;
+        return cacheBuf[slot].data();
+    };
+
+    int framesDone = 0;
+    for (size_t i = 0; i < schedule.size() && !progWin.cancelled(); ++i) {
+        double simPos = schedule[i];
+        if (!useSlowMo) {
+            int targetFrame = static_cast<int>(simPos + 0.5);
+            if (!captureSimFrameToBgra(targetFrame, nullptr)) {
+                if (hitTimelineEnd) break;
+            }
+        } else {
+            int f0 = static_cast<int>(floor(simPos));
+            int f1 = (f0 + 1 < endFrame) ? (f0 + 1) : f0;
+            double frac = simPos - static_cast<double>(f0);
+            const uint8_t* buf0 = getCachedFrame(f0);
+            if (!buf0) {
+                if (hitTimelineEnd) break;
+                continue;
+            }
+            if (frac < 0.02 || f1 == f0) {
+                writer.writeFrameFromTopDownBGRA(buf0, targetW * 4u);
+            } else {
+                const uint8_t* buf1 = getCachedFrame(f1);
+                if (!buf1) {
+                    writer.writeFrameFromTopDownBGRA(buf0, targetW * 4u);
+                } else {
+                    uint32_t w1 = static_cast<uint32_t>(frac * 256.0 + 0.5);
+                    if (w1 > 256u) w1 = 256u;
+                    uint32_t w0 = 256u - w1;
+                    uint8_t* dst = blendBuf.data();
+                    for (size_t b = 0; b < frameBytes; ++b) {
+                        dst[b] = static_cast<uint8_t>((buf0[b] * w0 + buf1[b] * w1 + 128u) >> 8);
+                    }
+                    writer.writeFrameFromTopDownBGRA(dst, targetW * 4u);
+                }
+            }
         }
 
         ++framesDone;
@@ -794,7 +1021,7 @@ static void runMp4Export(void* exporter, const char* rawPath, uint32_t targetW, 
                 alignas(8) uint8_t labelStr[64];
                 memset(labelStr, 0, sizeof(labelStr));
                 fnStrCtor(labelStr, nullptr, "Exporting MP4...");
-                reinterpret_cast<FnProgStep>(pv[0x10 / 4])(progress, nullptr, frameStep, labelStr);
+                reinterpret_cast<FnProgStep>(pv[0x10 / 4])(progress, nullptr, 1, labelStr);
                 fnStrDtor(labelStr, nullptr);
             }
         }
@@ -804,6 +1031,7 @@ static void runMp4Export(void* exporter, const char* rawPath, uint32_t targetW, 
     ReEndoMovieBridge::setDirectBGRA(false);
 
     bool wasCancelled = progWin.cancelled();
+    if (outCancelled) *outCancelled = wasCancelled;
     if (!wasCancelled) {
         progWin.setFinalizing();
         writer.finalize();
@@ -814,6 +1042,16 @@ static void runMp4Export(void* exporter, const char* rawPath, uint32_t targetW, 
         DeleteFileA(mp4Path.c_str());
     }
     progWin.close();
+    return !wasCancelled;
+}
+
+static void runMp4Export(void* exporter, const char* rawPath, uint32_t targetW, uint32_t targetH) {
+    uint8_t* exp = reinterpret_cast<uint8_t*>(exporter);
+    int   startFrame = *reinterpret_cast<const int*>(exp + 0x16C);
+    int   endFrame   = *reinterpret_cast<const int*>(exp + 0x170);
+    float outFps     = *reinterpret_cast<const float*>(exp + 0x174);
+    void* progress   = *reinterpret_cast<void* const*>(exp + 0x424);
+    runMp4ExportCore(exporter, rawPath, startFrame, endFrame, outFps, progress, targetW, targetH, true, nullptr);
 }
 
 static void runAviExportWithPath(void* exporter, const char* rawPath, int w, int h) {
@@ -1155,6 +1393,65 @@ static void install(MatchFn matchBytes, DetourFn writeJumpDetour) {
     }
 
     g_stats.active = (g_stats.dlgHooksActive && g_stats.captureHooksActive);
+}
+
+static int sehGetSimFrameCount() {
+    __try {
+        void* world = reinterpret_cast<FnGetPtr0>(kAddrGetWorld)();
+        if (!world) return 0;
+        void* simObj = reinterpret_cast<uint8_t*>(world) + 0x168;
+        return reinterpret_cast<FnTimelineGetFrame>(kAddrSimGetFrameCount)(simObj, nullptr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static bool exportCurrentSceneToMp4(const char* mp4Path, int startFrame, int endFrame,
+                                    float outFps, uint32_t reqW, uint32_t reqH,
+                                    bool* outCancelled) {
+    if (outCancelled) *outCancelled = false;
+    if (!mp4Path || !mp4Path[0]) return false;
+
+    uint32_t curW = 1280u, curH = 720u, maxDim = 4096u;
+    ReEndoMovieBridge::getViewportSize(curW, curH, maxDim);
+    if (maxDim < 1920u) maxDim = 4096u;
+    if (curW < 64u) curW = 1280u;
+    if (curH < 64u) curH = 720u;
+
+    uint32_t outW = (reqW >= 64u) ? sanitizeDimension(reqW, maxDim, true)  : sanitizeDimension(curW, maxDim, true);
+    uint32_t outH = (reqH >= 64u) ? sanitizeDimension(reqH, maxDim, false) : sanitizeDimension(curH, maxDim, false);
+
+    if (endFrame <= startFrame) {
+        int totalF = sehGetSimFrameCount();
+        if (totalF <= 1) totalF = 120;
+        startFrame = 0;
+        endFrame = totalF;
+    }
+
+    MovieCleanViewportState cleanVp;
+    memset(&cleanVp, 0, sizeof(cleanVp));
+
+    g_realVpW = static_cast<int>(curW);
+    g_realVpH = static_cast<int>(curH);
+    g_targetW = outW;
+    g_targetH = outH;
+    g_inMovieExport = true;
+    g_stats.lastExportW = outW;
+    g_stats.lastExportH = outH;
+
+    bool ok = false;
+    beginCleanViewportForExport(&cleanVp);
+    __try {
+        ok = runMp4ExportCore(nullptr, mp4Path, startFrame, endFrame, outFps, nullptr,
+                              outW, outH, false, outCancelled);
+    } __finally {
+        g_inMovieExport = false;
+        g_targetW = 0;
+        g_targetH = 0;
+        ReEndoMovieBridge::endCapture();
+        endCleanViewportForExport(&cleanVp);
+    }
+    return ok;
 }
 
 static inline void formatDiagSummary(char* buf, size_t cap) {

@@ -195,12 +195,106 @@ static inline void composeViewMatrix(const Vec3& pos, const Quat& rotIn, float o
     outV[15] = 1.0f;
 }
 
+// Build a camera-to-world quaternion looking from `eye` toward `target` (OpenGL -Z forward, +Y up)
+static inline Quat composeLookAtQuat(const Vec3& eye, const Vec3& target) {
+    Vec3 f = target - eye;
+    float fLen = sqrtf(f.x * f.x + f.y * f.y + f.z * f.z);
+    if (fLen < 1e-5f) return { 1, 0, 0, 0 };
+    f = f * (1.0f / fLen);
+
+    Vec3 z = { -f.x, -f.y, -f.z };
+    Vec3 worldUp = (fabsf(f.y) > 0.99f) ? Vec3{ 0.0f, 0.0f, 1.0f } : Vec3{ 0.0f, 1.0f, 0.0f };
+    Vec3 x = {
+        worldUp.y * z.z - worldUp.z * z.y,
+        worldUp.z * z.x - worldUp.x * z.z,
+        worldUp.x * z.y - worldUp.y * z.x
+    };
+    float xLen = sqrtf(x.x * x.x + x.y * x.y + x.z * x.z);
+    if (xLen < 1e-5f) x = { 1, 0, 0 };
+    else x = x * (1.0f / xLen);
+
+    Vec3 y = {
+        z.y * x.z - z.z * x.y,
+        z.z * x.x - z.x * x.z,
+        z.x * x.y - z.y * x.x
+    };
+
+    float V[16] = {
+        x.x, y.x, z.x, 0.0f,
+        x.y, y.y, z.y, 0.0f,
+        x.z, y.z, z.z, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f
+    };
+    Vec3 dummyPos;
+    Quat q;
+    decomposeViewMatrix(V, dummyPos, q);
+    return q.normalized();
+}
+
+struct CameraShakeKey {
+    int   frame     = 0;
+    float intensity = 0.22f; // world meters (0.09=Light, 0.22=Medium, 0.45=Heavy)
+    int   duration  = 22;    // frames
+};
+
 class CameraKeyframeTrack {
 public:
-    void clear() { m_keys.clear(); }
+    void clear() { m_keys.clear(); m_shakes.clear(); }
+    void clearShakes() { m_shakes.clear(); }
     bool empty() const { return m_keys.empty(); }
     size_t size() const { return m_keys.size(); }
     const std::vector<CameraKeyframe>& keys() const { return m_keys; }
+    const std::vector<CameraShakeKey>& shakes() const { return m_shakes; }
+
+    void setShake(const CameraShakeKey& sk) {
+        CameraShakeKey k = sk;
+        if (k.intensity < 0.01f) k.intensity = 0.01f;
+        if (k.intensity > 3.0f)  k.intensity = 3.0f;
+        if (k.duration < 2)      k.duration  = 2;
+        if (k.duration > 300)    k.duration  = 300;
+        for (auto& ex : m_shakes) {
+            if (ex.frame == k.frame) { ex = k; return; }
+        }
+        m_shakes.push_back(k);
+        std::sort(m_shakes.begin(), m_shakes.end(), [](const CameraShakeKey& a, const CameraShakeKey& b) {
+            return a.frame < b.frame;
+        });
+    }
+
+    bool deleteShake(int frame) {
+        for (auto it = m_shakes.begin(); it != m_shakes.end(); ++it) {
+            if (it->frame == frame) { m_shakes.erase(it); return true; }
+        }
+        return false;
+    }
+
+    bool evaluateShake(float frame, Vec3& outLocalPos, Vec3& outLocalRotRad) const {
+        outLocalPos = { 0.0f, 0.0f, 0.0f };
+        outLocalRotRad = { 0.0f, 0.0f, 0.0f };
+        bool active = false;
+        for (const auto& k : m_shakes) {
+            float df = frame - static_cast<float>(k.frame);
+            if (df < 0.0f || df >= static_cast<float>(k.duration)) continue;
+            active = true;
+            float t = df / static_cast<float>(k.duration);
+            float env = (1.0f - t) * (1.0f - t) * expf(-2.1f * t);
+            float seed = static_cast<float>(k.frame) * 1.37f;
+            float p = df * 1.85f + seed;
+            float nx = sinf(p * 1.13f) * 0.65f + sinf(p * 2.71f + 1.3f) * 0.35f;
+            float ny = cosf(p * 1.41f + 0.7f) * 0.65f + sinf(p * 3.17f + 2.1f) * 0.35f;
+            float nz = sinf(p * 0.89f + 2.4f) * 0.50f;
+            float nr = sinf(p * 1.63f + 0.4f) * 0.70f + cosf(p * 2.93f) * 0.30f;
+
+            float amp = k.intensity * env;
+            outLocalPos.x += nx * amp;
+            outLocalPos.y += ny * amp * 1.15f;
+            outLocalPos.z += nz * amp * 0.35f;
+            outLocalRotRad.x += ny * amp * 0.08f;
+            outLocalRotRad.y += nx * amp * 0.06f;
+            outLocalRotRad.z += nr * amp * 0.14f;
+        }
+        return active;
+    }
 
     void setKeyframe(const CameraKeyframe& kf) {
         CameraKeyframe k = kf;
@@ -386,6 +480,9 @@ public:
                     k.rot.w, k.rot.x, k.rot.y, k.rot.z,
                     k.fovYDeg, static_cast<int>(k.mode));
         }
+        for (const auto& sk : m_shakes) {
+            fprintf(fp, "SHAKE %d %.4f %d\n", sk.frame, sk.intensity, sk.duration);
+        }
         fclose(fp);
         return true;
     }
@@ -397,6 +494,13 @@ public:
         char line[512];
         while (fgets(line, sizeof(line), fp)) {
             if (line[0] == '#' || line[0] == '\r' || line[0] == '\n') continue;
+            if (strncmp(line, "SHAKE ", 6) == 0) {
+                CameraShakeKey sk;
+                if (sscanf_s(line + 6, "%d %f %d", &sk.frame, &sk.intensity, &sk.duration) == 3) {
+                    setShake(sk);
+                }
+                continue;
+            }
             CameraKeyframe k;
             int mInt = 0;
             if (sscanf_s(line, "%d %f %f %f %f %f %f %f %f %d",
@@ -410,11 +514,12 @@ public:
             }
         }
         fclose(fp);
-        return !m_keys.empty();
+        return !m_keys.empty() || !m_shakes.empty();
     }
 
 private:
     std::vector<CameraKeyframe> m_keys;
+    std::vector<CameraShakeKey> m_shakes;
 };
 
 #ifndef REENDO_CAM_KEYS_CORE_ONLY
@@ -455,20 +560,29 @@ static constexpr UINT kCmdCamSetKey        = 0x8F51;
 static constexpr UINT kCmdCamTogglePlay    = 0x8F52;
 static constexpr UINT kCmdCamToggleFreeCam = 0x8F53;
 static constexpr UINT kCmdToggleSsao       = 0x8F54;
+static constexpr UINT kCmdCamDropShake     = 0x8F56;
+static constexpr UINT kCmdCamToggleTrack   = 0x8F57;
+static constexpr UINT kCmdBatchRenderQueue = 0x8F5B;
 static constexpr UINT kCmdSaveViewport     = 0x812E; // View -> Save Viewport...
 
 // Floating panel child control IDs
-static constexpr int kCtlListKeys   = 101;
-static constexpr int kCtlBtnSet     = 102;
-static constexpr int kCtlBtnDel     = 103;
-static constexpr int kCtlBtnClear   = 104;
-static constexpr int kCtlBtnToggle  = 105;
-static constexpr int kCtlComboMode  = 106;
-static constexpr int kCtlBtnSave    = 107;
-static constexpr int kCtlBtnLoad    = 108;
-static constexpr int kCtlLblStatus  = 109;
+static constexpr int kCtlListKeys    = 101;
+static constexpr int kCtlBtnSet      = 102;
+static constexpr int kCtlBtnDel      = 103;
+static constexpr int kCtlBtnClear    = 104;
+static constexpr int kCtlBtnToggle   = 105;
+static constexpr int kCtlComboMode   = 106;
+static constexpr int kCtlBtnSave     = 107;
+static constexpr int kCtlBtnLoad     = 108;
+static constexpr int kCtlLblStatus   = 109;
 static constexpr int kCtlBtnResetFov = 110;
 static constexpr int kCtlBtnFreeCam  = 111;
+static constexpr int kCtlBtnAddShake = 112;
+static constexpr int kCtlComboShake  = 113;
+static constexpr int kCtlBtnTrack    = 114;
+static constexpr int kCtlComboTrack  = 115;
+static constexpr int kCtlBtnDelShake = 116;
+static constexpr int kItemDataShakeBit = 0x40000000;
 static constexpr UINT_PTR kTimerId        = 1;
 static constexpr UINT_PTR kFreeCamTimerId = 2;
 
@@ -522,10 +636,128 @@ static void resetFreeCamMotionState() {
     QueryPerformanceCounter(&g_freeCamLastQpc);
 }
 
-// Forward declarations for Free Cam / keyframe actions
+// Forward declarations for Free Cam / keyframe / shake / tracking actions
 static void actionSetKeyframeAtCurrentFrame();
 static void actionTogglePlayback();
 static void actionToggleFreeCam();
+static void actionDropImpactShake();
+static void actionToggleSmoothTracking();
+
+// Impact Shake preset (0=Light, 1=Medium, 2=Heavy) & Smooth Camera Tracking state
+static int         g_shakePresetIdx    = 1; // Medium default
+static bool        g_trackActive       = false;
+static void*       g_trackTargetNode   = nullptr;
+static std::string g_trackTargetName;
+static int         g_trackSmoothIdx    = 1; // 0=Tight, 1=Smooth, 2=Cinematic
+static bool        g_trackHasSmoothPos = false;
+static Vec3        g_trackSmoothedPos  = { 0, 0, 0 };
+static int         g_trackLastFrame    = -999999;
+
+static constexpr uintptr_t kPtrCamFrameTime    = 0x00B40640;
+static constexpr uintptr_t kAddrCamGetSelList  = 0x00469170;
+static constexpr uintptr_t kAddrCamIsSelEmpty  = 0x004AEC60;
+static constexpr uintptr_t kAddrCamRtDynCast   = 0x006A6E9E;
+static constexpr uintptr_t kRttiCamPropSrc     = 0x00A2E2D8;
+static constexpr uintptr_t kRttiCamObjNode     = 0x00A2E2BC;
+static constexpr uintptr_t kRttiCamCharData    = 0x00A2FB54;
+static constexpr uintptr_t kVtblCamMetaBody    = 0x00962F64;
+
+typedef const float* (__fastcall *FnCamGetWorldTM)(void* spatial, void* edx, uint32_t frameArg);
+typedef const uint8_t* (__fastcall *FnCamSelList)(void* vmcs, void* edx);
+typedef uint8_t (__fastcall *FnCamIsSelEmpty)(void* selMgr, void* edx);
+typedef void* (__cdecl *FnCamDynCast)(void* p, int vfDelta, void* src, void* dst, int isRef);
+typedef const void* (__fastcall *FnCamGetNameStr)(void* obj, void* edx);
+typedef const char* (__fastcall *FnCamMsvc8CStr)(const void* s, void* edx);
+
+static void* sehFindDynamicMetaBodyInSubtree(void* node, int depth) {
+    if (!node || depth > 12) return nullptr;
+    __try {
+        if (*reinterpret_cast<const uintptr_t*>(node) == kVtblCamMetaBody) {
+            return node;
+        }
+        uint8_t* p = reinterpret_cast<uint8_t*>(node);
+        void* const* cBeg = *reinterpret_cast<void* const* const*>(p + 0x80);
+        void* const* cEnd = *reinterpret_cast<void* const* const*>(p + 0x84);
+        if (cBeg && cEnd && cEnd > cBeg) {
+            size_t n = static_cast<size_t>(cEnd - cBeg);
+            if (n > 256) n = 256;
+            for (size_t i = 0; i < n; ++i) {
+                void* found = sehFindDynamicMetaBodyInSubtree(cBeg[i], depth + 1);
+                if (found) return found;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return nullptr;
+}
+
+static bool sehGetSelectedTrackTarget(void*& outNode, char* outName, size_t nameCap) {
+    outNode = nullptr;
+    if (outName && nameCap > 0) outName[0] = '\0';
+    __try {
+        void* vmcs = *reinterpret_cast<void* const*>(kPtrVmcsSingleton);
+        if (!vmcs) return false;
+        void* selMgr = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(vmcs) + 0x2C);
+        if (!selMgr || reinterpret_cast<FnCamIsSelEmpty>(kAddrCamIsSelEmpty)(selMgr, nullptr) != 0) return false;
+
+        const uint8_t* vec = reinterpret_cast<FnCamSelList>(kAddrCamGetSelList)(vmcs, nullptr);
+        if (!vec) return false;
+        void* const* sBegin = *reinterpret_cast<void* const* const*>(vec + 4);
+        void* const* sEnd   = *reinterpret_cast<void* const* const*>(vec + 8);
+        if (!sBegin || sEnd <= sBegin) return false;
+
+        auto dynCast = reinterpret_cast<FnCamDynCast>(kAddrCamRtDynCast);
+        void* item = *sBegin;
+        if (!item) return false;
+
+        void* charNode = dynCast(item, 0, reinterpret_cast<void*>(kRttiCamPropSrc),
+                                 reinterpret_cast<void*>(kRttiCamCharData), 0);
+        void* target = nullptr;
+        if (charNode) {
+            target = sehFindDynamicMetaBodyInSubtree(charNode, 0);
+            if (!target) target = charNode;
+        } else {
+            target = dynCast(item, 0, reinterpret_cast<void*>(kRttiCamPropSrc),
+                             reinterpret_cast<void*>(kRttiCamObjNode), 0);
+        }
+        if (!target) return false;
+
+        outNode = target;
+        void* nameOwner = charNode ? charNode : target;
+        void** vtbl = *reinterpret_cast<void***>(nameOwner);
+        auto fnCStr = *reinterpret_cast<FnCamMsvc8CStr const*>(0x00924FF0);
+        if (vtbl && vtbl[0x24 / 4] && fnCStr) {
+            const void* ns = reinterpret_cast<FnCamGetNameStr>(vtbl[0x24 / 4])(nameOwner, nullptr);
+            const char* c = ns ? fnCStr(ns, nullptr) : nullptr;
+            if (c && c[0] && outName && nameCap > 0) {
+                strncpy_s(outName, nameCap, c, _TRUNCATE);
+            }
+        }
+        if (outName && nameCap > 0 && outName[0] == '\0') {
+            strncpy_s(outName, nameCap, "Target", _TRUNCATE);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool sehReadNodeWorldPos(void* objNode, Vec3& outPos) {
+    if (!objNode) return false;
+    __try {
+        uint8_t* base = reinterpret_cast<uint8_t*>(objNode);
+        void* spatial = base + 4;
+        void** spVtbl = *reinterpret_cast<void***>(spatial);
+        if (!spVtbl || !spVtbl[2]) return false;
+        uint32_t frameArg = *reinterpret_cast<const uint32_t*>(kPtrCamFrameTime);
+        const float* tm = reinterpret_cast<FnCamGetWorldTM>(spVtbl[2])(spatial, nullptr, frameArg);
+        if (!tm) return false;
+        outPos = { tm[12], tm[13], tm[14] };
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
 
 // ---- Endorphin timeline frame reader & seeker ----
 static int sehGetCurrentFrame() {
@@ -1011,21 +1243,62 @@ static void attachViewportHwnd(HWND vpHwnd) {
 }
 
 static inline bool evaluateCameraOverride(float outViewMat[16], float& outFovYDeg) {
-    if (!g_playbackEnabled) return false;
     int curFrame = sehGetCurrentFrame();
 
     AcquireSRWLockShared(&g_camLock);
-    if (g_track.empty()) {
+    bool usePath  = g_playbackEnabled && !g_track.empty();
+    bool useTrack = g_trackActive && (g_trackTargetNode != nullptr);
+    Vec3 shakePos, shakeRot;
+    bool useShake = g_track.evaluateShake(static_cast<float>(curFrame), shakePos, shakeRot);
+
+    if (!usePath && !useTrack && !useShake) {
         ReleaseSRWLockShared(&g_camLock);
         return false;
     }
+
     Vec3 pos;
     Quat rot;
-    float fovY = 45.0f;
-    bool ok = g_track.evaluate(static_cast<float>(curFrame), pos, rot, fovY);
+    float fovY = g_manualFovActive ? g_manualFovYDeg : g_liveFovYDeg;
+    bool haveBase = false;
+    if (usePath) {
+        haveBase = g_track.evaluate(static_cast<float>(curFrame), pos, rot, fovY);
+    } else if (g_hasLiveCam) {
+        decomposeViewMatrix(g_liveView, pos, rot);
+        haveBase = true;
+    }
+    void* trackNode = g_trackTargetNode;
+    int smoothIdx = g_trackSmoothIdx;
     ReleaseSRWLockShared(&g_camLock);
 
-    if (!ok) return false;
+    if (!haveBase) return false;
+
+    if (useTrack && trackNode) {
+        Vec3 rawTarget;
+        if (sehReadNodeWorldPos(trackNode, rawTarget)) {
+            if (!g_trackHasSmoothPos || abs(curFrame - g_trackLastFrame) > 5) {
+                g_trackSmoothedPos = rawTarget;
+                g_trackHasSmoothPos = true;
+            } else if (curFrame != g_trackLastFrame) {
+                static constexpr float kSmoothAlphas[3] = { 0.40f, 0.18f, 0.08f };
+                float a = kSmoothAlphas[(smoothIdx >= 0 && smoothIdx <= 2) ? smoothIdx : 1];
+                g_trackSmoothedPos = g_trackSmoothedPos + (rawTarget - g_trackSmoothedPos) * a;
+            }
+            g_trackLastFrame = curFrame;
+            rot = composeLookAtQuat(pos, g_trackSmoothedPos);
+        }
+    }
+
+    if (useShake) {
+        float tmpV[16];
+        composeViewMatrix({ 0, 0, 0 }, rot, tmpV);
+        pos.x += tmpV[0] * shakePos.x + tmpV[1] * shakePos.y + tmpV[2] * shakePos.z;
+        pos.y += tmpV[4] * shakePos.x + tmpV[5] * shakePos.y + tmpV[6] * shakePos.z;
+        pos.z += tmpV[8] * shakePos.x + tmpV[9] * shakePos.y + tmpV[10] * shakePos.z;
+
+        Quat qShake = Quat::expVec({ shakeRot.x * 0.5f, shakeRot.y * 0.5f, shakeRot.z * 0.5f });
+        rot = Quat::mul(rot, qShake).normalized();
+    }
+
     composeViewMatrix(pos, rot, outViewMat);
     outFovYDeg = fovY;
     InterlockedIncrement(&g_stats.framesOverridden);
@@ -1048,6 +1321,10 @@ static void onSceneLoadedOrNew(const std::string& scenePath) {
     g_track.clear();
     g_playbackEnabled = false;
     g_manualFovActive = false;
+    g_trackActive = false;
+    g_trackTargetNode = nullptr;
+    g_trackTargetName.clear();
+    g_trackHasSmoothPos = false;
     if (!scenePath.empty()) {
         std::string sc = makeSidecarPath(scenePath);
         if (GetFileAttributesA(sc.c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -1248,6 +1525,58 @@ static void actionToggleFreeCam() {
     forceViewportRepaint();
 }
 
+static void actionDropImpactShake() {
+    int curFrame = sehGetCurrentFrame();
+    static constexpr float kShakeAmps[3] = { 0.09f, 0.22f, 0.45f };
+    static constexpr int   kShakeDurs[3] = { 16,    22,    30    };
+    int pi = (g_shakePresetIdx >= 0 && g_shakePresetIdx <= 2) ? g_shakePresetIdx : 1;
+
+    CameraShakeKey sk;
+    sk.frame     = curFrame;
+    sk.intensity = kShakeAmps[pi];
+    sk.duration  = kShakeDurs[pi];
+
+    AcquireSRWLockExclusive(&g_camLock);
+    g_track.setShake(sk);
+    ReleaseSRWLockExclusive(&g_camLock);
+
+    refreshPanelUi();
+    forceViewportRepaint();
+}
+
+static void actionToggleSmoothTracking() {
+    if (g_trackActive) {
+        AcquireSRWLockExclusive(&g_camLock);
+        g_trackActive = false;
+        g_trackTargetNode = nullptr;
+        g_trackTargetName.clear();
+        g_trackHasSmoothPos = false;
+        ReleaseSRWLockExclusive(&g_camLock);
+        refreshPanelUi();
+        forceViewportRepaint();
+        return;
+    }
+
+    void* node = nullptr;
+    char nameBuf[128] = {};
+    if (!sehGetSelectedTrackTarget(node, nameBuf, sizeof(nameBuf)) || !node) {
+        MessageBoxA(g_panelHwnd ? g_panelHwnd : g_mainHwnd,
+                    "Select a character or body part first, then click Track Selected.",
+                    "Smooth Camera Tracking", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    AcquireSRWLockExclusive(&g_camLock);
+    g_trackTargetNode = node;
+    g_trackTargetName = nameBuf;
+    g_trackActive = true;
+    g_trackHasSmoothPos = false;
+    ReleaseSRWLockExclusive(&g_camLock);
+
+    refreshPanelUi();
+    forceViewportRepaint();
+}
+
 static void actionSaveKeysDialog(HWND owner) {
     HMODULE hComDlg = LoadLibraryA("comdlg32.dll");
     auto fn = hComDlg ? reinterpret_cast<FnGetFileNameA>(GetProcAddress(hComDlg, "GetSaveFileNameA")) : nullptr;
@@ -1312,7 +1641,7 @@ static HBRUSH g_brRowBg     = nullptr;
 static HBRUSH g_brSectionBg = nullptr;
 
 static constexpr int kPanelW      = 328;
-static constexpr int kPanelH      = 386;
+static constexpr int kPanelH      = 468;
 static constexpr int kHeaderH     = 22;
 static constexpr int kCloseBtnW   = 22;
 
@@ -1375,9 +1704,10 @@ static void refreshPanelUi() {
     HWND hFreeCam = GetDlgItem(g_panelHwnd, kCtlBtnFreeCam);
 
     AcquireSRWLockShared(&g_camLock);
-    auto keysCopy = g_track.keys();
-    bool playOn   = g_playbackEnabled;
-    float curFov  = g_manualFovActive ? g_manualFovYDeg : g_liveFovYDeg;
+    auto keysCopy   = g_track.keys();
+    auto shakesCopy = g_track.shakes();
+    bool playOn     = g_playbackEnabled;
+    float curFov    = g_manualFovActive ? g_manualFovYDeg : g_liveFovYDeg;
     ReleaseSRWLockShared(&g_camLock);
 
     if (hStatus) {
@@ -1400,6 +1730,25 @@ static void refreshPanelUi() {
         SetWindowTextA(hFreeCam, g_freeCamEnabled ? "Free Cam: ON  (Shift+F)" : "Free Cam: OFF (Shift+F)");
         InvalidateRect(hFreeCam, nullptr, TRUE);
     }
+    HWND hTrackBtn = GetDlgItem(g_panelHwnd, kCtlBtnTrack);
+    if (hTrackBtn) {
+        char tbuf[96];
+        if (g_trackActive && !g_trackTargetName.empty()) {
+            snprintf(tbuf, sizeof(tbuf), "Track: %.14s (ON)", g_trackTargetName.c_str());
+        } else {
+            snprintf(tbuf, sizeof(tbuf), "Track Selected: OFF");
+        }
+        SetWindowTextA(hTrackBtn, tbuf);
+        InvalidateRect(hTrackBtn, nullptr, TRUE);
+    }
+    HWND hShakeBtn = GetDlgItem(g_panelHwnd, kCtlBtnAddShake);
+    if (hShakeBtn) {
+        char sbuf[64];
+        if (!shakesCopy.empty()) snprintf(sbuf, sizeof(sbuf), "+ Shake (%zu)", shakesCopy.size());
+        else                     snprintf(sbuf, sizeof(sbuf), "+ Shake");
+        SetWindowTextA(hShakeBtn, sbuf);
+        InvalidateRect(hShakeBtn, nullptr, TRUE);
+    }
     if (hList) {
         int prevSel = static_cast<int>(SendMessageA(hList, LB_GETCURSEL, 0, 0));
         SendMessageA(hList, LB_RESETCONTENT, 0, 0);
@@ -1410,7 +1759,15 @@ static void refreshPanelUi() {
             int idx = static_cast<int>(SendMessageA(hList, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(row)));
             SendMessageA(hList, LB_SETITEMDATA, idx, static_cast<LPARAM>(k.frame));
         }
-        if (prevSel >= 0 && prevSel < static_cast<int>(keysCopy.size())) {
+        for (const auto& s : shakesCopy) {
+            char row[160];
+            snprintf(row, sizeof(row), "F%04d  [SHAKE]|Int %.2f  Dur %df",
+                     s.frame, s.intensity, s.duration);
+            int idx = static_cast<int>(SendMessageA(hList, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(row)));
+            SendMessageA(hList, LB_SETITEMDATA, idx, static_cast<LPARAM>(kItemDataShakeBit | (s.frame & 0x3FFFFFFF)));
+        }
+        int totalRows = static_cast<int>(keysCopy.size() + shakesCopy.size());
+        if (prevSel >= 0 && prevSel < totalRows) {
             SendMessageA(hList, LB_SETCURSEL, prevSel, 0);
         }
         InvalidateRect(hList, nullptr, TRUE);
@@ -1459,6 +1816,33 @@ static LRESULT CALLBACK camKeysPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             mk("BUTTON", "Load...",                 BS_OWNERDRAW, 112, 321, 102, 21, kCtlBtnLoad);
             mk("BUTTON", "Clear",                   BS_OWNERDRAW, 218, 321, 104, 21, kCtlBtnClear);
 
+            // Impact Shake & Smooth Tracking under section header (y=347..367)
+            mk("BUTTON", "+ Shake",                 BS_OWNERDRAW, 6,   372, 80,  22, kCtlBtnAddShake);
+            mk("BUTTON", "- Del Shake",             BS_OWNERDRAW, 90,  372, 70,  22, kCtlBtnDelShake);
+            HWND hShakeCmb = mk("COMBOBOX", "",
+                                CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL,
+                                166, 372, 156, 86, kCtlComboShake);
+            if (hShakeCmb) {
+                SendMessageA(hShakeCmb, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), 16);
+                SendMessageA(hShakeCmb, CB_SETITEMHEIGHT, 0, 18);
+                SendMessageA(hShakeCmb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Shake: Light"));
+                SendMessageA(hShakeCmb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Shake: Medium"));
+                SendMessageA(hShakeCmb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Shake: Heavy"));
+                SendMessageA(hShakeCmb, CB_SETCURSEL, static_cast<WPARAM>(g_shakePresetIdx), 0);
+            }
+            mk("BUTTON", "Track Selected: OFF",     BS_OWNERDRAW, 6,   398, 154, 22, kCtlBtnTrack);
+            HWND hTrackCmb = mk("COMBOBOX", "",
+                                CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL,
+                                166, 398, 156, 86, kCtlComboTrack);
+            if (hTrackCmb) {
+                SendMessageA(hTrackCmb, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), 16);
+                SendMessageA(hTrackCmb, CB_SETITEMHEIGHT, 0, 18);
+                SendMessageA(hTrackCmb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Follow: Tight"));
+                SendMessageA(hTrackCmb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Follow: Smooth"));
+                SendMessageA(hTrackCmb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Follow: Cinematic"));
+                SendMessageA(hTrackCmb, CB_SETCURSEL, static_cast<WPARAM>(g_trackSmoothIdx), 0);
+            }
+
             SetTimer(hwnd, kTimerId, 120, nullptr);
             return 0;
         }
@@ -1500,6 +1884,7 @@ static LRESULT CALLBACK camKeysPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             drawSectionHeader(hdc, 1, 22,  w - 2, 20, "Camera Status");
             drawSectionHeader(hdc, 1, 64,  w - 2, 20, "Keyframes");
             drawSectionHeader(hdc, 1, 218, w - 2, 20, "Controls");
+            drawSectionHeader(hdc, 1, 347, w - 2, 20, "Impact Shake & Tracking");
 
             // Footer bar matching Property Editor's "endorphin 2.7" info strip
             RECT footRc = { 1, h - 36, w - 1, h - 1 };
@@ -1589,6 +1974,8 @@ static LRESULT CALLBACK camKeysPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     ReleaseSRWLockShared(&g_camLock);
                 } else if (dis->CtlID == kCtlBtnFreeCam) {
                     activeBtn = g_freeCamEnabled;
+                } else if (dis->CtlID == kCtlBtnTrack) {
+                    activeBtn = g_trackActive;
                 }
                 COLORREF bg = pressed ? kColBtnPress : (activeBtn ? kColAccentBg : kColBtnBg);
                 HBRUSH br = CreateSolidBrush(bg);
@@ -1648,7 +2035,8 @@ static LRESULT CALLBACK camKeysPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 return TRUE;
             }
 
-            if (dis->CtlID == kCtlComboMode && dis->itemID != static_cast<UINT>(-1)) {
+            if ((dis->CtlID == kCtlComboMode || dis->CtlID == kCtlComboShake || dis->CtlID == kCtlComboTrack) &&
+                dis->itemID != static_cast<UINT>(-1)) {
                 bool sel = (dis->itemState & ODS_SELECTED) != 0;
                 COLORREF bg = sel ? kColAccentBg : kColBtnBg;
                 HBRUSH br = CreateSolidBrush(bg);
@@ -1704,12 +2092,46 @@ static LRESULT CALLBACK camKeysPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             if (id == kCtlBtnDel) {
                 HWND hList = GetDlgItem(hwnd, kCtlListKeys);
                 int sel = hList ? static_cast<int>(SendMessageA(hList, LB_GETCURSEL, 0, 0)) : LB_ERR;
-                int targetFrame = (sel != LB_ERR)
-                    ? static_cast<int>(SendMessageA(hList, LB_GETITEMDATA, sel, 0))
-                    : sehGetCurrentFrame();
+                if (sel != LB_ERR) {
+                    int itemData = static_cast<int>(SendMessageA(hList, LB_GETITEMDATA, sel, 0));
+                    bool isShake = (itemData & kItemDataShakeBit) != 0;
+                    int targetFrame = itemData & ~kItemDataShakeBit;
+                    AcquireSRWLockExclusive(&g_camLock);
+                    if (isShake) {
+                        g_track.deleteShake(targetFrame);
+                    } else {
+                        g_track.deleteKeyframe(targetFrame);
+                        if (g_track.empty()) g_playbackEnabled = false;
+                    }
+                    ReleaseSRWLockExclusive(&g_camLock);
+                } else {
+                    int curF = sehGetCurrentFrame();
+                    AcquireSRWLockExclusive(&g_camLock);
+                    g_track.deleteKeyframe(curF);
+                    if (g_track.empty()) g_playbackEnabled = false;
+                    ReleaseSRWLockExclusive(&g_camLock);
+                }
+                refreshPanelUi();
+                forceViewportRepaint();
+                return 0;
+            }
+            if (id == kCtlBtnDelShake) {
+                HWND hList = GetDlgItem(hwnd, kCtlListKeys);
+                int sel = hList ? static_cast<int>(SendMessageA(hList, LB_GETCURSEL, 0, 0)) : LB_ERR;
+                bool deleted = false;
                 AcquireSRWLockExclusive(&g_camLock);
-                g_track.deleteKeyframe(targetFrame);
-                if (g_track.empty()) g_playbackEnabled = false;
+                if (sel != LB_ERR) {
+                    int itemData = static_cast<int>(SendMessageA(hList, LB_GETITEMDATA, sel, 0));
+                    if ((itemData & kItemDataShakeBit) != 0) {
+                        deleted = g_track.deleteShake(itemData & ~kItemDataShakeBit);
+                    }
+                }
+                if (!deleted) {
+                    deleted = g_track.deleteShake(sehGetCurrentFrame());
+                }
+                if (!deleted && !g_track.shakes().empty()) {
+                    g_track.deleteShake(g_track.shakes().back().frame);
+                }
                 ReleaseSRWLockExclusive(&g_camLock);
                 refreshPanelUi();
                 forceViewportRepaint();
@@ -1732,6 +2154,26 @@ static LRESULT CALLBACK camKeysPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 actionToggleFreeCam();
                 return 0;
             }
+            if (id == kCtlBtnAddShake) {
+                actionDropImpactShake();
+                return 0;
+            }
+            if (id == kCtlBtnTrack) {
+                actionToggleSmoothTracking();
+                return 0;
+            }
+            if (id == kCtlComboShake && code == CBN_SELCHANGE) {
+                HWND hCmb = GetDlgItem(hwnd, kCtlComboShake);
+                int sel = hCmb ? static_cast<int>(SendMessageA(hCmb, CB_GETCURSEL, 0, 0)) : 1;
+                if (sel >= 0 && sel <= 2) g_shakePresetIdx = sel;
+                return 0;
+            }
+            if (id == kCtlComboTrack && code == CBN_SELCHANGE) {
+                HWND hCmb = GetDlgItem(hwnd, kCtlComboTrack);
+                int sel = hCmb ? static_cast<int>(SendMessageA(hCmb, CB_GETCURSEL, 0, 0)) : 1;
+                if (sel >= 0 && sel <= 2) g_trackSmoothIdx = sel;
+                return 0;
+            }
             if (id == kCtlComboMode && code == CBN_SELCHANGE) {
                 HWND hCombo = GetDlgItem(hwnd, kCtlComboMode);
                 int selMode = hCombo ? static_cast<int>(SendMessageA(hCombo, CB_GETCURSEL, 0, 0)) : 0;
@@ -1740,12 +2182,14 @@ static LRESULT CALLBACK camKeysPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     HWND hList = GetDlgItem(hwnd, kCtlListKeys);
                     int selKey = hList ? static_cast<int>(SendMessageA(hList, LB_GETCURSEL, 0, 0)) : LB_ERR;
                     if (selKey != LB_ERR) {
-                        int kfFrame = static_cast<int>(SendMessageA(hList, LB_GETITEMDATA, selKey, 0));
-                        AcquireSRWLockExclusive(&g_camLock);
-                        g_track.setKeyframeMode(kfFrame, g_defaultMode);
-                        ReleaseSRWLockExclusive(&g_camLock);
-                        refreshPanelUi();
-                        forceViewportRepaint();
+                        int itemData = static_cast<int>(SendMessageA(hList, LB_GETITEMDATA, selKey, 0));
+                        if ((itemData & kItemDataShakeBit) == 0) {
+                            AcquireSRWLockExclusive(&g_camLock);
+                            g_track.setKeyframeMode(itemData, g_defaultMode);
+                            ReleaseSRWLockExclusive(&g_camLock);
+                            refreshPanelUi();
+                            forceViewportRepaint();
+                        }
                     }
                 }
                 return 0;
@@ -1754,7 +2198,8 @@ static LRESULT CALLBACK camKeysPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 HWND hList = GetDlgItem(hwnd, kCtlListKeys);
                 int sel = hList ? static_cast<int>(SendMessageA(hList, LB_GETCURSEL, 0, 0)) : LB_ERR;
                 if (sel != LB_ERR) {
-                    int targetFrame = static_cast<int>(SendMessageA(hList, LB_GETITEMDATA, sel, 0));
+                    int itemData = static_cast<int>(SendMessageA(hList, LB_GETITEMDATA, sel, 0));
+                    int targetFrame = itemData & ~kItemDataShakeBit;
                     sehSeekToFrame(targetFrame);
                     forceViewportRepaint();
                 }
@@ -1904,6 +2349,9 @@ static void injectCameraMenuItems(HWND hWnd, HMENU hMainMenu) {
         AppendMenuA(camMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuA(camMenu, MF_STRING, kCmdCamSetKey,        "Set Camera Keyframe\tShift+K");
         AppendMenuA(camMenu, MF_STRING, kCmdCamTogglePlay,    "Toggle Camera Path\tShift+P");
+        AppendMenuA(camMenu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuA(camMenu, MF_STRING, kCmdCamDropShake,     "Drop &Impact Shake (Current Frame)");
+        AppendMenuA(camMenu, MF_STRING, kCmdCamToggleTrack,   "Smooth &Track Selected Target");
 
         // Insert top-level "Camera" dropdown right between Character and Environment
         InsertMenuA(hMainMenu, static_cast<UINT>(charPos + 1),
@@ -1921,6 +2369,28 @@ static void injectCameraMenuItems(HWND hWnd, HMENU hMainMenu) {
                         kCmdToggleSsao, "&Ambient Occlusion");
         }
     }
+
+    // Add "Batch MP4 Render Queue..." to the File menu right after Export... (or near bottom before Exit)
+    if (GetMenuState(hMainMenu, kCmdBatchRenderQueue, MF_BYCOMMAND) == static_cast<UINT>(-1)) {
+        HMENU fileMenu = GetSubMenu(hMainMenu, 0);
+        if (fileMenu) {
+            int fcnt = GetMenuItemCount(fileMenu);
+            int insertPos = (fcnt > 1) ? (fcnt - 1) : fcnt;
+            for (int i = 0; i < fcnt; ++i) {
+                char buf[96] = {};
+                if (GetMenuStringA(fileMenu, static_cast<UINT>(i), buf, static_cast<int>(sizeof(buf)), MF_BYPOSITION) > 0) {
+                    std::string clean;
+                    for (const char* p = buf; *p; ++p) if (*p != '&') clean.push_back(*p);
+                    if (_strnicmp(clean.c_str(), "Export", 6) == 0) {
+                        insertPos = i + 1;
+                        break;
+                    }
+                }
+            }
+            InsertMenuA(fileMenu, static_cast<UINT>(insertPos), MF_BYPOSITION | MF_STRING,
+                        kCmdBatchRenderQueue, "Batch MP4 &Render Queue...");
+        }
+    }
 }
 
 static LRESULT CALLBACK mainFrameCamWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1931,7 +2401,10 @@ static LRESULT CALLBACK mainFrameCamWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
         if (id == kCmdCamToggleFreeCam) { actionToggleFreeCam(); return 0; }
         if (id == kCmdCamSetKey)        { actionSetKeyframeAtCurrentFrame(); return 0; }
         if (id == kCmdCamTogglePlay)    { actionTogglePlayback(); return 0; }
+        if (id == kCmdCamDropShake)     { actionDropImpactShake(); return 0; }
+        if (id == kCmdCamToggleTrack)   { actionToggleSmoothTracking(); return 0; }
         if (id == kCmdToggleSsao)       { actionToggleSsao(); return 0; }
+        if (id == kCmdBatchRenderQueue) { EndorphinBatchQueue::showOrFocusWindow(hwnd); return 0; }
     } else if (msg == WM_MOUSEWHEEL && (GetAsyncKeyState(VK_CAPITAL) & 0x8000)) {
         short delta = GET_WHEEL_DELTA_WPARAM(wParam);
         if (delta != 0) {
@@ -1956,6 +2429,10 @@ static LRESULT CALLBACK mainFrameCamWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
             SetMenuItemInfoA(hPopup, kCmdCamToggleFreeCam, FALSE, &mii);
             mii.fState = MFS_ENABLED | (g_playbackEnabled ? MFS_CHECKED : MFS_UNCHECKED);
             SetMenuItemInfoA(hPopup, kCmdCamTogglePlay, FALSE, &mii);
+            mii.fState = MFS_ENABLED;
+            SetMenuItemInfoA(hPopup, kCmdCamDropShake, FALSE, &mii);
+            mii.fState = MFS_ENABLED | (g_trackActive ? MFS_CHECKED : MFS_UNCHECKED);
+            SetMenuItemInfoA(hPopup, kCmdCamToggleTrack, FALSE, &mii);
         }
         if (GetMenuState(hPopup, kCmdToggleSsao, MF_BYCOMMAND) != static_cast<UINT>(-1)) {
             MENUITEMINFOA mii = {};
@@ -1963,6 +2440,13 @@ static LRESULT CALLBACK mainFrameCamWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
             mii.fMask  = MIIM_STATE;
             mii.fState = MFS_ENABLED | (VkBackend::isSsaoEnabled() ? MFS_CHECKED : MFS_UNCHECKED);
             SetMenuItemInfoA(hPopup, kCmdToggleSsao, FALSE, &mii);
+        }
+        if (GetMenuState(hPopup, kCmdBatchRenderQueue, MF_BYCOMMAND) != static_cast<UINT>(-1)) {
+            MENUITEMINFOA mii = {};
+            mii.cbSize = sizeof(mii);
+            mii.fMask  = MIIM_STATE;
+            mii.fState = MFS_ENABLED;
+            SetMenuItemInfoA(hPopup, kCmdBatchRenderQueue, FALSE, &mii);
         }
     } else if (msg == WM_NCDESTROY && hwnd == g_mainHwnd) {
         if (g_freeCamGetMsgHook) {

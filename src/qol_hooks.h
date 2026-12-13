@@ -2036,6 +2036,17 @@ static void shutdown(bool processTerminating) {
     }
 }
 
+static bool loadSceneForBatch(const std::string& elsPath) {
+    if (!fileExistsA(elsPath)) return false;
+    void* doc = getDoc();
+    if (!doc) return false;
+    stopSimIfRunning();
+    FnThisCStrRetInt loadFn = g_origDocLoadScene
+        ? &hook_DocLoadScene
+        : reinterpret_cast<FnThisCStrRetInt>(kAddrDocLoadScene);
+    return sehCallLoadScene(loadFn, doc, elsPath.c_str()) != 0;
+}
+
 static inline void formatDiagSummary(char* buf, size_t cap) {
     snprintf(buf, cap,
              "qolActive=%d undoHooks=%d backupHooks=%d crashExt=%d crashVeh=%d "

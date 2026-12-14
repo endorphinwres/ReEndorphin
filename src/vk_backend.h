@@ -341,6 +341,7 @@ private:
     bool m_frameIsOffscreen = false;
     bool m_offscreenActive = false;
     bool m_swapchainDirty = false;
+    bool m_isIntelGpu = false;
     bool m_canTransferSrc = false;
     bool m_canTransferDst = false;
     bool m_offscreenDirectBGRA = false;

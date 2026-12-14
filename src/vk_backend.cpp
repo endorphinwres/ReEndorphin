@@ -166,6 +166,7 @@ bool VkBackend::createSurfaceAndDevice() {
     pfnGetPhysicalDeviceMemoryProperties(m_physDev, &m_memProps);
     pfnGetPhysicalDeviceFeatures(m_physDev, &m_supportedFeatures);
     m_limits = bestProps.limits;
+    m_isIntelGpu = (bestProps.vendorID == 0x8086u);
 
     char buf[256];
     snprintf(buf, sizeof(buf), "Endorphin Native Vulkan %u.%u (%s)",
@@ -607,7 +608,8 @@ bool VkBackend::createSwapchainAndDepth() {
     GetClientRect(m_hwnd, &rc);
     uint32_t cw = (rc.right > rc.left) ? (uint32_t)(rc.right - rc.left) : 0;
     uint32_t ch = (rc.bottom > rc.top) ? (uint32_t)(rc.bottom - rc.top) : 0;
-    if (cw == 0 || ch == 0 || caps.maxImageExtent.width == 0 || caps.maxImageExtent.height == 0) {
+    if (cw == 0 || ch == 0 || caps.maxImageExtent.width == 0 || caps.maxImageExtent.height == 0 ||
+        (GetParent(m_hwnd) != nullptr && !IsWindowVisible(m_hwnd))) {
         m_extent = { 0, 0 };
         m_swapchainDirty = true;
         return false;
@@ -640,19 +642,22 @@ bool VkBackend::createSwapchainAndDepth() {
     pfnGetPhysicalDeviceSurfacePresentModesKHR(m_physDev, m_surface, &pmCount, nullptr);
     std::vector<VkPresentModeKHR> pms(pmCount);
     pfnGetPhysicalDeviceSurfacePresentModesKHR(m_physDev, m_surface, &pmCount, pms.data());
-    // Prefer non-blocking present modes so SwapBuffers never stalls Endorphin's simulation mutex!
+    // Prefer non-blocking present modes on NVIDIA/AMD so SwapBuffers never stalls simulation;
+    // on Intel integrated GPUs (0x8086), FIFO + minImageCount+1 avoids Win10 Gen9 WSI deadlocks on child HWNDs.
     VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
-    for (auto pm : pms) {
-        if (pm == VK_PRESENT_MODE_IMMEDIATE_KHR) { presentMode = pm; break; }
-    }
-    if (presentMode == VK_PRESENT_MODE_FIFO_KHR) {
+    if (!m_isIntelGpu) {
         for (auto pm : pms) {
-            if (pm == VK_PRESENT_MODE_MAILBOX_KHR) { presentMode = pm; break; }
+            if (pm == VK_PRESENT_MODE_IMMEDIATE_KHR) { presentMode = pm; break; }
+        }
+        if (presentMode == VK_PRESENT_MODE_FIFO_KHR) {
+            for (auto pm : pms) {
+                if (pm == VK_PRESENT_MODE_MAILBOX_KHR) { presentMode = pm; break; }
+            }
         }
     }
     m_diag.presentMode = (int)presentMode;
 
-    uint32_t imgCount = caps.minImageCount + 2;
+    uint32_t imgCount = caps.minImageCount + (m_isIntelGpu ? 1u : 2u);
     if (caps.maxImageCount > 0 && imgCount > caps.maxImageCount) imgCount = caps.maxImageCount;
 
     m_canTransferSrc = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
@@ -1593,6 +1598,7 @@ bool VkBackend::ensureFrameStarted(const float clearColor[4], float clearDepth) 
 
     const bool useOffscreen = (m_offscreenActive && m_offscreenFB != VK_NULL_HANDLE);
     if (!useOffscreen) {
+        if (GetParent(m_hwnd) != nullptr && !IsWindowVisible(m_hwnd)) return false;
         RECT rc = {};
         GetClientRect(m_hwnd, &rc);
         uint32_t cw = (rc.right > rc.left) ? (uint32_t)(rc.right - rc.left) : 0;
@@ -1600,7 +1606,10 @@ bool VkBackend::ensureFrameStarted(const float clearColor[4], float clearDepth) 
         if (cw == 0 || ch == 0) return false;
 
         if (m_swapchainDirty || cw != m_extent.width || ch != m_extent.height) {
-            if (!recreateSwapchain()) return false;
+            if (!recreateSwapchain()) {
+                flushDiagLog();
+                return false;
+            }
         }
     }
 
@@ -1619,10 +1628,12 @@ bool VkBackend::ensureFrameStarted(const float clearColor[4], float clearDepth) 
     }
 
     if (!useOffscreen) {
-        VkResult res = pfnAcquireNextImageKHR(m_device, m_swapchain, UINT64_MAX, f.imageAvailable, VK_NULL_HANDLE, &m_curImageIdx);
+        // Finite timeout (100 ms) so a stalled WSI driver (e.g. Intel Gen9 on Win10) never deadlocks the UI thread
+        constexpr uint64_t kAcquireTimeoutNs = 100000000ULL;
+        VkResult res = pfnAcquireNextImageKHR(m_device, m_swapchain, kAcquireTimeoutNs, f.imageAvailable, VK_NULL_HANDLE, &m_curImageIdx);
         if (res == VK_ERROR_OUT_OF_DATE_KHR) {
             if (!recreateSwapchain()) return false;
-            res = pfnAcquireNextImageKHR(m_device, m_swapchain, UINT64_MAX, f.imageAvailable, VK_NULL_HANDLE, &m_curImageIdx);
+            res = pfnAcquireNextImageKHR(m_device, m_swapchain, kAcquireTimeoutNs, f.imageAvailable, VK_NULL_HANDLE, &m_curImageIdx);
         }
         if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR) return false;
     }

@@ -5,6 +5,7 @@
 html, body {
     margin: 0;
     padding: 0;
+    height: 100%;
     background-color: #000000;
     color: #BBC0C4;
     font: 11px Tahoma, Arial, sans-serif;
@@ -98,8 +99,15 @@ a:hover, a:active, a:focus {
     text-decoration: underline;
 }
 .link-item {
-    margin-bottom: 12px;
-    line-height: 1.4;
+    margin-bottom: 7px;
+    line-height: 1.35;
+}
+.ai-note {
+    position: absolute;
+    left: 10px;
+    bottom: 8px;
+    color: #6B737C;
+    font-size: 10px;
 }
 .link-desc {
     color: #7C858D;
@@ -180,7 +188,7 @@ function showPage(id) {
                             Runtime Patches for <i>endorphin</i> 2.7.1
                         </div>
                         <div class="ver-row">
-                            <span class="ver-badge">ReEndorphin v<!--VER-->1.0.21<!--/VER--></span>
+                            <span class="ver-badge">ReEndorphin v<!--VER-->2.7.2<!--/VER--></span>
                         </div>
                     </td>
                 </tr>
@@ -219,6 +227,10 @@ function showPage(id) {
                             <div class="link-item">
                                 <a id="A3" href="https://www.tiktok.com/@endorphinwrestling" target="_self">TikTok (@endorphinwrestling)</a><br>
                                 <span class="link-desc">Clips &amp; highlights</span>
+                            </div>
+                            <div class="link-item">
+                                <a id="A4" href="https://discord.gg/XkdemCrbUF" target="_self">Discord Server</a><br>
+                                <span class="link-desc">Community &amp; updates</span>
                             </div>
                         </td>
                     </tr>
@@ -294,5 +306,6 @@ function showPage(id) {
         </td>
     </tr>
 </table>
+<div class="ai-note">AI was used to make this possible</div>
 </body>
 </html>

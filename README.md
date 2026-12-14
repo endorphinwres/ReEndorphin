@@ -4,6 +4,8 @@
 
 It leaves `endorphin.exe` completely untouched on disk — installing or uninstalling is as simple as copying or deleting a single `opengl32.dll` in Endorphin's `bin\` directory.
 
+AI was used to make this as it would not be possible otherwise
+
 ---
 
 ## What ReEndo Fixes

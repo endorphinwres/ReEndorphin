@@ -180,6 +180,7 @@ struct VkDiagStats {
     uint32_t lastRejectedCmd = 0;
     double lastFrameCpuMs = 0.0;
     int presentMode = 0;
+    const char* lastStage = "init";
 };
 
 class VkBackend {

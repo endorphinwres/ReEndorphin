@@ -660,8 +660,8 @@ bool VkBackend::createSwapchainAndDepth() {
     uint32_t imgCount = caps.minImageCount + (m_isIntelGpu ? 1u : 2u);
     if (caps.maxImageCount > 0 && imgCount > caps.maxImageCount) imgCount = caps.maxImageCount;
 
-    m_canTransferSrc = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
-    m_canTransferDst = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0;
+    m_canTransferSrc = !m_isIntelGpu && ((caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0);
+    m_canTransferDst = !m_isIntelGpu && ((caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0);
     VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if (m_canTransferSrc) usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     if (m_canTransferDst) usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -681,7 +681,12 @@ bool VkBackend::createSwapchainAndDepth() {
     sci.presentMode = presentMode;
     sci.clipped = VK_TRUE;
 
-    if (pfnCreateSwapchainKHR(m_device, &sci, nullptr, &m_swapchain) != VK_SUCCESS) return false;
+    if (m_diag.frameCount == 0) { m_diag.lastStage = "createSwapchain"; flushDiagLog(); }
+    if (pfnCreateSwapchainKHR(m_device, &sci, nullptr, &m_swapchain) != VK_SUCCESS) {
+        m_diag.lastStage = "createSwapchain_fail";
+        flushDiagLog();
+        return false;
+    }
 
     uint32_t actualCount = 0;
     pfnGetSwapchainImagesKHR(m_device, m_swapchain, &actualCount, nullptr);
@@ -975,7 +980,8 @@ void VkBackend::flushDiagLog() {
             "lastCullFrontDraws=%u\n"
             "lastCullBackDraws=%u\n"
             "lastCullNoneDraws=%u\n"
-            "lastPolyLineDraws=%u\n",
+            "lastPolyLineDraws=%u\n"
+            "lastStage=%s\n",
             m_rendererStr.c_str(),
             m_diag.initMs,
             m_extent.width, m_extent.height,
@@ -1002,7 +1008,8 @@ void VkBackend::flushDiagLog() {
             m_diag.lastCullFrontDraws,
             m_diag.lastCullBackDraws,
             m_diag.lastCullNoneDraws,
-            m_diag.lastPolyLineDraws);
+            m_diag.lastPolyLineDraws,
+            m_diag.lastStage ? m_diag.lastStage : "none");
     fclose(fp);
 }
 
@@ -1630,12 +1637,16 @@ bool VkBackend::ensureFrameStarted(const float clearColor[4], float clearDepth) 
     if (!useOffscreen) {
         // Finite timeout (100 ms) so a stalled WSI driver (e.g. Intel Gen9 on Win10) never deadlocks the UI thread
         constexpr uint64_t kAcquireTimeoutNs = 100000000ULL;
+        if (m_diag.frameCount == 0) { m_diag.lastStage = "acquire"; flushDiagLog(); }
         VkResult res = pfnAcquireNextImageKHR(m_device, m_swapchain, kAcquireTimeoutNs, f.imageAvailable, VK_NULL_HANDLE, &m_curImageIdx);
         if (res == VK_ERROR_OUT_OF_DATE_KHR) {
             if (!recreateSwapchain()) return false;
             res = pfnAcquireNextImageKHR(m_device, m_swapchain, kAcquireTimeoutNs, f.imageAvailable, VK_NULL_HANDLE, &m_curImageIdx);
         }
-        if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR) return false;
+        if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR) {
+            if (m_diag.frameCount == 0) { m_diag.lastStage = "acquire_fail"; flushDiagLog(); }
+            return false;
+        }
     }
 
     if (m_qpcFreq.QuadPart == 0) QueryPerformanceFrequency(&m_qpcFreq);
@@ -2250,6 +2261,7 @@ void VkBackend::present() {
     si.pCommandBuffers = cmds;
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &f.renderFinished;
+    if (m_diag.frameCount == 0) { m_diag.lastStage = "submit"; flushDiagLog(); }
     pfnQueueSubmit(m_queue, 1, &si, f.inFlight);
     f.pendingUploads.clear();
     f.uploadStagingCursor = 0;
@@ -2261,7 +2273,9 @@ void VkBackend::present() {
     pi.swapchainCount = 1;
     pi.pSwapchains = &m_swapchain;
     pi.pImageIndices = &m_curImageIdx;
+    if (m_diag.frameCount == 0) { m_diag.lastStage = "present"; flushDiagLog(); }
     VkResult res = pfnQueuePresentKHR(m_queue, &pi);
+    if (m_diag.frameCount == 0) { m_diag.lastStage = "ok"; }
     if (res == VK_ERROR_OUT_OF_DATE_KHR || res == VK_SUBOPTIMAL_KHR) {
         m_swapchainDirty = true;
     }

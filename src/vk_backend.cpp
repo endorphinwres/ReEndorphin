@@ -167,6 +167,13 @@ bool VkBackend::createSurfaceAndDevice() {
     pfnGetPhysicalDeviceFeatures(m_physDev, &m_supportedFeatures);
     m_limits = bestProps.limits;
     m_isIntelGpu = (bestProps.vendorID == 0x8086u);
+    {
+        char gdiEnv[16] = {};
+        DWORD n = GetEnvironmentVariableA("ENDORPHIN_GDI_PRESENT", gdiEnv, sizeof(gdiEnv));
+        if (n > 0 && gdiEnv[0] == '1')      m_useGdiPresent = true;
+        else if (n > 0 && gdiEnv[0] == '0') m_useGdiPresent = false;
+        else                                m_useGdiPresent = m_isIntelGpu;
+    }
 
     char buf[256];
     snprintf(buf, sizeof(buf), "Endorphin Native Vulkan %u.%u (%s)",
@@ -921,8 +928,14 @@ bool VkBackend::init(HWND hwnd) {
     if (!loadVulkanFunctions()) return false;
     if (!createInstance()) return false;
     if (!createSurfaceAndDevice()) return false;
-    // Create swapchain now if window already has non-zero size; otherwise create lazily on first frame (safe for 0x0 MFC child windows!)
-    if (!createSwapchainAndDepth()) {
+    // Create swapchain now if window already has non-zero size; otherwise create lazily on first frame.
+    // On Intel iGPUs (or ENDORPHIN_GDI_PRESENT=1), bypass vkCreateSwapchainKHR completely and render
+    // via our GPU offscreen target + fast GDI SetDIBitsToDevice (avoids Win10 Gen9 WSI deadlocks!).
+    if (m_useGdiPresent) {
+        if (!createRenderPasses()) return false;
+        m_swapchainDirty = false;
+        m_diag.presentMode = -1; // GDI blit present
+    } else if (!createSwapchainAndDepth()) {
         // Still create render passes with default BGRA8 + depth format so pipelines/textures can initialize cleanly
         if (!createRenderPasses()) return false;
         m_swapchainDirty = true;
@@ -1603,8 +1616,19 @@ bool VkBackend::ensureFrameStarted(const float clearColor[4], float clearDepth) 
     if (!m_initialized) return false;
     if (m_frameActive) return true;
 
-    const bool useOffscreen = (m_offscreenActive && m_offscreenFB != VK_NULL_HANDLE);
-    if (!useOffscreen) {
+    const bool useOffscreenMovie = (m_offscreenActive && m_offscreenFB != VK_NULL_HANDLE);
+    bool useOffscreen = useOffscreenMovie;
+    if (!useOffscreenMovie && m_useGdiPresent) {
+        if (GetParent(m_hwnd) != nullptr && !IsWindowVisible(m_hwnd)) return false;
+        RECT rc = {};
+        GetClientRect(m_hwnd, &rc);
+        uint32_t cw = (rc.right > rc.left) ? (uint32_t)(rc.right - rc.left) : 0;
+        uint32_t ch = (rc.bottom > rc.top) ? (uint32_t)(rc.bottom - rc.top) : 0;
+        if (cw == 0 || ch == 0) return false;
+        if (!ensureOffscreenTarget(cw, ch)) return false;
+        m_extent = { cw, ch };
+        useOffscreen = true;
+    } else if (!useOffscreenMovie) {
         if (GetParent(m_hwnd) != nullptr && !IsWindowVisible(m_hwnd)) return false;
         RECT rc = {};
         GetClientRect(m_hwnd, &rc);
@@ -2204,6 +2228,38 @@ void VkBackend::present() {
     }
 
     if (m_frameIsOffscreen) {
+        const bool doGdiBlit = (m_useGdiPresent && !m_offscreenActive &&
+                                m_offscreenColorImg != VK_NULL_HANDLE &&
+                                m_offscreenStaging != VK_NULL_HANDLE &&
+                                m_offscreenStagingMapped != nullptr);
+        if (doGdiBlit) {
+            VkImageMemoryBarrier b1 = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+            b1.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            b1.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b1.image = m_offscreenColorImg;
+            b1.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            b1.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            b1.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            pfnCmdPipelineBarrier(f.cmdBuf, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                  0, 0, nullptr, 0, nullptr, 1, &b1);
+
+            VkBufferImageCopy region = {};
+            region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            region.imageExtent = { m_offscreenExtent.width, m_offscreenExtent.height, 1 };
+            pfnCmdCopyImageToBuffer(f.cmdBuf, m_offscreenColorImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    m_offscreenStaging, 1, &region);
+
+            VkImageMemoryBarrier b2 = b1;
+            b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            b2.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            b2.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            b2.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            pfnCmdPipelineBarrier(f.cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                  0, 0, nullptr, 0, nullptr, 1, &b2);
+        }
+
         pfnEndCommandBuffer(f.cmdBuf);
         VkCommandBuffer cmds[2] = {};
         uint32_t cmdCount = 0;
@@ -2215,10 +2271,48 @@ void VkBackend::present() {
         VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
         si.commandBufferCount = cmdCount;
         si.pCommandBuffers = cmds;
+        if (doGdiBlit && m_diag.frameCount == 0) { m_diag.lastStage = "gdi_submit"; flushDiagLog(); }
         pfnQueueSubmit(m_queue, 1, &si, f.inFlight);
         f.pendingUploads.clear();
         f.uploadStagingCursor = 0;
         f.fenceWaited = false;
+
+        if (doGdiBlit) {
+            pfnWaitForFences(m_device, 1, &f.inFlight, VK_TRUE, 2000000000ULL);
+            m_offscreenStagingValid = true;
+            if (m_hwnd && IsWindow(m_hwnd)) {
+                HDC hdc = GetDC(m_hwnd);
+                if (hdc) {
+                    BITMAPINFO bmi = {};
+                    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+                    bmi.bmiHeader.biWidth       = static_cast<LONG>(m_offscreenExtent.width);
+                    bmi.bmiHeader.biHeight      = -static_cast<LONG>(m_offscreenExtent.height); // top-down BGRA
+                    bmi.bmiHeader.biPlanes      = 1;
+                    bmi.bmiHeader.biBitCount    = 32;
+                    bmi.bmiHeader.biCompression = BI_RGB;
+                    SetDIBitsToDevice(hdc, 0, 0, m_offscreenExtent.width, m_offscreenExtent.height,
+                                      0, 0, 0, m_offscreenExtent.height,
+                                      m_offscreenStagingMapped, &bmi, DIB_RGB_COLORS);
+                    ReleaseDC(m_hwnd, hdc);
+                }
+            }
+            LARGE_INTEGER nowQpc = {};
+            QueryPerformanceCounter(&nowQpc);
+            if (m_qpcFreq.QuadPart > 0) {
+                m_diag.lastFrameCpuMs = (double)(nowQpc.QuadPart - m_frameStartQpc.QuadPart) * 1000.0 / (double)m_qpcFreq.QuadPart;
+            }
+            m_diag.frameCount++;
+            m_diag.lastFrameVerts = m_curDynVerts;
+            m_diag.lastFrameDraws = m_curFrameDraws;
+            m_diag.lastStaticDraws = m_curStaticDraws;
+            m_diag.lastStaticVerts = m_curStaticVerts;
+            m_diag.lastFrameUboSlots = f.uboCursor;
+            m_diag.lastStage = "gdi_ok";
+            if (m_diag.frameCount == 1 || (m_diag.frameCount % 30) == 0) {
+                flushDiagLog();
+            }
+        }
+
         m_frameActive = false;
         m_frameIsOffscreen = false;
         m_curFrame = (m_curFrame + 1) % MAX_FRAMES_IN_FLIGHT;
@@ -2319,7 +2413,7 @@ void VkBackend::readPixels(int x, int y, int w, int h, uint32_t glFormat, uint32
     if (!m_initialized || !outPixels || w <= 0 || h <= 0) return;
     if (glType != 0x1401u) return; // GL_UNSIGNED_BYTE
 
-    const bool readOffscreen = (m_offscreenActive && m_offscreenColorImg != VK_NULL_HANDLE && m_offscreenStagingMapped != nullptr);
+    const bool readOffscreen = ((m_offscreenActive || m_useGdiPresent) && m_offscreenColorImg != VK_NULL_HANDLE && m_offscreenStagingMapped != nullptr);
     if (!readOffscreen && !m_canTransferSrc) return;
 
     uint32_t rw = 0, rh = 0;

@@ -243,9 +243,14 @@ public:
     void present();
     void readPixels(int x, int y, int w, int h, uint32_t glFormat, uint32_t glType, void* outPixels);
 
-    // Toggleable Screen-Space Ambient Occlusion (SSAO)
+    // Toggleable Screen-Space Ambient Occlusion (SSAO) & Subtle Overhead Soft Shadows
     static void setSsaoEnabled(bool enabled);
     static bool isSsaoEnabled();
+    static void setSoftShadowsEnabled(bool enabled);
+    static bool isSoftShadowsEnabled();
+    static void setShadowConfig(float azimuthDeg, float tiltDeg, float strength, float heightM = 10.0f);
+    static void getShadowConfig(float& outAzimuthDeg, float& outTiltDeg, float& outStrength, float& outHeightM);
+    void setCameraViewMatrix(const float viewMat[16]);
 
     // Textures
     uint32_t createTexture(uint32_t texId, uint32_t w, uint32_t h, const uint8_t* rgbaData,
@@ -283,6 +288,9 @@ private:
     void updateSsaoDepthDescriptor(bool offscreen);
     void updateSsaoBlurDescriptor(VkImageView depthView);
     void recordSsaoView(int vx, int vy, int vw, int vh, const PipelineStateKey& key, const SceneUBO& ubo);
+    void recordShadowDraw(VkBuffer vb, uint32_t firstVertex, uint32_t vertexCount,
+                          const PipelineStateKey& key, const SceneUBO& ubo, const float* staticModelMat);
+    void recordShadowMapPass(VkCommandBuffer cmd);
     void recordSsaoPass(VkCommandBuffer cmd);
     VkPipeline getOrCreatePipeline(const PipelineStateKey& key);
 
@@ -371,6 +379,32 @@ private:
         bool isPersp;
     };
     std::vector<SsaoViewEntry> m_ssaoViews;
+    float m_camViewMat[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+    bool  m_hasCamViewMat  = false;
+    struct ShadowDrawCmd {
+        VkBuffer vb;
+        uint32_t firstVertex;
+        uint32_t vertexCount;
+        float    mv[16];
+    };
+    std::vector<ShadowDrawCmd> m_shadowDraws;
+    float m_shadowViewToLight[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+    float m_shadowLightDirView[3] = { 0.14f, 0.98f, 0.14f };
+    bool  m_shadowMapRendered = false;
+
+    static constexpr uint32_t SHADOW_MAP_SIZE = 2048;
+    VkImage          m_shadowImg = VK_NULL_HANDLE;
+    VkDeviceMemory   m_shadowMem = VK_NULL_HANDLE;
+    VkImageView      m_shadowView = VK_NULL_HANDLE;
+    VkRenderPass     m_shadowRenderPass = VK_NULL_HANDLE;
+    VkFramebuffer    m_shadowFB = VK_NULL_HANDLE;
+    VkPipelineLayout m_shadowPipeLayout = VK_NULL_HANDLE;
+    VkShaderModule   m_shadowVertShader = VK_NULL_HANDLE;
+    VkPipeline       m_shadowPipeline = VK_NULL_HANDLE;
+
+    VkBuffer         m_ssaoUboBuf = VK_NULL_HANDLE;
+    VkDeviceMemory   m_ssaoUboMem = VK_NULL_HANDLE;
+    uint8_t*         m_ssaoUboMapped = nullptr;
     VkRenderPass m_ssaoRenderPass = VK_NULL_HANDLE;
     VkRenderPass m_ssaoRawRenderPass = VK_NULL_HANDLE;
     std::vector<VkFramebuffer> m_ssaoFramebuffers;

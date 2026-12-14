@@ -4,6 +4,7 @@
 #include "ssao_vert_spv.h"
 #include "ssao_frag_spv.h"
 #include "ssao_blur_frag_spv.h"
+#include "shadow_vert_spv.h"
 
 #include <algorithm>
 #include <cmath>
@@ -11,6 +12,11 @@
 #include <cstdio>
 
 static volatile LONG g_vkSsaoEnabled = 0;
+static volatile LONG g_vkSoftShadowsEnabled = 0;
+static float g_vkShadowAzimuthDeg = 45.0f;
+static float g_vkShadowTiltDeg    = 4.0f;
+static float g_vkShadowStrength   = 0.32f;
+static float g_vkShadowHeightM    = 10.0f;
 
 void VkBackend::setSsaoEnabled(bool enabled) {
     InterlockedExchange(&g_vkSsaoEnabled, enabled ? 1 : 0);
@@ -18,6 +24,42 @@ void VkBackend::setSsaoEnabled(bool enabled) {
 
 bool VkBackend::isSsaoEnabled() {
     return InterlockedCompareExchange(&g_vkSsaoEnabled, 0, 0) != 0;
+}
+
+void VkBackend::setSoftShadowsEnabled(bool enabled) {
+    InterlockedExchange(&g_vkSoftShadowsEnabled, enabled ? 1 : 0);
+}
+
+bool VkBackend::isSoftShadowsEnabled() {
+    return InterlockedCompareExchange(&g_vkSoftShadowsEnabled, 0, 0) != 0;
+}
+
+void VkBackend::setShadowConfig(float azimuthDeg, float tiltDeg, float strength, float heightM) {
+    if (azimuthDeg < 0.0f) azimuthDeg = fmodf(azimuthDeg, 360.0f) + 360.0f;
+    if (azimuthDeg >= 360.0f) azimuthDeg = fmodf(azimuthDeg, 360.0f);
+    if (tiltDeg < 0.0f) tiltDeg = 0.0f;
+    if (tiltDeg > 55.0f) tiltDeg = 55.0f;
+    if (strength < 0.05f) strength = 0.05f;
+    if (strength > 0.70f) strength = 0.70f;
+    if (heightM < 3.0f) heightM = 3.0f;
+    if (heightM > 22.0f) heightM = 22.0f;
+    g_vkShadowAzimuthDeg = azimuthDeg;
+    g_vkShadowTiltDeg = tiltDeg;
+    g_vkShadowStrength = strength;
+    g_vkShadowHeightM = heightM;
+}
+
+void VkBackend::getShadowConfig(float& outAzimuthDeg, float& outTiltDeg, float& outStrength, float& outHeightM) {
+    outAzimuthDeg = g_vkShadowAzimuthDeg;
+    outTiltDeg = g_vkShadowTiltDeg;
+    outStrength = g_vkShadowStrength;
+    outHeightM = g_vkShadowHeightM;
+}
+
+void VkBackend::setCameraViewMatrix(const float viewMat[16]) {
+    if (!viewMat) return;
+    memcpy(m_camViewMat, viewMat, sizeof(m_camViewMat));
+    m_hasCamViewMat = true;
 }
 
 static bool invertMat4f(const float m[16], float invOut[16]) {
@@ -47,6 +89,20 @@ static bool invertMat4f(const float m[16], float invOut[16]) {
     double invDet = 1.0 / det;
     for (int i = 0; i < 16; ++i) invOut[i] = static_cast<float>(inv[i] * invDet);
     return true;
+}
+
+static void mulMat4f(const float a[16], const float b[16], float out[16]) {
+    float r[16];
+    for (int c = 0; c < 4; ++c) {
+        for (int row = 0; row < 4; ++row) {
+            r[c * 4 + row] =
+                a[0 * 4 + row] * b[c * 4 + 0] +
+                a[1 * 4 + row] * b[c * 4 + 1] +
+                a[2 * 4 + row] * b[c * 4 + 2] +
+                a[3 * 4 + row] * b[c * 4 + 3];
+        }
+    }
+    memcpy(out, r, 64);
 }
 
 #define LOAD_INST(name) pfn##name = reinterpret_cast<PFN_vk##name>(pfnGetInstanceProcAddr(m_instance, "vk" #name))
@@ -603,6 +659,13 @@ void VkBackend::flushFrameUploadsSync(FrameSync& f) {
     m_diag.uploadCopies += (uint32_t)f.pendingUploads.size();
     f.pendingUploads.clear();
     f.uploadStagingCursor = 0;
+    if (!m_shadowDraws.empty()) {
+        VkBuffer dynVb = f.vb;
+        m_shadowDraws.erase(
+            std::remove_if(m_shadowDraws.begin(), m_shadowDraws.end(),
+                           [dynVb](const ShadowDrawCmd& d) { return d.vb == dynVb; }),
+            m_shadowDraws.end());
+    }
 }
 
 bool VkBackend::createSwapchainAndDepth() {
@@ -1694,6 +1757,8 @@ bool VkBackend::ensureFrameStarted(const float clearColor[4], float clearDepth) 
     m_curCullNoneDraws = 0;
     m_curPolyLineDraws = 0;
     m_ssaoViews.clear();
+    m_shadowDraws.clear();
+    m_shadowMapRendered = false;
 
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     pfnBeginCommandBuffer(f.cmdBuf, &bi);
@@ -1802,6 +1867,13 @@ bool VkBackend::midFrameFlush() {
 
     f.pendingUploads.clear();
     f.uploadStagingCursor = 0;
+    if (!m_shadowDraws.empty()) {
+        VkBuffer dynVb = f.vb;
+        m_shadowDraws.erase(
+            std::remove_if(m_shadowDraws.begin(), m_shadowDraws.end(),
+                           [dynVb](const ShadowDrawCmd& d) { return d.vb == dynVb; }),
+            m_shadowDraws.end());
+    }
     pfnResetCommandPool(m_device, f.cmdPool, 0);
     f.vbCursor = 0;
     f.uboCursor = 0;
@@ -1883,6 +1955,7 @@ void VkBackend::submitDraw(const PipelineStateKey& key,
 
     m_curFrameDraws++;
     recordSsaoView(vx, vy, vw, vh, key, ubo);
+    recordShadowDraw(f.vb, firstVertex, vertexCount, key, ubo, nullptr);
     if (key.blendEnable) m_curBlendDraws++;
     if (!key.depthWrite) m_curDepthNoWriteDraws++;
     if (key.cullMode == 1) m_curCullFrontDraws++;
@@ -2160,6 +2233,7 @@ void VkBackend::submitStaticDraw(const StaticVramSlice& slice,
     m_curStaticDraws++;
     m_curStaticVerts += slice.vertexCount;
     recordSsaoView(vx, vy, vw, vh, key, ubo);
+    recordShadowDraw(m_staticSlabs[slice.slabIdx].buffer, slice.firstVertex, slice.vertexCount, key, ubo, pc.modelView);
     if (key.blendEnable) m_curBlendDraws++;
     if (!key.depthWrite) m_curDepthNoWriteDraws++;
     if (key.cullMode == 1) m_curCullFrontDraws++;
@@ -2223,7 +2297,7 @@ void VkBackend::present() {
     auto& f = m_frames[m_curFrame];
     pfnCmdEndRenderPass(f.cmdBuf);
 
-    if (isSsaoEnabled() && m_ssaoPipeline != VK_NULL_HANDLE && !m_ssaoViews.empty()) {
+    if ((isSsaoEnabled() || isSoftShadowsEnabled()) && m_ssaoPipeline != VK_NULL_HANDLE && !m_ssaoViews.empty()) {
         recordSsaoPass(f.cmdBuf);
     }
 
@@ -2359,6 +2433,13 @@ void VkBackend::present() {
     pfnQueueSubmit(m_queue, 1, &si, f.inFlight);
     f.pendingUploads.clear();
     f.uploadStagingCursor = 0;
+    if (!m_shadowDraws.empty()) {
+        VkBuffer dynVb = f.vb;
+        m_shadowDraws.erase(
+            std::remove_if(m_shadowDraws.begin(), m_shadowDraws.end(),
+                           [dynVb](const ShadowDrawCmd& d) { return d.vb == dynVb; }),
+            m_shadowDraws.end());
+    }
     f.fenceWaited = false;
 
     VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
@@ -2431,7 +2512,7 @@ void VkBackend::readPixels(int x, int y, int w, int h, uint32_t glFormat, uint32
             auto& f = m_frames[m_curFrame];
             pfnCmdEndRenderPass(f.cmdBuf);
 
-            if (isSsaoEnabled() && m_ssaoPipeline != VK_NULL_HANDLE && !m_ssaoViews.empty()) {
+            if ((isSsaoEnabled() || isSoftShadowsEnabled()) && m_ssaoPipeline != VK_NULL_HANDLE && !m_ssaoViews.empty()) {
                 recordSsaoPass(f.cmdBuf);
             }
 
@@ -2731,14 +2812,17 @@ void VkBackend::readPixels(int x, int y, int w, int h, uint32_t glFormat, uint32
 
 
 // ============================================================================
-// Screen-Space Ambient Occlusion (SSAO) Post-Pass
+// Screen-Space Ambient Occlusion (SSAO) & Overhead Shadow Map Post-Pass
 // ============================================================================
-struct SsaoPushConst {
+struct SsaoUboData {
     float invProj[16];
-    float vpRect[4]; // xy = vpTopLeftPx, zw = invVpSize
-    float params[4]; // xy = invTexSize, z = worldRadius, w = intensity
+    float viewToLight[16];
+    float vpRect[4];       // xy = vpTopLeftPx, zw = invVpSize
+    float params[4];       // xy = invTexSize, z = worldRadius, w = AO intensity (0 = off)
+    float shadowParams[4]; // xyz = view-space overhead light dir, w = shadow strength (0 = off)
 };
-static_assert(sizeof(SsaoPushConst) == 96, "SsaoPushConst must be 96 bytes");
+static_assert(sizeof(SsaoUboData) == 176, "SsaoUboData must be 176 bytes");
+static constexpr VkDeviceSize kSsaoUboStride = 256;
 
 struct SsaoBlurPushConst {
     float texelAndVp[4]; // xy = invTexSize (1/w, 1/h)
@@ -2757,15 +2841,176 @@ bool VkBackend::createSsaoResources() {
     sci.maxLod = 1.0f;
     if (pfnCreateSampler(m_device, &sci, nullptr, &m_ssaoSampler) != VK_SUCCESS) return false;
 
-    // Pass 1 layout: binding 0 = uDepth
-    VkDescriptorSetLayoutBinding bRaw = {};
-    bRaw.binding = 0;
-    bRaw.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    bRaw.descriptorCount = 1;
-    bRaw.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    // Create 2048x2048 Overhead Shadow Map (D32_SFLOAT)
+    {
+        VkImageCreateInfo sici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+        sici.imageType = VK_IMAGE_TYPE_2D;
+        sici.format = m_depthFormat;
+        sici.extent = { SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, 1 };
+        sici.mipLevels = 1;
+        sici.arrayLayers = 1;
+        sici.samples = VK_SAMPLE_COUNT_1_BIT;
+        sici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        sici.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        sici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        sici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (pfnCreateImage(m_device, &sici, nullptr, &m_shadowImg) != VK_SUCCESS) return false;
+
+        VkMemoryRequirements req = {};
+        pfnGetImageMemoryRequirements(m_device, m_shadowImg, &req);
+        VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (pfnAllocateMemory(m_device, &mai, nullptr, &m_shadowMem) != VK_SUCCESS) return false;
+        pfnBindImageMemory(m_device, m_shadowImg, m_shadowMem, 0);
+
+        VkImageViewCreateInfo ivci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+        ivci.image = m_shadowImg;
+        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ivci.format = m_depthFormat;
+        ivci.subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 };
+        if (pfnCreateImageView(m_device, &ivci, nullptr, &m_shadowView) != VK_SUCCESS) return false;
+
+        VkAttachmentDescription att = {};
+        att.format = m_depthFormat;
+        att.samples = VK_SAMPLE_COUNT_1_BIT;
+        att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        att.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        VkAttachmentReference depthRef = { 0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+        VkSubpassDescription subpass = {};
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.pDepthStencilAttachment = &depthRef;
+
+        VkSubpassDependency dep = {};
+        dep.srcSubpass = 0;
+        dep.dstSubpass = VK_SUBPASS_EXTERNAL;
+        dep.srcStageMask = VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        dep.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        dep.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        dep.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+
+        VkRenderPassCreateInfo rpci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+        rpci.attachmentCount = 1;
+        rpci.pAttachments = &att;
+        rpci.subpassCount = 1;
+        rpci.pSubpasses = &subpass;
+        rpci.dependencyCount = 1;
+        rpci.pDependencies = &dep;
+        if (pfnCreateRenderPass(m_device, &rpci, nullptr, &m_shadowRenderPass) != VK_SUCCESS) return false;
+
+        VkFramebufferCreateInfo fbci = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+        fbci.renderPass = m_shadowRenderPass;
+        fbci.attachmentCount = 1;
+        fbci.pAttachments = &m_shadowView;
+        fbci.width = SHADOW_MAP_SIZE;
+        fbci.height = SHADOW_MAP_SIZE;
+        fbci.layers = 1;
+        if (pfnCreateFramebuffer(m_device, &fbci, nullptr, &m_shadowFB) != VK_SUCCESS) return false;
+
+        // Shadow pass pipeline (depth-only, 1 vertex stage, 64-byte mat4 push constant)
+        VkPushConstantRange spcr = { VK_SHADER_STAGE_VERTEX_BIT, 0, 64 };
+        VkPipelineLayoutCreateInfo splci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+        splci.pushConstantRangeCount = 1;
+        splci.pPushConstantRanges = &spcr;
+        if (pfnCreatePipelineLayout(m_device, &splci, nullptr, &m_shadowPipeLayout) != VK_SUCCESS) return false;
+
+        VkShaderModuleCreateInfo svci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+        svci.codeSize = sizeof(kShadowVertSpv);
+        svci.pCode = kShadowVertSpv;
+        if (pfnCreateShaderModule(m_device, &svci, nullptr, &m_shadowVertShader) != VK_SUCCESS) return false;
+
+        VkPipelineShaderStageCreateInfo sStage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
+        sStage.stage = VK_SHADER_STAGE_VERTEX_BIT;
+        sStage.module = m_shadowVertShader;
+        sStage.pName = "main";
+
+        VkVertexInputBindingDescription vbind = { 0, sizeof(VkVert), VK_VERTEX_INPUT_RATE_VERTEX };
+        VkVertexInputAttributeDescription vattr = { 0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VkVert, pos) };
+        VkPipelineVertexInputStateCreateInfo svis = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+        svis.vertexBindingDescriptionCount = 1;
+        svis.pVertexBindingDescriptions = &vbind;
+        svis.vertexAttributeDescriptionCount = 1;
+        svis.pVertexAttributeDescriptions = &vattr;
+
+        VkPipelineInputAssemblyStateCreateInfo sias = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+        sias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+        VkViewport svp = { 0.0f, 0.0f, (float)SHADOW_MAP_SIZE, (float)SHADOW_MAP_SIZE, 0.0f, 1.0f };
+        VkRect2D ssc = { {0, 0}, {SHADOW_MAP_SIZE, SHADOW_MAP_SIZE} };
+        VkPipelineViewportStateCreateInfo svps = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+        svps.viewportCount = 1;
+        svps.pViewports = &svp;
+        svps.scissorCount = 1;
+        svps.pScissors = &ssc;
+
+        VkPipelineRasterizationStateCreateInfo srs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+        srs.polygonMode = VK_POLYGON_MODE_FILL;
+        srs.cullMode = VK_CULL_MODE_NONE;
+        srs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        srs.depthBiasEnable = VK_TRUE;
+        srs.depthBiasConstantFactor = 2.0f;
+        srs.depthBiasSlopeFactor = 1.8f;
+        srs.lineWidth = 1.0f;
+
+        VkPipelineMultisampleStateCreateInfo sms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+        sms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+        VkPipelineDepthStencilStateCreateInfo sdss = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+        sdss.depthTestEnable = VK_TRUE;
+        sdss.depthWriteEnable = VK_TRUE;
+        sdss.depthCompareOp = VK_COMPARE_OP_LESS;
+
+        VkPipelineColorBlendStateCreateInfo scbs = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+        scbs.attachmentCount = 0;
+
+        VkGraphicsPipelineCreateInfo sgpci = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+        sgpci.stageCount = 1;
+        sgpci.pStages = &sStage;
+        sgpci.pVertexInputState = &svis;
+        sgpci.pInputAssemblyState = &sias;
+        sgpci.pViewportState = &svps;
+        sgpci.pRasterizationState = &srs;
+        sgpci.pMultisampleState = &sms;
+        sgpci.pDepthStencilState = &sdss;
+        sgpci.pColorBlendState = &scbs;
+        sgpci.layout = m_shadowPipeLayout;
+        sgpci.renderPass = m_shadowRenderPass;
+        sgpci.subpass = 0;
+        if (pfnCreateGraphicsPipelines(m_device, VK_NULL_HANDLE, 1, &sgpci, nullptr, &m_shadowPipeline) != VK_SUCCESS) return false;
+    }
+
+    // Create persistently-mapped SsaoUBO buffer (4 viewport slots x 256 bytes)
+    if (!createBuffer(4 * kSsaoUboStride, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      m_ssaoUboBuf, m_ssaoUboMem)) {
+        return false;
+    }
+    void* mappedUbo = nullptr;
+    if (pfnMapMemory(m_device, m_ssaoUboMem, 0, 4 * kSsaoUboStride, 0, &mappedUbo) != VK_SUCCESS) return false;
+    m_ssaoUboMapped = reinterpret_cast<uint8_t*>(mappedUbo);
+
+    // Pass 1 layout: binding 0 = uDepth, binding 1 = uShadowMap, binding 2 = SsaoUBO (dynamic)
+    VkDescriptorSetLayoutBinding bRaw[3] = {};
+    bRaw[0].binding = 0;
+    bRaw[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bRaw[0].descriptorCount = 1;
+    bRaw[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    bRaw[1].binding = 1;
+    bRaw[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bRaw[1].descriptorCount = 1;
+    bRaw[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    bRaw[2].binding = 2;
+    bRaw[2].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    bRaw[2].descriptorCount = 1;
+    bRaw[2].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     VkDescriptorSetLayoutCreateInfo dslci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-    dslci.bindingCount = 1;
-    dslci.pBindings = &bRaw;
+    dslci.bindingCount = 3;
+    dslci.pBindings = bRaw;
     if (pfnCreateDescriptorSetLayout(m_device, &dslci, nullptr, &m_ssaoDescLayout) != VK_SUCCESS) return false;
 
     // Pass 2 layout: binding 0 = uSsaoRaw, binding 1 = uDepth
@@ -2783,11 +3028,14 @@ bool VkBackend::createSsaoResources() {
     bdslci.pBindings = bBlur;
     if (pfnCreateDescriptorSetLayout(m_device, &bdslci, nullptr, &m_ssaoBlurDescLayout) != VK_SUCCESS) return false;
 
-    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6 };
+    VkDescriptorPoolSize ps[2] = {
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 4 }
+    };
     VkDescriptorPoolCreateInfo dpci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     dpci.maxSets = 3;
-    dpci.poolSizeCount = 1;
-    dpci.pPoolSizes = &ps;
+    dpci.poolSizeCount = 2;
+    dpci.pPoolSizes = ps;
     if (pfnCreateDescriptorPool(m_device, &dpci, nullptr, &m_ssaoDescPool) != VK_SUCCESS) return false;
 
     VkDescriptorSetLayout layouts[3] = { m_ssaoDescLayout, m_ssaoDescLayout, m_ssaoBlurDescLayout };
@@ -2801,16 +3049,10 @@ bool VkBackend::createSsaoResources() {
     m_ssaoOffscreenDepthDescSet = sets[1];
     m_ssaoBlurDescSet = sets[2];
 
-    // Pass 1 pipeline layout (raw SSAO -> R8_UNORM)
-    VkPushConstantRange pcr = {};
-    pcr.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-    pcr.offset = 0;
-    pcr.size = sizeof(SsaoPushConst);
+    // Pass 1 pipeline layout (raw SSAO + Shadow -> R8_UNORM, uses dynamic UBO)
     VkPipelineLayoutCreateInfo plci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     plci.setLayoutCount = 1;
     plci.pSetLayouts = &m_ssaoDescLayout;
-    plci.pushConstantRangeCount = 1;
-    plci.pPushConstantRanges = &pcr;
     if (pfnCreatePipelineLayout(m_device, &plci, nullptr, &m_ssaoPipeLayout) != VK_SUCCESS) return false;
 
     // Pass 2 pipeline layout (bilateral blur -> multiplicative blend onto color)
@@ -3001,6 +3243,17 @@ void VkBackend::destroySsaoRawTarget() {
 void VkBackend::destroySsaoResources() {
     if (!m_device) return;
     destroySsaoRawTarget();
+    if (m_shadowPipeline)     { pfnDestroyPipeline(m_device, m_shadowPipeline, nullptr); m_shadowPipeline = VK_NULL_HANDLE; }
+    if (m_shadowVertShader)   { pfnDestroyShaderModule(m_device, m_shadowVertShader, nullptr); m_shadowVertShader = VK_NULL_HANDLE; }
+    if (m_shadowPipeLayout)   { pfnDestroyPipelineLayout(m_device, m_shadowPipeLayout, nullptr); m_shadowPipeLayout = VK_NULL_HANDLE; }
+    if (m_shadowFB)           { pfnDestroyFramebuffer(m_device, m_shadowFB, nullptr); m_shadowFB = VK_NULL_HANDLE; }
+    if (m_shadowRenderPass)   { pfnDestroyRenderPass(m_device, m_shadowRenderPass, nullptr); m_shadowRenderPass = VK_NULL_HANDLE; }
+    if (m_shadowView)         { pfnDestroyImageView(m_device, m_shadowView, nullptr); m_shadowView = VK_NULL_HANDLE; }
+    if (m_shadowImg)          { pfnDestroyImage(m_device, m_shadowImg, nullptr); m_shadowImg = VK_NULL_HANDLE; }
+    if (m_shadowMem)          { pfnFreeMemory(m_device, m_shadowMem, nullptr); m_shadowMem = VK_NULL_HANDLE; }
+    if (m_ssaoUboMapped && m_ssaoUboMem) { pfnUnmapMemory(m_device, m_ssaoUboMem); m_ssaoUboMapped = nullptr; }
+    if (m_ssaoUboBuf)         { pfnDestroyBuffer(m_device, m_ssaoUboBuf, nullptr); m_ssaoUboBuf = VK_NULL_HANDLE; }
+    if (m_ssaoUboMem)         { pfnFreeMemory(m_device, m_ssaoUboMem, nullptr); m_ssaoUboMem = VK_NULL_HANDLE; }
     if (m_ssaoBlurPipeline)   { pfnDestroyPipeline(m_device, m_ssaoBlurPipeline, nullptr); m_ssaoBlurPipeline = VK_NULL_HANDLE; }
     if (m_ssaoPipeline)       { pfnDestroyPipeline(m_device, m_ssaoPipeline, nullptr); m_ssaoPipeline = VK_NULL_HANDLE; }
     if (m_ssaoBlurFragShader) { pfnDestroyShaderModule(m_device, m_ssaoBlurFragShader, nullptr); m_ssaoBlurFragShader = VK_NULL_HANDLE; }
@@ -3024,23 +3277,47 @@ void VkBackend::destroySsaoResources() {
 }
 
 void VkBackend::updateSsaoDepthDescriptor(bool offscreen) {
-    if (!m_device || !m_ssaoSampler) return;
+    if (!m_device || !m_ssaoSampler || !m_shadowView || !m_ssaoUboBuf) return;
     VkDescriptorSet dst = offscreen ? m_ssaoOffscreenDepthDescSet : m_ssaoDepthDescSet;
     VkImageView view = offscreen ? m_offscreenDepthView : m_depthView;
     if (!dst || !view) return;
 
-    VkDescriptorImageInfo dii = {};
-    dii.sampler = m_ssaoSampler;
-    dii.imageView = view;
-    dii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkDescriptorImageInfo dii[2] = {};
+    dii[0].sampler = m_ssaoSampler;
+    dii[0].imageView = view;
+    dii[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    dii[1].sampler = m_ssaoSampler;
+    dii[1].imageView = m_shadowView;
+    dii[1].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-    VkWriteDescriptorSet w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-    w.dstSet = dst;
-    w.dstBinding = 0;
-    w.descriptorCount = 1;
-    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    w.pImageInfo = &dii;
-    pfnUpdateDescriptorSets(m_device, 1, &w, 0, nullptr);
+    VkDescriptorBufferInfo dbi = {};
+    dbi.buffer = m_ssaoUboBuf;
+    dbi.offset = 0;
+    dbi.range = sizeof(SsaoUboData);
+
+    VkWriteDescriptorSet w[3] = {};
+    w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w[0].dstSet = dst;
+    w[0].dstBinding = 0;
+    w[0].descriptorCount = 1;
+    w[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w[0].pImageInfo = &dii[0];
+
+    w[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w[1].dstSet = dst;
+    w[1].dstBinding = 1;
+    w[1].descriptorCount = 1;
+    w[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w[1].pImageInfo = &dii[1];
+
+    w[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w[2].dstSet = dst;
+    w[2].dstBinding = 2;
+    w[2].descriptorCount = 1;
+    w[2].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    w[2].pBufferInfo = &dbi;
+
+    pfnUpdateDescriptorSets(m_device, 3, w, 0, nullptr);
     m_ssaoBlurBoundDepth = VK_NULL_HANDLE;
 }
 
@@ -3076,7 +3353,7 @@ void VkBackend::updateSsaoBlurDescriptor(VkImageView depthView) {
 }
 
 void VkBackend::recordSsaoView(int vx, int vy, int vw, int vh, const PipelineStateKey& key, const SceneUBO& ubo) {
-    if (!isSsaoEnabled()) return;
+    if (!isSsaoEnabled() && !isSoftShadowsEnabled()) return;
     if (!key.depthTest || !key.depthWrite || vw < 64 || vh < 64) return;
     // Only capture 3D projections (perspective has proj[11] == -1; 3D ortho draws solid triangles)
     bool isPersp = (fabsf(ubo.proj[11] + 1.0f) < 0.01f && fabsf(ubo.proj[15]) < 0.01f);
@@ -3102,6 +3379,148 @@ void VkBackend::recordSsaoView(int vx, int vy, int vw, int vh, const PipelineSta
     }
 }
 
+void VkBackend::recordShadowDraw(VkBuffer vb, uint32_t firstVertex, uint32_t vertexCount,
+                                 const PipelineStateKey& key, const SceneUBO& ubo, const float* staticModelMat) {
+    if (!isSoftShadowsEnabled() || !m_shadowPipeline || !vb || vertexCount == 0) return;
+    if (!key.depthTest || !key.depthWrite || key.topology != 0 || key.blendEnable) return;
+    // Only capture 3D perspective draws (skip 2D HUD/UI/ortho overlays)
+    if (fabsf(ubo.proj[11] + 1.0f) >= 0.01f || fabsf(ubo.proj[15]) >= 0.01f) return;
+    if (m_shadowDraws.size() >= 8192u) return;
+
+    ShadowDrawCmd cmd = {};
+    cmd.vb = vb;
+    cmd.firstVertex = firstVertex;
+    cmd.vertexCount = vertexCount;
+    if (staticModelMat) {
+        memcpy(cmd.mv, staticModelMat, sizeof(cmd.mv));
+    } else {
+        // Dynamic vertices in f.vb are already pre-transformed into camera view space (identity MV)
+        static const float kIdent[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+        memcpy(cmd.mv, kIdent, sizeof(cmd.mv));
+    }
+    m_shadowDraws.push_back(cmd);
+}
+
+void VkBackend::recordShadowMapPass(VkCommandBuffer cmd) {
+    if (!m_shadowRenderPass || !m_shadowFB || !m_shadowPipeline) return;
+
+    // Build overhead orthographic shadow matrix centered on camera focus point (16m x 16m coverage)
+    bool hasMatrix = false;
+    if (isSoftShadowsEnabled() && m_hasCamViewMat && !m_shadowDraws.empty()) {
+        float invV[16];
+        if (invertMat4f(m_camViewMat, invV)) {
+            // Camera world position & forward vector (-Z in camera space)
+            float camX = invV[12], camY = invV[13], camZ = invV[14];
+            float fwdX = -invV[8], fwdY = -invV[9], fwdZ = -invV[10];
+            float cx = camX + fwdX * 6.0f;
+            float cy = 0.0f; // Fixed world floor reference so zooming/tilting NEVER pops roofs/cages in & out!
+            float cz = camZ + fwdZ * 6.0f;
+
+            // Snap center XZ to shadow texel size (28m / 2048) to prevent shadow swimming during camera moves
+            const float halfExt = 14.0f;
+            const float texelWorld = (2.0f * halfExt) / (float)SHADOW_MAP_SIZE;
+            cx = floorf(cx / texelWorld + 0.5f) * texelWorld;
+            cz = floorf(cz / texelWorld + 0.5f) * texelWorld;
+
+            // User-adjustable overhead light direction (azimuth 0..360 deg, tilt 0..55 deg from straight up)
+            constexpr float kDeg2Rad = 0.0174532925f;
+            float azRad   = g_vkShadowAzimuthDeg * kDeg2Rad;
+            float tiltRad = g_vkShadowTiltDeg * kDeg2Rad;
+            float sinT    = sinf(tiltRad);
+            float lx = sinT * cosf(azRad);
+            float ly = cosf(tiltRad);
+            float lz = sinT * sinf(azRad);
+            float lLen = sqrtf(lx * lx + ly * ly + lz * lz);
+            if (lLen > 1e-5f) { lx /= lLen; ly /= lLen; lz /= lLen; }
+
+            // Store view-space light dir for ssao.frag surface normal mask
+            float vlx = m_camViewMat[0] * lx + m_camViewMat[4] * ly + m_camViewMat[8]  * lz;
+            float vly = m_camViewMat[1] * lx + m_camViewMat[5] * ly + m_camViewMat[9]  * lz;
+            float vlz = m_camViewMat[2] * lx + m_camViewMat[6] * ly + m_camViewMat[10] * lz;
+            float vlLen = sqrtf(vlx * vlx + vly * vly + vlz * vlz);
+            if (vlLen > 1e-5f) { vlx /= vlLen; vly /= vlLen; vlz /= vlLen; }
+            m_shadowLightDirView[0] = vlx;
+            m_shadowLightDirView[1] = vly;
+            m_shadowLightDirView[2] = vlz;
+
+            // Fixed world-space light height (adjustable 3m..22m in Shadow Settings; default 10m = above Hell in a Cell!)
+            const float lightDist = g_vkShadowHeightM;
+            float ex = cx + lx * lightDist;
+            float ey = cy + ly * lightDist;
+            float ez = cz + lz * lightDist;
+
+            // Light lookAt matrix (forward = -lightDir, upRef = (0, 0, -1))
+            float fx = -lx, fy = -ly, fz = -lz;
+            float ux = 0.0f, uy = 0.0f, uz = -1.0f;
+            // right = normalize(cross(f, upRef))
+            float rx = fy * uz - fz * uy;
+            float ry = fz * ux - fx * uz;
+            float rz = fx * uy - fy * ux;
+            float rLen = sqrtf(rx * rx + ry * ry + rz * rz);
+            if (rLen > 1e-5f) { rx /= rLen; ry /= rLen; rz /= rLen; }
+            // trueUp = cross(r, f)
+            float tux = ry * fz - rz * fy;
+            float tuy = rz * fx - rx * fz;
+            float tuz = rx * fy - ry * fx;
+
+            float lView[16] = {
+                rx,  tux, -fx, 0.0f,
+                ry,  tuy, -fy, 0.0f,
+                rz,  tuz, -fz, 0.0f,
+                -(rx * ex + ry * ey + rz * ez),
+                -(tux * ex + tuy * ey + tuz * ez),
+                +(fx * ex + fy * ey + fz * ez),
+                1.0f
+            };
+
+            // Vulkan ortho projection (z in [0, 1], Y-down to match texture UV directly)
+            const float zNear = 0.2f;
+            const float zFar  = lightDist + 8.0f;
+            float lProj[16] = {};
+            lProj[0]  =  1.0f / halfExt;
+            lProj[5]  = -1.0f / halfExt;
+            lProj[10] = -1.0f / (zFar - zNear);
+            lProj[14] = -zNear / (zFar - zNear);
+            lProj[15] =  1.0f;
+
+            float lVP[16];
+            mulMat4f(lProj, lView, lVP);
+            mulMat4f(lVP, invV, m_shadowViewToLight);
+            hasMatrix = true;
+        }
+    }
+
+    VkClearValue clearDepth = {};
+    clearDepth.depthStencil.depth = 1.0f;
+    VkRenderPassBeginInfo rpbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    rpbi.renderPass = m_shadowRenderPass;
+    rpbi.framebuffer = m_shadowFB;
+    rpbi.renderArea.offset = { 0, 0 };
+    rpbi.renderArea.extent = { SHADOW_MAP_SIZE, SHADOW_MAP_SIZE };
+    rpbi.clearValueCount = 1;
+    rpbi.pClearValues = &clearDepth;
+    pfnCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+
+    if (hasMatrix) {
+        pfnCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_shadowPipeline);
+        VkBuffer boundVb = VK_NULL_HANDLE;
+        VkDeviceSize zeroOff = 0;
+        for (const auto& d : m_shadowDraws) {
+            if (d.vb != boundVb) {
+                pfnCmdBindVertexBuffers(cmd, 0, 1, &d.vb, &zeroOff);
+                boundVb = d.vb;
+            }
+            float lightMVP[16];
+            mulMat4f(m_shadowViewToLight, d.mv, lightMVP);
+            pfnCmdPushConstants(cmd, m_shadowPipeLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, 64, lightMVP);
+            pfnCmdDraw(cmd, d.vertexCount, 1, d.firstVertex, 0);
+        }
+    }
+
+    pfnCmdEndRenderPass(cmd);
+    m_shadowMapRendered = hasMatrix;
+}
+
 void VkBackend::recordSsaoPass(VkCommandBuffer cmd) {
     VkImage depthImg = m_frameIsOffscreen ? m_offscreenDepthImg : m_depthImage;
     VkImageView depthView = m_frameIsOffscreen ? m_offscreenDepthView : m_depthView;
@@ -3110,9 +3529,12 @@ void VkBackend::recordSsaoPass(VkCommandBuffer cmd) {
         : ((m_curImageIdx < m_ssaoFramebuffers.size()) ? m_ssaoFramebuffers[m_curImageIdx] : VK_NULL_HANDLE);
     VkDescriptorSet desc = m_frameIsOffscreen ? m_ssaoOffscreenDepthDescSet : m_ssaoDepthDescSet;
     VkExtent2D ext = activeExtent();
-    if (!depthImg || !depthView || !fb || !desc || !m_ssaoBlurPipeline || ext.width == 0 || ext.height == 0) return;
+    if (!depthImg || !depthView || !fb || !desc || !m_ssaoBlurPipeline || !m_ssaoUboMapped || ext.width == 0 || ext.height == 0) return;
     if (!ensureSsaoRawTarget(ext.width, ext.height)) return;
     updateSsaoBlurDescriptor(depthView);
+
+    // 0. Render (or clear) the 2048x2048 overhead shadow map -> auto-transitions to SHADER_READ_ONLY_OPTIMAL
+    recordShadowMapPass(cmd);
 
     // 1. Transition depth image: DEPTH_STENCIL_ATTACHMENT_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL
     VkImageMemoryBarrier bToRead = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
@@ -3129,7 +3551,7 @@ void VkBackend::recordSsaoPass(VkCommandBuffer cmd) {
                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                           0, 0, nullptr, 0, nullptr, 1, &bToRead);
 
-    // 2. Pass 1: Render raw 16-tap IGN-rotated SSAO into R8_UNORM buffer (auto-transitions to SHADER_READ_ONLY_OPTIMAL)
+    // 2. Pass 1: Render raw SSAO + Overhead Shadow Map PCF into R8_UNORM buffer (auto-transitions to SHADER_READ_ONLY_OPTIMAL)
     VkClearValue rawClear = {};
     rawClear.color.float32[0] = 1.0f;
     VkRenderPassBeginInfo rawRpbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
@@ -3142,11 +3564,13 @@ void VkBackend::recordSsaoPass(VkCommandBuffer cmd) {
     pfnCmdBeginRenderPass(cmd, &rawRpbi, VK_SUBPASS_CONTENTS_INLINE);
 
     pfnCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_ssaoPipeline);
-    pfnCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_ssaoPipeLayout, 0, 1, &desc, 0, nullptr);
 
+    uint32_t slotIdx = 0;
     for (const auto& v : m_ssaoViews) {
-        SsaoPushConst pc = {};
-        if (!invertMat4f(v.proj, pc.invProj)) continue;
+        if (slotIdx >= 4u) break;
+        SsaoUboData uboData = {};
+        if (!invertMat4f(v.proj, uboData.invProj)) continue;
+        memcpy(uboData.viewToLight, m_shadowViewToLight, sizeof(uboData.viewToLight));
 
         int topY = (int)ext.height - (v.vy + v.vh);
         int x0 = std::max(0, v.vx);
@@ -3169,16 +3593,25 @@ void VkBackend::recordSsaoPass(VkCommandBuffer cmd) {
         sc.extent = { (uint32_t)(x1 - x0), (uint32_t)(y1 - y0) };
         pfnCmdSetScissor(cmd, 0, 1, &sc);
 
-        pc.vpRect[0] = (float)v.vx;
-        pc.vpRect[1] = (float)topY;
-        pc.vpRect[2] = 1.0f / (float)v.vw;
-        pc.vpRect[3] = 1.0f / (float)v.vh;
-        pc.params[0] = 1.0f / (float)ext.width;
-        pc.params[1] = 1.0f / (float)ext.height;
-        pc.params[2] = 0.55f; // world-space radius (meters)
-        pc.params[3] = 0.85f; // contact shadow & crease depth strength
+        uboData.vpRect[0] = (float)v.vx;
+        uboData.vpRect[1] = (float)topY;
+        uboData.vpRect[2] = 1.0f / (float)v.vw;
+        uboData.vpRect[3] = 1.0f / (float)v.vh;
+        uboData.params[0] = 1.0f / (float)ext.width;
+        uboData.params[1] = 1.0f / (float)ext.height;
+        uboData.params[2] = 0.55f; // world-space AO radius (meters)
+        uboData.params[3] = isSsaoEnabled() ? 0.85f : 0.0f;
 
-        pfnCmdPushConstants(cmd, m_ssaoPipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+        uboData.shadowParams[0] = m_shadowLightDirView[0];
+        uboData.shadowParams[1] = m_shadowLightDirView[1];
+        uboData.shadowParams[2] = m_shadowLightDirView[2];
+        uboData.shadowParams[3] = (isSoftShadowsEnabled() && m_shadowMapRendered && v.isPersp) ? g_vkShadowStrength : 0.0f;
+
+        uint32_t dynOff = static_cast<uint32_t>(slotIdx * kSsaoUboStride);
+        memcpy(m_ssaoUboMapped + dynOff, &uboData, sizeof(uboData));
+        ++slotIdx;
+
+        pfnCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_ssaoPipeLayout, 0, 1, &desc, 1, &dynOff);
         pfnCmdDraw(cmd, 3, 1, 0, 0);
     }
 

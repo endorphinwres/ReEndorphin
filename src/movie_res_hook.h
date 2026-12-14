@@ -106,6 +106,7 @@ static constexpr int kCtrlIdSlowMoChk    = 0x7F06;
 static constexpr int kCtrlIdSlowStartEd  = 0x7F07;
 static constexpr int kCtrlIdSlowEndEd    = 0x7F08;
 static constexpr int kCtrlIdSlowSpeedCmb = 0x7F09;
+static constexpr int kCtrlIdOurLabelBase = 0x7F10;
 
 static constexpr int kFmtMp4H264 = 0;
 static constexpr int kFmtAviVfw  = 1;
@@ -259,8 +260,8 @@ static uint32_t getEditUint(HWND hDlg, int ctrlId, uint32_t fallback) {
 
 static void updateFormatHint(HWND hDlg, int fmtIdx) {
     const char* msg = (fmtIdx == kFmtMp4H264)
-        ? "H.264 MP4 (plays in Media Player, Discord, YouTube, VLC). Native Vulkan offscreen render."
-        : "Legacy AVI (opens VFW codec picker, saves as .avi). Native Vulkan offscreen render.";
+        ? "H.264 MP4 (Discord, YouTube, VLC) - Native Vulkan GPU offscreen render."
+        : "Legacy AVI (opens VFW codec picker, saves as .avi) - Native Vulkan render.";
     SetDlgItemTextA(hDlg, kCtrlIdHintStatic, msg);
 }
 
@@ -304,8 +305,182 @@ static void syncSlowMoControls(HWND hDlg) {
     if (hSp) EnableWindow(hSp, subEn);
 }
 
+// ---- Exact 1:1 Endorphin 2.7 Property Editor Theme for Export Options ----
+static constexpr COLORREF kExpColHdrLeft  = RGB(48, 50, 56);   // #303238
+static constexpr COLORREF kExpColHdrRight = RGB(98, 102, 117); // #626675
+static constexpr COLORREF kExpColBg       = RGB(98, 102, 117); // #626675
+static constexpr COLORREF kExpColEditBg   = RGB(77, 79, 86);   // #4D4F56
+static constexpr COLORREF kExpColBtnBg    = RGB(86, 90, 104);
+static constexpr COLORREF kExpColBtnPress = RGB(68, 72, 84);
+static constexpr COLORREF kExpColAccent   = RGB(71, 106, 150);
+static constexpr COLORREF kExpColText     = RGB(242, 244, 248);
+static constexpr COLORREF kExpColMuted    = RGB(175, 180, 192);
+static constexpr COLORREF kExpColBevelWht = RGB(255, 255, 255);
+static constexpr COLORREF kExpColBevelMid = RGB(160, 160, 160);
+static constexpr COLORREF kExpColBevelDrk = RGB(105, 105, 105);
+static constexpr int      kExpHdrH        = 22;
+
+static HBRUSH g_expBrBg     = nullptr;
+static HBRUSH g_expBrEditBg = nullptr;
+static HFONT  g_expFont     = nullptr;
+
+static void ensureExportTheme() {
+    if (!g_expBrBg)     g_expBrBg     = CreateSolidBrush(kExpColBg);
+    if (!g_expBrEditBg) g_expBrEditBg = CreateSolidBrush(kExpColEditBg);
+    if (!g_expFont) {
+        g_expFont = CreateFontA(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, "Tahoma");
+    }
+}
+
+static void drawExportFrameAndTitle(HDC hdc, int w, int h, const char* title) {
+    ensureExportTheme();
+    int r0 = GetRValue(kExpColHdrLeft),  g0 = GetGValue(kExpColHdrLeft),  b0 = GetBValue(kExpColHdrLeft);
+    int r1 = GetRValue(kExpColHdrRight), g1 = GetGValue(kExpColHdrRight), b1 = GetBValue(kExpColHdrRight);
+    int tw = (w > 4) ? (w - 4) : 1;
+    int denom = (tw > 1) ? (tw - 1) : 1;
+    for (int i = 0; i < tw; ++i) {
+        RECT strip = { 2 + i, 2, 3 + i, kExpHdrH - 1 };
+        HBRUSH br = CreateSolidBrush(RGB(r0 + (r1 - r0) * i / denom,
+                                         g0 + (g1 - g0) * i / denom,
+                                         b0 + (b1 - b0) * i / denom));
+        FillRect(hdc, &strip, br);
+        DeleteObject(br);
+    }
+
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, kExpColText);
+    HFONT oldF = reinterpret_cast<HFONT>(SelectObject(hdc, g_expFont));
+    RECT trc = { 8, 2, w - 26, kExpHdrH - 1 };
+    DrawTextA(hdc, title, -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(hdc, oldF);
+
+    HPEN penX = CreatePen(PS_SOLID, 1, kExpColText);
+    HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(hdc, penX));
+    int cx = w - 12, cy = kExpHdrH / 2;
+    MoveToEx(hdc, cx - 3, cy - 3, nullptr); LineTo(hdc, cx + 4, cy + 4);
+    MoveToEx(hdc, cx + 3, cy - 3, nullptr); LineTo(hdc, cx - 4, cy + 4);
+    SelectObject(hdc, oldPen);
+    DeleteObject(penX);
+
+    HPEN pMid = CreatePen(PS_SOLID, 1, kExpColBevelMid);
+    HPEN pDrk = CreatePen(PS_SOLID, 1, kExpColBevelDrk);
+    HPEN pWht = CreatePen(PS_SOLID, 1, kExpColBevelWht);
+
+    oldPen = reinterpret_cast<HPEN>(SelectObject(hdc, pMid));
+    MoveToEx(hdc, 2, kExpHdrH - 1, nullptr); LineTo(hdc, w - 2, kExpHdrH - 1);
+    MoveToEx(hdc, 0, h - 1, nullptr); LineTo(hdc, 0, 0); LineTo(hdc, w, 0);
+
+    SelectObject(hdc, pDrk);
+    MoveToEx(hdc, 2, kExpHdrH, nullptr); LineTo(hdc, w - 2, kExpHdrH);
+    MoveToEx(hdc, w - 1, 0, nullptr); LineTo(hdc, w - 1, h - 1); LineTo(hdc, -1, h - 1);
+
+    SelectObject(hdc, pWht);
+    MoveToEx(hdc, 1, h - 2, nullptr); LineTo(hdc, 1, 1); LineTo(hdc, w - 1, 1);
+    MoveToEx(hdc, w - 2, 1, nullptr); LineTo(hdc, w - 2, h - 2); LineTo(hdc, 0, h - 2);
+
+    SelectObject(hdc, oldPen);
+    DeleteObject(pMid); DeleteObject(pDrk); DeleteObject(pWht);
+}
+
 static LRESULT CALLBACK movieResDlgProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     WNDPROC prevProc = g_origDlgProc;
+    if (msg == WM_ERASEBKGND) {
+        ensureExportTheme();
+        HDC hdc = reinterpret_cast<HDC>(wParam);
+        RECT rc = {};
+        GetClientRect(hWnd, &rc);
+        FillRect(hdc, &rc, g_expBrBg);
+        drawExportFrameAndTitle(hdc, rc.right, rc.bottom, "Export Options");
+        return 1;
+    }
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hWnd, &ps);
+        ensureExportTheme();
+        RECT rc = {};
+        GetClientRect(hWnd, &rc);
+        FillRect(hdc, &rc, g_expBrBg);
+        drawExportFrameAndTitle(hdc, rc.right, rc.bottom, "Export Options");
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+    if (msg == WM_NCHITTEST) {
+        POINT pt = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+        ScreenToClient(hWnd, &pt);
+        RECT rc = {};
+        GetClientRect(hWnd, &rc);
+        if (pt.y >= 0 && pt.y < kExpHdrH) {
+            return (pt.x >= rc.right - 24) ? HTCLIENT : HTCAPTION;
+        }
+        return HTCLIENT;
+    }
+    if (msg == WM_LBUTTONUP) {
+        POINT pt = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+        RECT rc = {};
+        GetClientRect(hWnd, &rc);
+        if (pt.y >= 0 && pt.y < kExpHdrH && pt.x >= rc.right - 24) {
+            SendMessageA(hWnd, WM_COMMAND, MAKEWPARAM(IDCANCEL, BN_CLICKED), 0);
+            return 0;
+        }
+    }
+    if (msg == WM_CTLCOLORDLG || msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLORBTN) {
+        ensureExportTheme();
+        HDC hdc = reinterpret_cast<HDC>(wParam);
+        HWND ctl = reinterpret_cast<HWND>(lParam);
+        bool disabled = (ctl && !IsWindowEnabled(ctl));
+        if (ctl) {
+            char cls[32] = {};
+            GetClassNameA(ctl, cls, static_cast<int>(sizeof(cls)));
+            if (_stricmp(cls, "Edit") == 0 || _stricmp(cls, "ComboBox") == 0) {
+                if (disabled) {
+                    // Disabled Win32 edits/combos force COLOR_GRAYTEXT (109,109,109) — use light slate so text stays crisp!
+                    static HBRUSH s_brDisEdit = CreateSolidBrush(RGB(206, 210, 218));
+                    SetBkColor(hdc, RGB(206, 210, 218));
+                    return reinterpret_cast<INT_PTR>(s_brDisEdit);
+                }
+                // Read-only Edit (honors SetTextColor cleanly on dark slate!)
+                SetTextColor(hdc, kExpColMuted);
+                SetBkColor(hdc, kExpColEditBg);
+                return reinterpret_cast<INT_PTR>(g_expBrEditBg);
+            }
+        }
+        SetTextColor(hdc, disabled ? kExpColMuted : kExpColText);
+        SetBkColor(hdc, kExpColBg);
+        return reinterpret_cast<INT_PTR>(g_expBrBg);
+    }
+    if (msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORLISTBOX) {
+        ensureExportTheme();
+        HDC hdc = reinterpret_cast<HDC>(wParam);
+        HWND ctl = reinterpret_cast<HWND>(lParam);
+        bool disabled = (ctl && !IsWindowEnabled(ctl));
+        SetTextColor(hdc, disabled ? kExpColMuted : kExpColText);
+        SetBkColor(hdc, kExpColEditBg);
+        return reinterpret_cast<INT_PTR>(g_expBrEditBg);
+    }
+    if (msg == WM_DRAWITEM) {
+        auto* dis = reinterpret_cast<LPDRAWITEMSTRUCT>(lParam);
+        if (dis && dis->CtlType == ODT_BUTTON && (dis->CtlID == IDOK || dis->CtlID == IDCANCEL)) {
+            ensureExportTheme();
+            bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+            COLORREF bg = pressed ? kExpColBtnPress : ((dis->CtlID == IDOK) ? kExpColAccent : kExpColBtnBg);
+            HBRUSH br = CreateSolidBrush(bg);
+            FillRect(dis->hDC, &dis->rcItem, br);
+            DeleteObject(br);
+            HBRUSH brB = CreateSolidBrush(kExpColBevelDrk);
+            FrameRect(dis->hDC, &dis->rcItem, brB);
+            DeleteObject(brB);
+            char txt[64] = {};
+            GetWindowTextA(dis->hwndItem, txt, static_cast<int>(sizeof(txt)));
+            SetBkMode(dis->hDC, TRANSPARENT);
+            SetTextColor(dis->hDC, kExpColText);
+            HFONT oldF = reinterpret_cast<HFONT>(SelectObject(dis->hDC, g_expFont));
+            DrawTextA(dis->hDC, txt, -1, &dis->rcItem, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(dis->hDC, oldF);
+            return TRUE;
+        }
+    }
     if (msg == WM_COMMAND) {
         int id = LOWORD(wParam);
         int code = HIWORD(wParam);
@@ -423,7 +598,7 @@ static void injectMovieResControls(HWND hDlg) {
     // Row 1: Format selector
     makeCtrl(0, "STATIC", "Format:",
              WS_CHILD | WS_VISIBLE | SS_LEFT,
-             15, 275, 28, 10, -1);
+             15, 275, 28, 10, kCtrlIdOurLabelBase + 0);
 
     HWND hFmt = makeCtrl(0, "COMBOBOX", "",
                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
@@ -432,7 +607,7 @@ static void injectMovieResControls(HWND hDlg) {
     // Row 2: Resolution preset + Width + Height
     makeCtrl(0, "STATIC", "Size:",
              WS_CHILD | WS_VISIBLE | SS_LEFT,
-             15, 294, 25, 10, -1);
+             15, 294, 25, 10, kCtrlIdOurLabelBase + 1);
 
     HWND hCmb = makeCtrl(0, "COMBOBOX", "",
                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
@@ -440,7 +615,7 @@ static void injectMovieResControls(HWND hDlg) {
 
     makeCtrl(0, "STATIC", "Width:",
              WS_CHILD | WS_VISIBLE | SS_LEFT,
-             169, 294, 24, 10, -1);
+             169, 294, 24, 10, kCtrlIdOurLabelBase + 2);
 
     makeCtrl(WS_EX_CLIENTEDGE, "EDIT", "",
              WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
@@ -448,7 +623,7 @@ static void injectMovieResControls(HWND hDlg) {
 
     makeCtrl(0, "STATIC", "Height:",
              WS_CHILD | WS_VISIBLE | SS_LEFT,
-             239, 294, 26, 10, -1);
+             239, 294, 26, 10, kCtrlIdOurLabelBase + 3);
 
     makeCtrl(WS_EX_CLIENTEDGE, "EDIT", "",
              WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
@@ -461,7 +636,7 @@ static void injectMovieResControls(HWND hDlg) {
 
     makeCtrl(0, "STATIC", "Frames:",
              WS_CHILD | WS_VISIBLE | SS_LEFT,
-             82, 312, 26, 10, -1);
+             82, 312, 26, 10, kCtrlIdOurLabelBase + 4);
 
     makeCtrl(WS_EX_CLIENTEDGE, "EDIT", "",
              WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
@@ -469,7 +644,7 @@ static void injectMovieResControls(HWND hDlg) {
 
     makeCtrl(0, "STATIC", "to",
              WS_CHILD | WS_VISIBLE | SS_CENTER,
-             146, 312, 10, 10, -1);
+             146, 312, 10, 10, kCtrlIdOurLabelBase + 5);
 
     makeCtrl(WS_EX_CLIENTEDGE, "EDIT", "",
              WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
@@ -477,7 +652,7 @@ static void injectMovieResControls(HWND hDlg) {
 
     makeCtrl(0, "STATIC", "Speed:",
              WS_CHILD | WS_VISIBLE | SS_LEFT,
-             198, 312, 24, 10, -1);
+             198, 312, 24, 10, kCtrlIdOurLabelBase + 6);
 
     HWND hSlowSpd = makeCtrl(0, "COMBOBOX", "",
                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
@@ -532,10 +707,138 @@ static void injectMovieResControls(HWND hDlg) {
     }
     syncSlowMoControls(hDlg);
 
+    // Apply 1:1 Property Editor chrome + compact Movie-only layout (hide unused FBX/BVH sections)
+    ensureExportTheme();
+    RECT clRc = {};
+    GetClientRect(hDlg, &clRc);
+    RECT winRc = {};
+    GetWindowRect(hDlg, &winRc);
+
+    // Locate the Animation groupbox & Movie Output groupbox in client coordinates before stripping frame
+    auto getChildClientRect = [&](HWND c) -> RECT {
+        RECT r = {};
+        GetWindowRect(c, &r);
+        POINT tl = { r.left, r.top }, br = { r.right, r.bottom };
+        ScreenToClient(hDlg, &tl);
+        ScreenToClient(hDlg, &br);
+        return { tl.x, tl.y, br.x, br.y };
+    };
+
+    HWND hAnimBox = nullptr;
+    RECT animRc = {};
+    for (HWND c = GetWindow(hDlg, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) {
+        char txt[64] = {};
+        GetWindowTextA(c, txt, static_cast<int>(sizeof(txt)));
+        if (_stricmp(txt, "Animation") == 0) {
+            hAnimBox = c;
+            animRc = getChildClientRect(c);
+            break;
+        }
+    }
+    HWND hMovieBox = GetDlgItem(hDlg, kCtrlIdGroupBox);
+    RECT movieRc = hMovieBox ? getChildClientRect(hMovieBox) : RECT{ 10, 360, 460, 490 };
+
+    DWORD st = static_cast<DWORD>(GetWindowLongPtrA(hDlg, GWL_STYLE));
+    st &= ~(WS_CAPTION | WS_DLGFRAME | WS_THICKFRAME | WS_BORDER | WS_SYSMENU | WS_CLIPCHILDREN);
+    st |= WS_POPUP;
+    SetWindowLongPtrA(hDlg, GWL_STYLE, static_cast<LONG_PTR>(st));
+    DWORD exSt = static_cast<DWORD>(GetWindowLongPtrA(hDlg, GWL_EXSTYLE));
+    exSt &= ~(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE);
+    SetWindowLongPtrA(hDlg, GWL_EXSTYLE, static_cast<LONG_PTR>(exSt));
+
+    const int headerShift = kExpHdrH + 3;
+    const int boxLeft  = movieRc.left + 2;
+    const int boxWidth = movieRc.right - movieRc.left;
+    const int animH    = hAnimBox ? (animRc.bottom - animRc.top) : 0;
+    const int movieH   = movieRc.bottom - movieRc.top;
+
+    // Compact vertical layout: [Title 25px] -> [Export: file.mp4] -> [Animation] -> [Movie Output] -> [OK / Cancel]
+    const int animTargetY  = headerShift + (hAnimBox ? animRc.top : 24);
+    const int movieTargetY = hAnimBox ? (animTargetY + animH + 8) : (headerShift + movieRc.top);
+    const int okTargetY    = movieTargetY + movieH + 10;
+
+    typedef HRESULT (WINAPI *FnSetWindowTheme)(HWND, LPCWSTR, LPCWSTR);
+    HMODULE hUx = GetModuleHandleA("uxtheme.dll");
+    auto fnSetTheme = hUx ? reinterpret_cast<FnSetWindowTheme>(GetProcAddress(hUx, "SetWindowTheme")) : nullptr;
+
+    int okBtnH = 24;
+    for (HWND child = GetWindow(hDlg, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        RECT cr = getChildClientRect(child);
+        int cid = GetDlgCtrlID(child);
+        bool isOurs = (cid >= kCtrlIdGroupBox && cid <= kCtrlIdOurLabelBase + 15);
+        bool isOkCancel = (cid == IDOK || cid == IDCANCEL);
+        bool isHeaderLbl = (!isOurs && !isOkCancel && hAnimBox && cr.bottom <= animRc.top + 4);
+        int cx = (cr.left + cr.right) / 2;
+        int cy = (cr.top + cr.bottom) / 2;
+        bool isInAnim = (hAnimBox && (child == hAnimBox ||
+                         (cx >= animRc.left && cx <= animRc.right && cy >= animRc.top && cy <= animRc.bottom)));
+
+        if (isOurs) {
+            int dy = movieTargetY - movieRc.top;
+            SetWindowPos(child, nullptr, cr.left + 2, cr.top + dy, 0, 0,
+                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        } else if (isInAnim) {
+            if (child == hAnimBox) {
+                SetWindowPos(child, nullptr, boxLeft, animTargetY, boxWidth, animH,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            } else {
+                int dx = boxLeft - animRc.left;
+                int dy = animTargetY - animRc.top;
+                SetWindowPos(child, nullptr, cr.left + dx, cr.top + dy, 0, 0,
+                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                // Default Frame Rate combobox to 60.0 instead of 30.0
+                char cls[32] = {};
+                GetClassNameA(child, cls, static_cast<int>(sizeof(cls)));
+                if (_stricmp(cls, "ComboBox") == 0) {
+                    LRESULT idx60 = SendMessageA(child, CB_FINDSTRINGEXACT, static_cast<WPARAM>(-1), reinterpret_cast<LPARAM>("60.0"));
+                    if (idx60 == CB_ERR) idx60 = SendMessageA(child, CB_FINDSTRINGEXACT, static_cast<WPARAM>(-1), reinterpret_cast<LPARAM>("60"));
+                    if (idx60 != CB_ERR) {
+                        SendMessageA(child, CB_SETCURSEL, static_cast<WPARAM>(idx60), 0);
+                    } else {
+                        SetWindowTextA(child, "60.0");
+                    }
+                }
+            }
+        } else if (isHeaderLbl) {
+            SetWindowPos(child, nullptr, cr.left + 2, cr.top + headerShift, 0, 0,
+                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        } else if (isOkCancel) {
+            okBtnH = cr.bottom - cr.top;
+            int btnW = cr.right - cr.left;
+            int btnX = (cid == IDCANCEL) ? (boxLeft + boxWidth - btnW) : (boxLeft + boxWidth - btnW * 2 - 8);
+            SetWindowPos(child, nullptr, btnX, okTargetY, 0, 0,
+                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            DWORD bs = static_cast<DWORD>(GetWindowLongPtrA(child, GWL_STYLE));
+            bs = (bs & ~0x0Fu) | BS_OWNERDRAW;
+            SetWindowLongPtrA(child, GWL_STYLE, static_cast<LONG_PTR>(bs));
+        } else {
+            // Hide all unused FBX/BVH export controls (kept alive so MFC OnOK DDX works cleanly)
+            ShowWindow(child, SW_HIDE);
+            continue;
+        }
+
+        if (fnSetTheme && !isOkCancel) {
+            char cls[32] = {};
+            GetClassNameA(child, cls, static_cast<int>(sizeof(cls)));
+            if (_stricmp(cls, "Button") == 0) {
+                DWORD bs = static_cast<DWORD>(GetWindowLongPtrA(child, GWL_STYLE)) & 0x0Fu;
+                if (bs == BS_GROUPBOX || ((bs == BS_CHECKBOX || bs == BS_AUTOCHECKBOX) && IsWindowEnabled(child))) {
+                    fnSetTheme(child, L"", L"");
+                }
+            }
+        }
+    }
+
+    int newW = clRc.right + 4;
+    int newH = okTargetY + okBtnH + 14;
+    SetWindowPos(hDlg, nullptr, winRc.left, winRc.top, newW, newH,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+
     g_activeDlg = hDlg;
     g_origDlgProc = reinterpret_cast<WNDPROC>(
         SetWindowLongPtrA(hDlg, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&movieResDlgProc)));
 
+    RedrawWindow(hDlg, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
     InterlockedIncrement(&g_stats.dialogsCustomized);
 }
 

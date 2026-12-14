@@ -563,6 +563,8 @@ static constexpr UINT kCmdToggleSsao       = 0x8F54;
 static constexpr UINT kCmdCamDropShake     = 0x8F56;
 static constexpr UINT kCmdCamToggleTrack   = 0x8F57;
 static constexpr UINT kCmdBatchRenderQueue = 0x8F5B;
+static constexpr UINT kCmdToggleShadows    = 0x8F5C;
+static constexpr UINT kCmdShadowSettings   = 0x8F5D;
 static constexpr UINT kCmdSaveViewport     = 0x812E; // View -> Save Viewport...
 
 // Floating panel child control IDs
@@ -1622,15 +1624,19 @@ static void actionLoadKeysDialog(HWND owner) {
     }
 }
 
-// ---- Property-Editor Theme Palette (matches Endorphin 2.7 Property Editor) ----
-static constexpr COLORREF kColHeaderBg   = RGB(66, 69, 76);   // Top bar & section headers (#42454C)
-static constexpr COLORREF kColSectionBg  = RGB(74, 78, 86);   // Section header bar (#4A4E56)
-static constexpr COLORREF kColRowBg      = RGB(98, 103, 115); // Property row slate (#626773)
-static constexpr COLORREF kColRowAltBg   = RGB(92, 97, 108);  // Subtle alternating row
-static constexpr COLORREF kColGridLine   = RGB(78, 82, 92);   // Crisp 1px divider (#4E525C)
-static constexpr COLORREF kColOuterBdr   = RGB(42, 44, 50);   // Outer 1px border (#2A2C32)
-static constexpr COLORREF kColBtnBg      = RGB(86, 91, 102);  // Flat slate button (#565B66)
-static constexpr COLORREF kColBtnPress   = RGB(68, 72, 82);   // Pressed button
+// ---- Exact 1:1 Endorphin 2.7 Property Editor Palette (sampled directly from Property Editor) ----
+static constexpr COLORREF kColHeaderLeft  = RGB(48, 50, 56);   // Title gradient left (#303238)
+static constexpr COLORREF kColHeaderRight = RGB(98, 102, 117); // Title gradient right (#626675)
+static constexpr COLORREF kColHeaderBg    = RGB(77, 79, 86);   // Section header charcoal (#4D4F56)
+static constexpr COLORREF kColSectionBg   = RGB(77, 79, 86);   // Section header bar (#4D4F56)
+static constexpr COLORREF kColRowBg       = RGB(98, 102, 117); // Exact Property Editor slate (#626675)
+static constexpr COLORREF kColRowAltBg    = RGB(93, 97, 112);  // Subtle alternating row
+static constexpr COLORREF kColGridLine    = RGB(77, 79, 86);   // Crisp 1px divider (#4D4F56)
+static constexpr COLORREF kColOuterBdr    = RGB(105, 105, 105);// Outer dark bevel (#696969)
+static constexpr COLORREF kColBevelWhite  = RGB(255, 255, 255);// Outer crisp white highlight
+static constexpr COLORREF kColBevelMid    = RGB(160, 160, 160);// Mid bevel grey
+static constexpr COLORREF kColBtnBg       = RGB(86, 90, 104);  // Flat slate button
+static constexpr COLORREF kColBtnPress    = RGB(68, 72, 84);   // Pressed button
 static constexpr COLORREF kColAccentBg   = RGB(71, 106, 150); // Endorphin blue highlight (#476A96)
 static constexpr COLORREF kColTextMain   = RGB(242, 244, 248);// Crisp off-white text
 static constexpr COLORREF kColTextMuted  = RGB(206, 210, 218);// Footer / secondary text
@@ -1659,6 +1665,70 @@ static void ensureThemeResources() {
     if (!g_brPanelBg)   g_brPanelBg   = CreateSolidBrush(kColSectionBg);
     if (!g_brRowBg)     g_brRowBg     = CreateSolidBrush(kColRowBg);
     if (!g_brSectionBg) g_brSectionBg = CreateSolidBrush(kColHeaderBg);
+}
+
+static void fillHorizGradient(HDC hdc, int x, int y, int w, int h, COLORREF cL, COLORREF cR) {
+    if (w <= 0 || h <= 0) return;
+    int r0 = GetRValue(cL), g0 = GetGValue(cL), b0 = GetBValue(cL);
+    int r1 = GetRValue(cR), g1 = GetGValue(cR), b1 = GetBValue(cR);
+    int denom = (w > 1) ? (w - 1) : 1;
+    for (int i = 0; i < w; ++i) {
+        int r = r0 + (r1 - r0) * i / denom;
+        int g = g0 + (g1 - g0) * i / denom;
+        int b = b0 + (b1 - b0) * i / denom;
+        RECT strip = { x + i, y, x + i + 1, y + h };
+        HBRUSH br = CreateSolidBrush(RGB(r, g, b));
+        FillRect(hdc, &strip, br);
+        DeleteObject(br);
+    }
+}
+
+static void drawEndorphinFrameAndTitle(HDC hdc, int w, int h, const char* title) {
+    // 1. Exact Property Editor title gradient (#303238 -> #626675) inside the 2px bevel frame
+    fillHorizGradient(hdc, 2, 2, w - 4, kHeaderH - 3, kColHeaderLeft, kColHeaderRight);
+
+    // 2. Regular (non-bold) Tahoma title text + crisp white 'x' close glyph
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, kColTextMain);
+    HFONT oldF = reinterpret_cast<HFONT>(SelectObject(hdc, g_uiFont));
+    RECT titleRc = { 8, 2, w - kCloseBtnW - 4, kHeaderH - 1 };
+    DrawTextA(hdc, title, -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(hdc, oldF);
+
+    HPEN penX = CreatePen(PS_SOLID, 1, kColTextMain);
+    HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(hdc, penX));
+    int cx = w - 12;
+    int cy = kHeaderH / 2;
+    MoveToEx(hdc, cx - 3, cy - 3, nullptr); LineTo(hdc, cx + 4, cy + 4);
+    MoveToEx(hdc, cx + 3, cy - 3, nullptr); LineTo(hdc, cx - 4, cy + 4);
+    SelectObject(hdc, oldPen);
+    DeleteObject(penX);
+
+    // 3. Exact 2px sunken divider below title bar (#A0A0A0 + #696969)
+    HPEN pMid = CreatePen(PS_SOLID, 1, kColBevelMid);
+    HPEN pDrk = CreatePen(PS_SOLID, 1, kColOuterBdr);
+    HPEN pWht = CreatePen(PS_SOLID, 1, kColBevelWhite);
+
+    oldPen = reinterpret_cast<HPEN>(SelectObject(hdc, pMid));
+    MoveToEx(hdc, 2, kHeaderH - 1, nullptr); LineTo(hdc, w - 2, kHeaderH - 1);
+    SelectObject(hdc, pDrk);
+    MoveToEx(hdc, 2, kHeaderH, nullptr); LineTo(hdc, w - 2, kHeaderH);
+
+    // 4. Exact Property Editor outer white highlight + classic 3D border
+    SelectObject(hdc, pMid);
+    MoveToEx(hdc, 0, h - 1, nullptr); LineTo(hdc, 0, 0); LineTo(hdc, w, 0);
+    SelectObject(hdc, pDrk);
+    MoveToEx(hdc, w - 1, 0, nullptr); LineTo(hdc, w - 1, h - 1); LineTo(hdc, -1, h - 1);
+
+    // Inner white highlight border (#FFFFFF) on all 4 sides
+    SelectObject(hdc, pWht);
+    MoveToEx(hdc, 1, h - 2, nullptr); LineTo(hdc, 1, 1); LineTo(hdc, w - 1, 1);
+    MoveToEx(hdc, w - 2, 1, nullptr); LineTo(hdc, w - 2, h - 2); LineTo(hdc, 0, h - 2);
+
+    SelectObject(hdc, oldPen);
+    DeleteObject(pMid);
+    DeleteObject(pDrk);
+    DeleteObject(pWht);
 }
 
 static void drawSectionHeader(HDC hdc, int x, int y, int w, int h, const char* title) {
@@ -1858,44 +1928,26 @@ static LRESULT CALLBACK camKeysPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             int w = rc.right - rc.left;
             int h = rc.bottom - rc.top;
 
-            // Fill main body with Endorphin slate
+            // Fill main body with exact Endorphin slate (#626675)
             FillRect(hdc, &rc, g_brRowBg);
 
-            // Top title bar (exact Property Editor dark charcoal header)
-            RECT hdrRc = { 1, 1, w - 1, kHeaderH };
-            FillRect(hdc, &hdrRc, g_brSectionBg);
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, kColTextMain);
-            HFONT oldF = reinterpret_cast<HFONT>(SelectObject(hdc, g_uiFontBold ? g_uiFontBold : g_uiFont));
-            RECT titleRc = { 8, 1, w - kCloseBtnW - 4, kHeaderH };
-            DrawTextA(hdc, "Camera Keyframes", -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-            // Crisp 'x' close glyph on right of header bar
-            HPEN penX = CreatePen(PS_SOLID, 1, kColTextMain);
-            HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(hdc, penX));
-            int cx = w - 12;
-            int cy = kHeaderH / 2;
-            MoveToEx(hdc, cx - 3, cy - 3, nullptr); LineTo(hdc, cx + 4, cy + 4);
-            MoveToEx(hdc, cx + 3, cy - 3, nullptr); LineTo(hdc, cx - 4, cy + 4);
-            SelectObject(hdc, oldPen);
-            DeleteObject(penX);
-
             // Section headers matching Property Editor ("Unit Settings", "Timeline Settings", etc.)
-            drawSectionHeader(hdc, 1, 22,  w - 2, 20, "Camera Status");
-            drawSectionHeader(hdc, 1, 64,  w - 2, 20, "Keyframes");
-            drawSectionHeader(hdc, 1, 218, w - 2, 20, "Controls");
-            drawSectionHeader(hdc, 1, 347, w - 2, 20, "Impact Shake & Tracking");
+            drawSectionHeader(hdc, 2, 23,  w - 4, 20, "Camera Status");
+            drawSectionHeader(hdc, 2, 65,  w - 4, 20, "Keyframes");
+            drawSectionHeader(hdc, 2, 219, w - 4, 20, "Controls");
+            drawSectionHeader(hdc, 2, 348, w - 4, 20, "Impact Shake & Tracking");
 
             // Footer bar matching Property Editor's "endorphin 2.7" info strip
-            RECT footRc = { 1, h - 36, w - 1, h - 1 };
-            FillRect(hdc, &footRc, g_brSectionBg);
-            HPEN penDiv = CreatePen(PS_SOLID, 1, kColOuterBdr);
-            oldPen = reinterpret_cast<HPEN>(SelectObject(hdc, penDiv));
-            MoveToEx(hdc, 1, h - 36, nullptr); LineTo(hdc, w - 1, h - 36);
+            RECT footRc = { 2, h - 36, w - 2, h - 2 };
+            FillRect(hdc, &footRc, g_brRowBg);
+            HPEN penDiv = CreatePen(PS_SOLID, 1, kColSectionBg);
+            HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(hdc, penDiv));
+            MoveToEx(hdc, 2, h - 36, nullptr); LineTo(hdc, w - 2, h - 36);
             SelectObject(hdc, oldPen);
             DeleteObject(penDiv);
 
-            SelectObject(hdc, g_uiFontBold ? g_uiFontBold : g_uiFont);
+            SetBkMode(hdc, TRANSPARENT);
+            HFONT oldF = reinterpret_cast<HFONT>(SelectObject(hdc, g_uiFontBold ? g_uiFontBold : g_uiFont));
             SetTextColor(hdc, kColTextMain);
             RECT f1 = { 8, h - 33, w - 8, h - 18 };
             DrawTextA(hdc, "Free Cam: WASD + Q/E + RMB Drag  (Scroll = Speed)", -1, &f1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -1903,13 +1955,10 @@ static LRESULT CALLBACK camKeysPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             SetTextColor(hdc, kColTextMuted);
             RECT f2 = { 8, h - 18, w - 8, h - 3 };
             DrawTextA(hdc, "Caps Lock + LMB: Free-Look  |  Caps Lock + Scroll: FOV", -1, &f2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-            // Outer 1px crisp dark border
-            HBRUSH brBdr = CreateSolidBrush(kColOuterBdr);
-            FrameRect(hdc, &rc, brBdr);
-            DeleteObject(brBdr);
-
             SelectObject(hdc, oldF);
+
+            // Exact Property Editor gradient title bar + white border frame
+            drawEndorphinFrameAndTitle(hdc, w, h, "Camera Keyframes");
             EndPaint(hwnd, &ps);
             return 0;
         }
@@ -2317,9 +2366,17 @@ static std::string getSsaoIniPath() {
 
 static void loadSsaoConfig() {
     std::string ini = getSsaoIniPath();
-    // Default ON (1) so subtle ambient occlusion depth is immediately visible; user can toggle anytime
+    // Default ON (1) so subtle ambient occlusion & soft shadows are immediately visible; user can toggle anytime
     UINT val = GetPrivateProfileIntA("SSAO", "Enabled", 1, ini.c_str());
     VkBackend::setSsaoEnabled(val != 0);
+    UINT shVal = GetPrivateProfileIntA("SSAO", "SoftShadows", 1, ini.c_str());
+    VkBackend::setSoftShadowsEnabled(shVal != 0);
+
+    int az  = static_cast<int>(GetPrivateProfileIntA("SSAO", "ShadowAzimuth",  45, ini.c_str()));
+    int tlt = static_cast<int>(GetPrivateProfileIntA("SSAO", "ShadowTilt",      4, ini.c_str()));
+    int str = static_cast<int>(GetPrivateProfileIntA("SSAO", "ShadowStrength", 32, ini.c_str()));
+    int hgt = static_cast<int>(GetPrivateProfileIntA("SSAO", "ShadowHeight",   10, ini.c_str()));
+    VkBackend::setShadowConfig(static_cast<float>(az), static_cast<float>(tlt), static_cast<float>(str) / 100.0f, static_cast<float>(hgt));
 }
 
 static void saveSsaoConfig(bool enabled) {
@@ -2327,11 +2384,224 @@ static void saveSsaoConfig(bool enabled) {
     WritePrivateProfileStringA("SSAO", "Enabled", enabled ? "1" : "0", ini.c_str());
 }
 
+static void saveSoftShadowsConfig(bool enabled) {
+    std::string ini = getSsaoIniPath();
+    WritePrivateProfileStringA("SSAO", "SoftShadows", enabled ? "1" : "0", ini.c_str());
+}
+
+static void saveShadowParamsConfig(float azDeg, float tiltDeg, float strength, float heightM) {
+    std::string ini = getSsaoIniPath();
+    char b1[16], b2[16], b3[16], b4[16];
+    snprintf(b1, sizeof(b1), "%d", static_cast<int>(azDeg + 0.5f));
+    snprintf(b2, sizeof(b2), "%d", static_cast<int>(tiltDeg + 0.5f));
+    snprintf(b3, sizeof(b3), "%d", static_cast<int>(strength * 100.0f + 0.5f));
+    snprintf(b4, sizeof(b4), "%d", static_cast<int>(heightM + 0.5f));
+    WritePrivateProfileStringA("SSAO", "ShadowAzimuth",  b1, ini.c_str());
+    WritePrivateProfileStringA("SSAO", "ShadowTilt",     b2, ini.c_str());
+    WritePrivateProfileStringA("SSAO", "ShadowStrength", b3, ini.c_str());
+    WritePrivateProfileStringA("SSAO", "ShadowHeight",   b4, ini.c_str());
+}
+
 static void actionToggleSsao() {
     bool next = !VkBackend::isSsaoEnabled();
     VkBackend::setSsaoEnabled(next);
     saveSsaoConfig(next);
     forceViewportRepaint();
+}
+
+static void actionToggleSoftShadows() {
+    bool next = !VkBackend::isSoftShadowsEnabled();
+    VkBackend::setSoftShadowsEnabled(next);
+    saveSoftShadowsConfig(next);
+    forceViewportRepaint();
+}
+
+// ---- Compact Dark-Themed Shadow Settings Panel (Direction, Angle/Length, Strength) ----
+static HWND g_shadowPanelHwnd = nullptr;
+static bool g_shadowClassReg  = false;
+static constexpr int kShCtlSldAz   = 301;
+static constexpr int kShCtlSldTilt = 302;
+static constexpr int kShCtlSldStr  = 303;
+static constexpr int kShCtlSldHgt  = 308;
+static constexpr int kShCtlLblAz   = 304;
+static constexpr int kShCtlLblTilt = 305;
+static constexpr int kShCtlLblStr  = 306;
+static constexpr int kShCtlLblHgt  = 309;
+static constexpr int kShCtlBtnRst  = 307;
+static constexpr int kShWinW       = 300;
+static constexpr int kShWinH       = 208;
+
+static void syncShadowPanelLabels(HWND hwnd) {
+    if (!hwnd) return;
+    float az = 45.0f, tlt = 4.0f, str = 0.32f, hgt = 10.0f;
+    VkBackend::getShadowConfig(az, tlt, str, hgt);
+    char b1[48], b2[48], b3[48], b4[48];
+    snprintf(b1, sizeof(b1), "Direction: %d deg", static_cast<int>(az + 0.5f));
+    snprintf(b2, sizeof(b2), "Angle/Len: %d deg", static_cast<int>(tlt + 0.5f));
+    snprintf(b3, sizeof(b3), "Strength:  %d%%",   static_cast<int>(str * 100.0f + 0.5f));
+    snprintf(b4, sizeof(b4), "Height:    %d m",   static_cast<int>(hgt + 0.5f));
+    SetDlgItemTextA(hwnd, kShCtlLblAz,   b1);
+    SetDlgItemTextA(hwnd, kShCtlLblTilt, b2);
+    SetDlgItemTextA(hwnd, kShCtlLblStr,  b3);
+    SetDlgItemTextA(hwnd, kShCtlLblHgt,  b4);
+}
+
+static LRESULT CALLBACK shadowPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_CREATE: {
+            ensureThemeResources();
+            float az = 45.0f, tlt = 4.0f, str = 0.32f, hgt = 10.0f;
+            VkBackend::getShadowConfig(az, tlt, str, hgt);
+            auto mk = [&](const char* cls, const char* txt, DWORD style, int x, int y, int w, int h, int id) {
+                HWND c = CreateWindowExA(0, cls, txt, WS_CHILD | WS_VISIBLE | style,
+                                         x, y, w, h, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
+                if (c && g_uiFont) SendMessageA(c, WM_SETFONT, reinterpret_cast<WPARAM>(g_uiFont), TRUE);
+                return c;
+            };
+            mk("STATIC", "Direction: 45 deg", SS_CENTERIMAGE, 10, 32, 110, 22, kShCtlLblAz);
+            HWND s1 = mk("msctls_trackbar32", "", TBS_HORZ | TBS_NOTICKS, 122, 32, 168, 22, kShCtlSldAz);
+            if (s1) { SendMessageA(s1, TBM_SETRANGE, TRUE, MAKELPARAM(0, 360)); SendMessageA(s1, TBM_SETPOS, TRUE, static_cast<LPARAM>(az + 0.5f)); }
+
+            mk("STATIC", "Angle/Len: 4 deg",  SS_CENTERIMAGE, 10, 64, 110, 22, kShCtlLblTilt);
+            HWND s2 = mk("msctls_trackbar32", "", TBS_HORZ | TBS_NOTICKS, 122, 64, 168, 22, kShCtlSldTilt);
+            if (s2) { SendMessageA(s2, TBM_SETRANGE, TRUE, MAKELPARAM(0, 55)); SendMessageA(s2, TBM_SETPOS, TRUE, static_cast<LPARAM>(tlt + 0.5f)); }
+
+            mk("STATIC", "Strength: 32%",     SS_CENTERIMAGE, 10, 96, 110, 22, kShCtlLblStr);
+            HWND s3 = mk("msctls_trackbar32", "", TBS_HORZ | TBS_NOTICKS, 122, 96, 168, 22, kShCtlSldStr);
+            if (s3) { SendMessageA(s3, TBM_SETRANGE, TRUE, MAKELPARAM(5, 65)); SendMessageA(s3, TBM_SETPOS, TRUE, static_cast<LPARAM>(str * 100.0f + 0.5f)); }
+
+            mk("STATIC", "Height: 10 m",      SS_CENTERIMAGE, 10, 128, 110, 22, kShCtlLblHgt);
+            HWND s4 = mk("msctls_trackbar32", "", TBS_HORZ | TBS_NOTICKS, 122, 128, 168, 22, kShCtlSldHgt);
+            if (s4) { SendMessageA(s4, TBM_SETRANGE, TRUE, MAKELPARAM(3, 22)); SendMessageA(s4, TBM_SETPOS, TRUE, static_cast<LPARAM>(hgt + 0.5f)); }
+
+            mk("BUTTON", "Reset Overhead", BS_OWNERDRAW, 10, 166, 280, 26, kShCtlBtnRst);
+            syncShadowPanelLabels(hwnd);
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            ensureThemeResources();
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            FillRect(hdc, &rc, g_brRowBg);
+            drawEndorphinFrameAndTitle(hdc, rc.right, rc.bottom, "Shadow Settings");
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_NCHITTEST: {
+            POINT pt = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+            ScreenToClient(hwnd, &pt);
+            RECT rc; GetClientRect(hwnd, &rc);
+            if (pt.y >= 0 && pt.y < 22) return (pt.x >= rc.right - 24) ? HTCLIENT : HTCAPTION;
+            return HTCLIENT;
+        }
+        case WM_LBUTTONUP: {
+            POINT pt = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+            RECT rc; GetClientRect(hwnd, &rc);
+            if (pt.y >= 0 && pt.y < 22 && pt.x >= rc.right - 24) {
+                ShowWindow(hwnd, SW_HIDE);
+                return 0;
+            }
+            break;
+        }
+        case WM_CTLCOLORSTATIC: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(hdc, kColTextMain);
+            SetBkColor(hdc, kColRowBg);
+            return reinterpret_cast<INT_PTR>(g_brRowBg ? g_brRowBg : GetStockObject(DKGRAY_BRUSH));
+        }
+        case WM_DRAWITEM: {
+            auto* dis = reinterpret_cast<LPDRAWITEMSTRUCT>(lParam);
+            if (dis && dis->CtlType == ODT_BUTTON) {
+                bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+                HBRUSH br = CreateSolidBrush(pressed ? kColBtnPress : kColBtnBg);
+                FillRect(dis->hDC, &dis->rcItem, br);
+                DeleteObject(br);
+                HBRUSH brBdr = CreateSolidBrush(kColOuterBdr);
+                FrameRect(dis->hDC, &dis->rcItem, brBdr);
+                DeleteObject(brBdr);
+                char txt[64] = {};
+                GetWindowTextA(dis->hwndItem, txt, static_cast<int>(sizeof(txt)));
+                SetBkMode(dis->hDC, TRANSPARENT);
+                SetTextColor(dis->hDC, kColTextMain);
+                HFONT oldF = reinterpret_cast<HFONT>(SelectObject(dis->hDC, g_uiFont));
+                DrawTextA(dis->hDC, txt, -1, &dis->rcItem, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(dis->hDC, oldF);
+                return TRUE;
+            }
+            break;
+        }
+        case WM_HSCROLL: {
+            int az  = static_cast<int>(SendMessageA(GetDlgItem(hwnd, kShCtlSldAz),   TBM_GETPOS, 0, 0));
+            int tlt = static_cast<int>(SendMessageA(GetDlgItem(hwnd, kShCtlSldTilt), TBM_GETPOS, 0, 0));
+            int str = static_cast<int>(SendMessageA(GetDlgItem(hwnd, kShCtlSldStr),  TBM_GETPOS, 0, 0));
+            int hgt = static_cast<int>(SendMessageA(GetDlgItem(hwnd, kShCtlSldHgt),  TBM_GETPOS, 0, 0));
+            if (!VkBackend::isSoftShadowsEnabled()) {
+                VkBackend::setSoftShadowsEnabled(true);
+                saveSoftShadowsConfig(true);
+            }
+            VkBackend::setShadowConfig(static_cast<float>(az), static_cast<float>(tlt), static_cast<float>(str) / 100.0f, static_cast<float>(hgt));
+            saveShadowParamsConfig(static_cast<float>(az), static_cast<float>(tlt), static_cast<float>(str) / 100.0f, static_cast<float>(hgt));
+            syncShadowPanelLabels(hwnd);
+            forceViewportRepaint();
+            return 0;
+        }
+        case WM_COMMAND: {
+            if (LOWORD(wParam) == kShCtlBtnRst) {
+                VkBackend::setShadowConfig(45.0f, 4.0f, 0.32f, 10.0f);
+                saveShadowParamsConfig(45.0f, 4.0f, 0.32f, 10.0f);
+                SendMessageA(GetDlgItem(hwnd, kShCtlSldAz),   TBM_SETPOS, TRUE, 45);
+                SendMessageA(GetDlgItem(hwnd, kShCtlSldTilt), TBM_SETPOS, TRUE, 4);
+                SendMessageA(GetDlgItem(hwnd, kShCtlSldStr),  TBM_SETPOS, TRUE, 32);
+                SendMessageA(GetDlgItem(hwnd, kShCtlSldHgt),  TBM_SETPOS, TRUE, 10);
+                syncShadowPanelLabels(hwnd);
+                forceViewportRepaint();
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            ShowWindow(hwnd, SW_HIDE);
+            return 0;
+        case WM_DESTROY:
+            g_shadowPanelHwnd = nullptr;
+            return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wParam, lParam);
+}
+
+static void showShadowSettingsPanel(HWND owner) {
+    if (g_shadowPanelHwnd && IsWindow(g_shadowPanelHwnd)) {
+        ShowWindow(g_shadowPanelHwnd, SW_SHOW);
+        SetForegroundWindow(g_shadowPanelHwnd);
+        syncShadowPanelLabels(g_shadowPanelHwnd);
+        return;
+    }
+    if (!g_shadowClassReg) {
+        WNDCLASSA wc = {};
+        wc.lpfnWndProc   = &shadowPanelWndProc;
+        wc.hInstance     = GetModuleHandleA(nullptr);
+        wc.hCursor       = LoadCursorA(nullptr, IDC_ARROW);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(GetStockObject(DKGRAY_BRUSH));
+        wc.lpszClassName = "ReEndoShadowSettingsWnd";
+        if (RegisterClassA(&wc)) g_shadowClassReg = true;
+    }
+    int x = 180, y = 180;
+    if (owner && IsWindow(owner)) {
+        RECT orc = {}; GetWindowRect(owner, &orc);
+        x = orc.left + 80;
+        y = orc.top + 80;
+    }
+    g_shadowPanelHwnd = CreateWindowExA(WS_EX_TOOLWINDOW, "ReEndoShadowSettingsWnd", "Shadow Settings",
+                                        WS_POPUP | WS_CLIPCHILDREN, x, y, kShWinW, kShWinH,
+                                        owner, nullptr, GetModuleHandleA(nullptr), nullptr);
+    if (g_shadowPanelHwnd) {
+        ShowWindow(g_shadowPanelHwnd, SW_SHOW);
+        UpdateWindow(g_shadowPanelHwnd);
+    }
 }
 
 static void injectCameraMenuItems(HWND hWnd, HMENU hMainMenu) {
@@ -2360,13 +2630,16 @@ static void injectCameraMenuItems(HWND hWnd, HMENU hMainMenu) {
         if (hWnd && IsWindow(hWnd)) DrawMenuBar(hWnd);
     }
 
-    // Add toggleable "Ambient Occlusion" item to the View menu
+    // Add toggleable "Ambient Occlusion" & "Soft Shadows" items to the View menu
     if (GetMenuState(hMainMenu, kCmdToggleSsao, MF_BYCOMMAND) == static_cast<UINT>(-1)) {
         HMENU viewMenu = findSubmenuContainingId(hMainMenu, kCmdSaveViewport, nullptr);
         if (viewMenu) {
             AppendMenuA(viewMenu, MF_SEPARATOR, 0, nullptr);
             AppendMenuA(viewMenu, MF_STRING | (VkBackend::isSsaoEnabled() ? MF_CHECKED : MF_UNCHECKED),
                         kCmdToggleSsao, "&Ambient Occlusion");
+            AppendMenuA(viewMenu, MF_STRING | (VkBackend::isSoftShadowsEnabled() ? MF_CHECKED : MF_UNCHECKED),
+                        kCmdToggleShadows, "Soft &Shadows");
+            AppendMenuA(viewMenu, MF_STRING, kCmdShadowSettings, "Shadow Se&ttings...");
         }
     }
 
@@ -2404,6 +2677,8 @@ static LRESULT CALLBACK mainFrameCamWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
         if (id == kCmdCamDropShake)     { actionDropImpactShake(); return 0; }
         if (id == kCmdCamToggleTrack)   { actionToggleSmoothTracking(); return 0; }
         if (id == kCmdToggleSsao)       { actionToggleSsao(); return 0; }
+        if (id == kCmdToggleShadows)    { actionToggleSoftShadows(); return 0; }
+        if (id == kCmdShadowSettings)   { showShadowSettingsPanel(hwnd); return 0; }
         if (id == kCmdBatchRenderQueue) { EndorphinBatchQueue::showOrFocusWindow(hwnd); return 0; }
     } else if (msg == WM_MOUSEWHEEL && (GetAsyncKeyState(VK_CAPITAL) & 0x8000)) {
         short delta = GET_WHEEL_DELTA_WPARAM(wParam);
@@ -2440,6 +2715,10 @@ static LRESULT CALLBACK mainFrameCamWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
             mii.fMask  = MIIM_STATE;
             mii.fState = MFS_ENABLED | (VkBackend::isSsaoEnabled() ? MFS_CHECKED : MFS_UNCHECKED);
             SetMenuItemInfoA(hPopup, kCmdToggleSsao, FALSE, &mii);
+            mii.fState = MFS_ENABLED | (VkBackend::isSoftShadowsEnabled() ? MFS_CHECKED : MFS_UNCHECKED);
+            SetMenuItemInfoA(hPopup, kCmdToggleShadows, FALSE, &mii);
+            mii.fState = MFS_ENABLED;
+            SetMenuItemInfoA(hPopup, kCmdShadowSettings, FALSE, &mii);
         }
         if (GetMenuState(hPopup, kCmdBatchRenderQueue, MF_BYCOMMAND) != static_cast<UINT>(-1)) {
             MENUITEMINFOA mii = {};

@@ -597,6 +597,7 @@ struct GlContext {
         } else {
             camFovOverridden = false;
         }
+        vk.setCameraViewMatrix(mvStack[0].m);
     }
 
     Mat4 effectiveProj() const {

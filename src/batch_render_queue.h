@@ -79,21 +79,25 @@ static constexpr int kCtlBtnOpenDir = 213;
 
 static constexpr UINT_PTR kTimerTick = 10;
 
-// Property Editor theme palette (matches Camera Keyframes panel)
-static constexpr COLORREF kColOuterBdr   = RGB(52, 54, 62);
-static constexpr COLORREF kColTitleBg    = RGB(58, 60, 68);
-static constexpr COLORREF kColTitleText  = RGB(236, 238, 244);
-static constexpr COLORREF kColSectBg     = RGB(76, 78, 88);
-static constexpr COLORREF kColSectText   = RGB(230, 232, 238);
-static constexpr COLORREF kColRowBg      = RGB(114, 117, 128);
-static constexpr COLORREF kColRowAltBg   = RGB(104, 107, 118);
-static constexpr COLORREF kColGridLine   = RGB(90, 93, 104);
-static constexpr COLORREF kColBtnBg      = RGB(94, 97, 108);
-static constexpr COLORREF kColBtnPress   = RGB(74, 77, 88);
-static constexpr COLORREF kColAccentBg   = RGB(68, 116, 178);
+// Property Editor theme palette (exact #626675 match to Endorphin 2.7 Property Editor)
+static constexpr COLORREF kColOuterBdr   = RGB(105, 105, 105);
+static constexpr COLORREF kColBevelWhite = RGB(255, 255, 255);
+static constexpr COLORREF kColBevelMid   = RGB(160, 160, 160);
+static constexpr COLORREF kColTitleLeft  = RGB(48, 50, 56);   // #303238
+static constexpr COLORREF kColTitleRight = RGB(98, 102, 117); // #626675
+static constexpr COLORREF kColTitleBg    = RGB(77, 79, 86);
+static constexpr COLORREF kColTitleText  = RGB(242, 244, 248);
+static constexpr COLORREF kColSectBg     = RGB(77, 79, 86);   // #4D4F56
+static constexpr COLORREF kColSectText   = RGB(242, 244, 248);
+static constexpr COLORREF kColRowBg      = RGB(98, 102, 117); // #626675
+static constexpr COLORREF kColRowAltBg   = RGB(93, 97, 112);
+static constexpr COLORREF kColGridLine   = RGB(77, 79, 86);
+static constexpr COLORREF kColBtnBg      = RGB(86, 90, 104);
+static constexpr COLORREF kColBtnPress   = RGB(68, 72, 84);
+static constexpr COLORREF kColAccentBg   = RGB(71, 106, 150);
 static constexpr COLORREF kColDoneBg     = RGB(56, 128, 80);
-static constexpr COLORREF kColTextMain   = RGB(240, 242, 246);
-static constexpr COLORREF kColFooterBg   = RGB(68, 70, 78);
+static constexpr COLORREF kColTextMain   = RGB(242, 244, 248);
+static constexpr COLORREF kColFooterBg   = RGB(98, 102, 117);
 
 static constexpr int kWinW = 420;
 static constexpr int kWinH = 424;
@@ -122,7 +126,7 @@ static LRESULT CALLBACK batchEditGetMsgProc(int code, WPARAM wParam, LPARAM lPar
 
 static std::vector<BatchJob> g_jobs;
 static int         g_resIdx        = 0;    // 1080p default
-static int         g_fpsIdx        = 0;    // 0=30fps, 1=60fps
+static int         g_fpsIdx        = 1;    // 0=30fps, 1=60fps (default 60fps)
 static bool        g_simBeforeExp  = true; // default ON ('.els' files need simulation)
 static int         g_simFramesCfg  = 300;  // target frames to simulate & export
 static std::string g_outputDir;            // empty = same folder as each .els
@@ -676,41 +680,69 @@ static LRESULT CALLBACK batchQueueWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             FillRect(hdc, &rc, brBg);
             DeleteObject(brBg);
 
-            // Custom title bar (y=0..22)
-            RECT titleRc = { 0, 0, w, 22 };
-            HBRUSH brTitle = CreateSolidBrush(kColTitleBg);
-            FillRect(hdc, &titleRc, brTitle);
-            DeleteObject(brTitle);
+            // Custom title bar matching Property Editor exact horizontal gradient (#303238 -> #626675)
+            {
+                int r0 = GetRValue(kColTitleLeft),  g0 = GetGValue(kColTitleLeft),  b0 = GetBValue(kColTitleLeft);
+                int r1 = GetRValue(kColTitleRight), g1 = GetGValue(kColTitleRight), b1 = GetBValue(kColTitleRight);
+                int tw = (w > 4) ? (w - 4) : 1;
+                int denom = (tw > 1) ? (tw - 1) : 1;
+                for (int i = 0; i < tw; ++i) {
+                    RECT strip = { 2 + i, 2, 3 + i, 21 };
+                    HBRUSH br = CreateSolidBrush(RGB(r0 + (r1 - r0) * i / denom,
+                                                     g0 + (g1 - g0) * i / denom,
+                                                     b0 + (b1 - b0) * i / denom));
+                    FillRect(hdc, &strip, br);
+                    DeleteObject(br);
+                }
+            }
 
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, kColTitleText);
-            HFONT oldF = reinterpret_cast<HFONT>(SelectObject(hdc, g_fontBold ? g_fontBold : g_font));
-            RECT titleTxtRc = { 8, 0, w - 26, 22 };
+            HFONT oldF = reinterpret_cast<HFONT>(SelectObject(hdc, g_font));
+            RECT titleTxtRc = { 8, 2, w - 26, 21 };
             DrawTextA(hdc, "Batch MP4 Render Queue", -1, &titleTxtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            RECT closeRc = { w - 22, 0, w - 2, 22 };
-            DrawTextA(hdc, "x", -1, &closeRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             SelectObject(hdc, oldF);
 
-            drawSectionHeader(hdc, 1, 22,  w - 2, 20, "Queue Status");
-            drawSectionHeader(hdc, 1, 64,  w - 2, 20, "Queued Scenes (.els)");
-            drawSectionHeader(hdc, 1, 266, w - 2, 20, "Render Settings");
+            HPEN penX = CreatePen(PS_SOLID, 1, kColTitleText);
+            HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(hdc, penX));
+            int cx = w - 12, cy = 11;
+            MoveToEx(hdc, cx - 3, cy - 3, nullptr); LineTo(hdc, cx + 4, cy + 4);
+            MoveToEx(hdc, cx + 3, cy - 3, nullptr); LineTo(hdc, cx - 4, cy + 4);
+            SelectObject(hdc, oldPen);
+            DeleteObject(penX);
+
+            drawSectionHeader(hdc, 2, 23,  w - 4, 20, "Queue Status");
+            drawSectionHeader(hdc, 2, 65,  w - 4, 20, "Queued Scenes (.els)");
+            drawSectionHeader(hdc, 2, 267, w - 4, 20, "Render Settings");
 
             // Footer tip strip
-            RECT footRc = { 1, h - 38, w - 1, h - 1 };
+            RECT footRc = { 2, h - 38, w - 2, h - 2 };
             HBRUSH brFoot = CreateSolidBrush(kColFooterBg);
             FillRect(hdc, &footRc, brFoot);
             DeleteObject(brFoot);
 
-            SetTextColor(hdc, RGB(205, 208, 218));
+            SetTextColor(hdc, RGB(215, 218, 226));
             oldF = reinterpret_cast<HFONT>(SelectObject(hdc, g_font));
             RECT ftxt = { 8, h - 34, w - 8, h - 4 };
             DrawTextA(hdc, "Auto-loads .camkeys, AO & per-object colours per scene.\nKeep Endorphin visible while batch rendering.",
                       -1, &ftxt, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
             SelectObject(hdc, oldF);
 
-            HBRUSH brBdr = CreateSolidBrush(kColOuterBdr);
-            FrameRect(hdc, &rc, brBdr);
-            DeleteObject(brBdr);
+            // Exact Property Editor white inner frame + classic outer bevel + title divider
+            HPEN pMid = CreatePen(PS_SOLID, 1, kColBevelMid);
+            HPEN pDrk = CreatePen(PS_SOLID, 1, kColOuterBdr);
+            HPEN pWht = CreatePen(PS_SOLID, 1, kColBevelWhite);
+            oldPen = reinterpret_cast<HPEN>(SelectObject(hdc, pMid));
+            MoveToEx(hdc, 2, 21, nullptr); LineTo(hdc, w - 2, 21);
+            MoveToEx(hdc, 0, h - 1, nullptr); LineTo(hdc, 0, 0); LineTo(hdc, w, 0);
+            SelectObject(hdc, pDrk);
+            MoveToEx(hdc, 2, 22, nullptr); LineTo(hdc, w - 2, 22);
+            MoveToEx(hdc, w - 1, 0, nullptr); LineTo(hdc, w - 1, h - 1); LineTo(hdc, -1, h - 1);
+            SelectObject(hdc, pWht);
+            MoveToEx(hdc, 1, h - 2, nullptr); LineTo(hdc, 1, 1); LineTo(hdc, w - 1, 1);
+            MoveToEx(hdc, w - 2, 1, nullptr); LineTo(hdc, w - 2, h - 2); LineTo(hdc, 0, h - 2);
+            SelectObject(hdc, oldPen);
+            DeleteObject(pMid); DeleteObject(pDrk); DeleteObject(pWht);
 
             EndPaint(hwnd, &ps);
             return 0;

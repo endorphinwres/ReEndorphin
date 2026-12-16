@@ -37,6 +37,7 @@ struct OptStats {
     bool treeHooksActive = false;
     bool prioHooked = false;
     uint32_t lfhHeapsEnabled = 0;
+    uint32_t appConfigsRepaired = 0;
     volatile LONG updateCheckSkipped = 0;
     volatile LONG simPrioBoosted = 0;
     volatile LONG treeRefreshes = 0;
@@ -389,12 +390,94 @@ static bool verifyEndorphin271Binary() {
     return true;
 }
 
+// Auto-repair 0-byte / truncated config files in <Endorphin>\Application\ before
+// VMCSEngine::ctor (FUN_0046b1f0) runs. Endorphin's file loader (FUN_0065c830)
+// throws "Could not create VMCSEngine: file too short" whenever a required config
+// file is < 20 bytes (0x14), which happens if a previous crash truncated settings
+// on exit. Pure kernel32 calls — 100% safe inside DllMain(DLL_PROCESS_ATTACH).
+static bool isFileMissingOrTooShortW(const WCHAR* path) {
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &fad)) return true;
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return false;
+    uint64_t sz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | static_cast<uint64_t>(fad.nFileSizeLow);
+    return sz < 20ULL;
+}
+
+static bool isValidBackupFileW(const WCHAR* path) {
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &fad)) return false;
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return false;
+    uint64_t sz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | static_cast<uint64_t>(fad.nFileSizeLow);
+    return sz >= 20ULL;
+}
+
+static void repairCorruptedAppConfigs() {
+    WCHAR root[MAX_PATH * 2] = {};
+    DWORD len = GetModuleFileNameW(nullptr, root, MAX_PATH * 2);
+    if (len == 0 || len >= MAX_PATH * 2 - 64) return;
+
+    // Strip "\endorphin.exe" -> "...\bin", then strip "\bin" -> "<EndorphinRoot>"
+    WCHAR* slash1 = nullptr;
+    for (WCHAR* p = root; *p; ++p) {
+        if (*p == L'\\' || *p == L'/') slash1 = p;
+    }
+    if (!slash1) return;
+    *slash1 = L'\0';
+
+    WCHAR* slash2 = nullptr;
+    for (WCHAR* p = root; *p; ++p) {
+        if (*p == L'\\' || *p == L'/') slash2 = p;
+    }
+    if (!slash2) return;
+    *slash2 = L'\0';
+
+    WCHAR appDir[MAX_PATH * 2] = {};
+    WCHAR origDir[MAX_PATH * 2] = {};
+    WCHAR searchPat[MAX_PATH * 2] = {};
+    _snwprintf_s(appDir, _TRUNCATE, L"%s\\Application", root);
+    _snwprintf_s(origDir, _TRUNCATE, L"%s\\Original", appDir);
+    _snwprintf_s(searchPat, _TRUNCATE, L"%s\\*", origDir);
+
+    // 1. Restore any missing or < 20-byte config file from Application\Original\*
+    WIN32_FIND_DATAW fd = {};
+    HANDLE hFind = FindFirstFileW(searchPat, &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            if (fd.cFileName[0] == L'.') continue;
+            WCHAR srcPath[MAX_PATH * 2] = {};
+            WCHAR dstPath[MAX_PATH * 2] = {};
+            _snwprintf_s(srcPath, _TRUNCATE, L"%s\\%s", origDir, fd.cFileName);
+            _snwprintf_s(dstPath, _TRUNCATE, L"%s\\%s", appDir, fd.cFileName);
+            if (isFileMissingOrTooShortW(dstPath) && isValidBackupFileW(srcPath)) {
+                if (CopyFileW(srcPath, dstPath, FALSE)) {
+                    g_stats.appConfigsRepaired++;
+                }
+            }
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+
+    // 2. Restore World.nmw from DefaultWorld.nmw if missing or < 20 bytes
+    WCHAR worldPath[MAX_PATH * 2] = {};
+    WCHAR defWorldPath[MAX_PATH * 2] = {};
+    _snwprintf_s(worldPath, _TRUNCATE, L"%s\\World.nmw", appDir);
+    _snwprintf_s(defWorldPath, _TRUNCATE, L"%s\\DefaultWorld.nmw", appDir);
+    if (isFileMissingOrTooShortW(worldPath) && isValidBackupFileW(defWorldPath)) {
+        if (CopyFileW(defWorldPath, worldPath, FALSE)) {
+            g_stats.appConfigsRepaired++;
+        }
+    }
+}
+
 static void install() {
     enableProcessLfh();
 
     if (!verifyEndorphin271Binary()) {
         return;
     }
+
+    repairCorruptedAppConfigs();
 
     if (GetEnvironmentVariableA("ENDORPHIN_NO_OPTS", nullptr, 0) == 0) {
         g_stats.active = true;
@@ -505,7 +588,7 @@ static void install() {
 
 static inline void formatDiagSummary(char* buf, size_t cap) {
     snprintf(buf, cap,
-             "optsActive=%d updateHook=%d treeHooks=%d prioHook=%d lfh=%u "
+             "optsActive=%d updateHook=%d treeHooks=%d prioHook=%d lfh=%u appRepaired=%u "
              "updateSkipped=%ld prioBoosted=%ld treeRefreshes=%ld treePrunes=%ld "
              "treeDeleted=%ld treeCached=%ld treeDirect=%ld treePopulates=%ld treeInserts=%ld",
              g_stats.active ? 1 : 0,
@@ -513,6 +596,7 @@ static inline void formatDiagSummary(char* buf, size_t cap) {
              g_stats.treeHooksActive ? 1 : 0,
              g_stats.prioHooked ? 1 : 0,
              g_stats.lfhHeapsEnabled,
+             g_stats.appConfigsRepaired,
              g_stats.updateCheckSkipped,
              g_stats.simPrioBoosted,
              g_stats.treeRefreshes,

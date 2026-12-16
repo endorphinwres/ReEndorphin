@@ -159,10 +159,33 @@ static constexpr uintptr_t kAddrGetSelList       = 0x00469170; // __thiscall con
 static constexpr uintptr_t kAddrIsSelEmpty       = 0x004AEC60; // __thiscall uint8_t(SelectionMgr*)
 static constexpr uintptr_t kAddrGetNodeDispName  = 0x00584A10; // __thiscall const msvc8_str*(ObjectNode*)
 static constexpr uintptr_t kAddrRtDynamicCast    = 0x006A6E9E; // __cdecl void*(void*, int, void*, void*, int)
+static constexpr uintptr_t kAddrExeNew           = 0x006A5C62; // __cdecl void*(size_t)
 static constexpr uintptr_t kAddrExeDelete        = 0x006A5C5C; // __cdecl void(void*)
 
+// CharacterData XML clone & registration (verified in 0x004E3DE0 & 0x004FB710)
+static constexpr uintptr_t kAddrCharDataCtor     = 0x005A9110; // __thiscall void*(void*) [RET 0]
+static constexpr uintptr_t kAddrCharUpdateTms    = 0x005A1070; // __thiscall void(void* ch, uint32_t refFrame) [RET 4]
+static constexpr uintptr_t kAddrWorldAddChar     = 0x0059B4B0; // __thiscall void(void* world, void* ch) [RET 4]
+static constexpr uintptr_t kAddrWorldRegNode     = 0x0059A8D0; // __thiscall void(void* world, const void* nameStr, void* objNode) [RET 8]
+static constexpr uintptr_t kAddrCharSetWorld     = 0x0059DBA0; // __thiscall void(void* ch, void* world) [RET 4]
+static constexpr uintptr_t kAddrSceneInsCharMap  = 0x004796D0; // __thiscall void*(void* charMap, msvc8_str byVal, void* ch) [RET 0x20]
+static constexpr uintptr_t kAddrPoseDataCtor     = 0x005B0CA0; // __thiscall void*(void*) [RET 0]
+static constexpr uintptr_t kAddrSceneInsPoseMap  = 0x00479990; // __thiscall void*(void* poseMap, msvc8_str byVal, void* pose) [RET 0x20]
+static constexpr uintptr_t kAddrSceneFindPoseMap = 0x004FB660; // __thiscall void*(void* poseMap, msvc8_str byVal) [RET 0x1C]
+static constexpr uintptr_t kAddrPoseDataClear    = 0x005B0780; // __thiscall void(void* pose) [RET 0]
+static constexpr uintptr_t kAddrCharApplyPose    = 0x005A17D0; // __thiscall void(void* ch, void* pose, void* fb) [RET 8]
+static constexpr uintptr_t kAddrWorldSetState    = 0x0059C770; // __thiscall void(void* world, uint32_t state) [RET 4]
+static constexpr uintptr_t kAddrWorldSyncPoses   = 0x0059B5A0; // __thiscall void(void* world) [RET 0]
+static constexpr uintptr_t kPtrCurrentFb         = 0x00B40640; // void* g_currentFrameBuffer
 // PersistMgr::addCharacterFromFile(const std::vector<std::string>* paths, void* elcIO) -> CharacterData*
 static constexpr uintptr_t kAddrAddCharFromFile  = 0x004FB710; // __thiscall void*(PersistMgr*, const void*, void*) [RET 8]
+// ElcIO::setCharacterData(CharacterData* ch) (verified in PersistMgr::saveCharacter 0x004FCB3F)
+static constexpr uintptr_t kAddrElcIOSetChar     = 0x00559180; // __thiscall void(void* elcIO, void* charData) [RET 4]
+// FrameBufferStateGuard & bind-pose reset (verified in AnimationEvent::cloneChar 0x004E3E15..0x004E3EFD)
+static constexpr uintptr_t kAddrFbGuardSave      = 0x00466F00; // __thiscall void(void* stateBuf, void* fbPtr) [RET 4]
+static constexpr uintptr_t kAddrFbResetBindPose  = 0x00662120; // __thiscall void(void* fbPtr) [RET 0]
+static constexpr uintptr_t kAddrFbSeekFrame      = 0x00661F70; // __thiscall void(void* fbPtr, int frameIdx) [RET 4]
+static constexpr uintptr_t kAddrFbGuardRestore   = 0x00466910; // __thiscall void(void* guardObj) [RET 0]
 // SceneData::addTriggeredEvent(TriggeredEventData* ev)
 static constexpr uintptr_t kAddrAddTriggeredEv   = 0x0047D7C0; // __thiscall void(SceneData*, void*) [RET 4]
 // SceneData::m_eventMap.insert(name, &ev) (this = sceneData + 0x44)
@@ -201,18 +224,24 @@ static constexpr EventLoaderEntry kEventLoaders[9] = {
 };
 
 // msvcp80 std::string IAT slots
+static constexpr uintptr_t kIatMsvc8StrCopyCtor  = 0x00924FE0; // __thiscall void*(void*, const void*) [RET 4]
 static constexpr uintptr_t kIatMsvc8StrCtorCStr  = 0x00924FE4; // __thiscall void*(void*, const char*) [RET 4]
 static constexpr uintptr_t kIatMsvc8StrCStr      = 0x00924FF0; // __thiscall const char*(const void*)
 static constexpr uintptr_t kIatMsvc8StrDtor      = 0x00924FF4; // __thiscall void(void*)
 
 // Function pointer typedefs
 typedef void*       (__cdecl    *FnGetWorld)();
+typedef void*       (__cdecl    *FnExeNew)(size_t);
 typedef void        (__cdecl    *FnExeDelete)(void*);
 typedef void*       (__cdecl    *FnRtDynCast)(void*, int, void*, void*, int);
 typedef void        (__cdecl    *FnLoadEventType)(void* eventsEl, void* dstVec, const char* tagName, uint32_t clearFirst);
 typedef void*       (__fastcall *FnThisRetPtr)(void* self, void* edx);
 typedef void        (__fastcall *FnThisVoid)(void* self, void* edx);
 typedef void        (__fastcall *FnThisPtr)(void* self, void* edx, void* arg);
+typedef void        (__fastcall *FnThisU32)(void* self, void* edx, uint32_t arg);
+typedef void        (__fastcall *FnThisPtrPtr)(void* self, void* edx, void* arg1, void* arg2);
+typedef void        (__fastcall *FnCharSaveXmlStr)(void* self, void* edx, void* msvc8StrOut, uint32_t includeMesh);
+typedef void        (__fastcall *FnCharLoadXmlStr)(void* self, void* edx, const char* xmlCStr, uint32_t a, uint32_t b);
 typedef uint8_t     (__fastcall *FnThisRetU8)(void* self, void* edx);
 typedef const void* (__fastcall *FnThisRetConstPtr)(void* self, void* edx);
 typedef void*       (__fastcall *FnGetElcIO)(void* sceneData, void* edx, const void* extStr);
@@ -282,6 +311,8 @@ static std::string getClipboardDir() {
     return dir;
 }
 
+static std::string getClipboardCharXmlPath(){ return getClipboardDir() + "\\char_clipboard.xml"; }
+static std::string getClipboardPoseXmlPath(){ return getClipboardDir() + "\\char_clipboard_pose.xml"; }
 static std::string getClipboardElcPath()    { return getClipboardDir() + "\\char_clipboard.elc"; }
 static std::string getClipboardEventsPath() { return getClipboardDir() + "\\char_clipboard_events.xml"; }
 static std::string getClipboardMetaPath()   { return getClipboardDir() + "\\char_clipboard_meta.ini"; }
@@ -294,7 +325,7 @@ static bool fileExistsNonEmptyA(const std::string& path) {
 }
 
 static bool hasClipboardData() {
-    return fileExistsNonEmptyA(getClipboardElcPath());
+    return fileExistsNonEmptyA(getClipboardCharXmlPath()) || fileExistsNonEmptyA(getClipboardElcPath());
 }
 
 static bool writeAllTextFileA(const std::string& path, const std::string& data) {
@@ -491,21 +522,272 @@ static bool sehGetCharInternalNameSafe(void* charPtr, char* outBuf, size_t outCa
     }
 }
 
-static bool sehInvokeNativeSaveCharacter(const void* msvc8PathBuf, uint32_t charIndex) {
+// Save the exact `targetChar` directly via elcIO (bypasses PersistMgr::saveCharacter's
+// viewport-selection override and avoids clobbering targetChar + 0x490 with the temp path).
+// Lossless CharacterData XML serialization (matches Endorphin's internal cloner at 0x004E3DE0):
+// resets FrameBuffer to bind pose (frame 0), serializes full CharacterData XML (preserving
+// T-pose rest orientations, joint limits, masses, scaleFactor, ExpressionManager, meshes),
+// then restores FrameBuffer state.
+static bool sehSerializeCharacterToXml(void* targetChar, void* outMsvc8Str) {
     __try {
         void* world = reinterpret_cast<FnGetWorld>(kAddrGetWorld)();
         void* vmcs  = getVmcs();
-        if (!world || !vmcs || !msvc8PathBuf) return false;
+        if (!world || !vmcs || !targetChar || !outMsvc8Str) return false;
+        void** chVtbl = *reinterpret_cast<void***>(targetChar);
+        if (!chVtbl || !chVtbl[0x10 / 4]) return false;
+
+        uint8_t* rt = *reinterpret_cast<uint8_t* const*>(reinterpret_cast<const uint8_t*>(vmcs) + 0x14);
+        int* pPauseCnt = reinterpret_cast<int*>(kPtrBgSimPauseCount);
+        if (rt) {
+            if (*pPauseCnt == 0) {
+                rt[0x153] = 1;
+                reinterpret_cast<FnThisVoid>(kAddrStopSim)(rt, nullptr);
+            }
+            (*pPauseCnt)++;
+        }
+
+        void* fbPtr = reinterpret_cast<uint8_t*>(world) + 0x168;
+        struct alignas(8) FbGuard {
+            void*   fb;
+            uint8_t state[0x80];
+        } guard = {};
+        guard.fb = fbPtr;
+        reinterpret_cast<FnThisPtr>(kAddrFbGuardSave)(guard.state, nullptr, fbPtr);
+        reinterpret_cast<FnThisVoid>(kAddrFbResetBindPose)(fbPtr, nullptr);
+
+        reinterpret_cast<FnCharSaveXmlStr>(chVtbl[0x10 / 4])(targetChar, nullptr, outMsvc8Str, 1);
+
+        reinterpret_cast<FnThisVoid>(kAddrFbGuardRestore)(&guard, nullptr);
+
+        if (rt) {
+            (*pPauseCnt)--;
+            if (*pPauseCnt <= 0) {
+                *pPauseCnt = 0;
+                rt[0x153] = 0;
+                reinterpret_cast<FnThisVoid>(kAddrResumeBgSim)(rt, nullptr);
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static __declspec(noinline) void callMapInsertByValStr(
+    void* mapObj, uintptr_t fnAddr, const void* msvc8StrPtr, void* valuePtr) {
+    void* copyCtor = *reinterpret_cast<void* const*>(kIatMsvc8StrCopyCtor);
+    __asm {
+        push valuePtr
+        sub  esp, 0x1C
+        mov  ecx, esp
+        push msvc8StrPtr
+        call copyCtor
+        mov  ecx, mapObj
+        mov  eax, fnAddr
+        call eax
+    }
+}
+
+static __declspec(noinline) void* callMapLookupByValStr(
+    void* mapObj, uintptr_t fnAddr, const void* msvc8StrPtr) {
+    void* copyCtor = *reinterpret_cast<void* const*>(kIatMsvc8StrCopyCtor);
+    void* result = nullptr;
+    __asm {
+        sub  esp, 0x1C
+        mov  ecx, esp
+        push msvc8StrPtr
+        call copyCtor
+        mov  ecx, mapObj
+        mov  eax, fnAddr
+        call eax
+        mov  result, eax
+    }
+    return result;
+}
+
+static bool sehSerializeCharacterPoseToXml(void* targetChar, void* outPoseXmlMsvc8Str) {
+    __try {
+        void* world = reinterpret_cast<FnGetWorld>(kAddrGetWorld)();
+        if (!world || !targetChar || !outPoseXmlMsvc8Str) return false;
+        void* sceneData = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(world) + 0x26C);
+        if (!sceneData) return false;
+        void* nodeBase = reinterpret_cast<uint8_t*>(targetChar) + 4;
+        void** nodeVtbl = *reinterpret_cast<void***>(nodeBase);
+        if (!nodeVtbl || !nodeVtbl[0x24 / 4]) return false;
+        const void* intrNameStr = reinterpret_cast<FnThisRetPtr>(nodeVtbl[0x24 / 4])(nodeBase, nullptr);
+        if (!intrNameStr) return false;
+        void* poseData = callMapLookupByValStr(
+            reinterpret_cast<uint8_t*>(sceneData) + 0x524, kAddrSceneFindPoseMap, intrNameStr);
+        if (!poseData) return false;
+        void** poseVtbl = *reinterpret_cast<void***>(poseData);
+        if (!poseVtbl || !poseVtbl[0x10 / 4]) return false;
+        reinterpret_cast<FnCharSaveXmlStr>(poseVtbl[0x10 / 4])(poseData, nullptr, outPoseXmlMsvc8Str, 1);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Deserialize a CharacterData directly from lossless XML and register it in World & SceneData
+// (matching PersistMgr::addCharacterFromFile 0x004FB93B..0x004FBA48).
+static void* sehAddCharacterFromXml(const char* xmlCStr,
+                                    const char* poseXmlCStr,
+                                    const void* uniqueInternalNameMsvc8,
+                                    const void* uniqueDisplayNameMsvc8) {
+    if (!xmlCStr || !xmlCStr[0] || !uniqueInternalNameMsvc8 || !uniqueDisplayNameMsvc8) return nullptr;
+    __try {
+        void* world = reinterpret_cast<FnGetWorld>(kAddrGetWorld)();
+        void* vmcs  = getVmcs();
+        if (!world || !vmcs) return nullptr;
+        void* sceneData = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(world) + 0x26C);
+        void* persistMgr = reinterpret_cast<FnThisRetPtr>(kAddrGetPersistMgr)(vmcs, nullptr);
+        if (!sceneData || !persistMgr) return nullptr;
+
+        uint8_t* rt = *reinterpret_cast<uint8_t* const*>(reinterpret_cast<const uint8_t*>(vmcs) + 0x14);
+        int* pPauseCnt = reinterpret_cast<int*>(kPtrBgSimPauseCount);
+        if (rt) {
+            if (*pPauseCnt == 0) {
+                rt[0x153] = 1;
+                reinterpret_cast<FnThisVoid>(kAddrStopSim)(rt, nullptr);
+            }
+            (*pPauseCnt)++;
+        }
+
+        // Drop World to state 2 (pre-frame-1 bind pose) BEFORE inserting newChar & poseData,
+        // so World::setState(2) captures existing characters' poses first and cannot overwrite
+        // our new character's PoseData; then setState(targetState) runs World::resetToFrame0
+        // (0x00599C40), keeping Frame 0 as pure T-pose bind pose and applying PoseData onto Frame 1!
+        uint32_t prevWorldState = *reinterpret_cast<const uint32_t*>(
+            reinterpret_cast<const uint8_t*>(world) + 0xF4);
+        uint32_t targetWorldState = (prevWorldState >= 3 && prevWorldState <= 6) ? prevWorldState : 6;
+        reinterpret_cast<FnThisU32>(kAddrWorldSetState)(world, nullptr, 2);
+
+        void* newChar = reinterpret_cast<FnExeNew>(kAddrExeNew)(0x65C);
+        if (newChar) {
+            reinterpret_cast<FnThisRetPtr>(kAddrCharDataCtor)(newChar, nullptr);
+            void** chVtbl = *reinterpret_cast<void***>(newChar);
+            if (chVtbl && chVtbl[0x08 / 4]) {
+                reinterpret_cast<FnCharLoadXmlStr>(chVtbl[0x08 / 4])(newChar, nullptr, xmlCStr, 0, 0);
+            }
+
+            // Assign unique internal & display names BEFORE registering in World/SceneData
+            void* nodeBase = reinterpret_cast<uint8_t*>(newChar) + 4;
+            void** nodeVtbl = *reinterpret_cast<void***>(nodeBase);
+            if (nodeVtbl && nodeVtbl[0x5C / 4]) {
+                reinterpret_cast<FnThisPtr>(nodeVtbl[0x5C / 4])(
+                    nodeBase, nullptr, const_cast<void*>(uniqueInternalNameMsvc8));
+            }
+            if (nodeVtbl && nodeVtbl[0x60 / 4]) {
+                reinterpret_cast<FnThisPtr>(nodeVtbl[0x60 / 4])(
+                    nodeBase, nullptr, const_cast<void*>(uniqueDisplayNameMsvc8));
+            }
+            reinterpret_cast<FnThisU32>(kAddrCharUpdateTms)(newChar, nullptr, 2);
+
+            // Register in World & SceneData (exact sequence from 0x004FB93B..0x004FBA48)
+            reinterpret_cast<FnThisPtr>(kAddrWorldAddChar)(world, nullptr, newChar);
+            const void* actualNameStr = (nodeVtbl && nodeVtbl[0x24 / 4])
+                ? reinterpret_cast<FnThisRetPtr>(nodeVtbl[0x24 / 4])(nodeBase, nullptr)
+                : uniqueInternalNameMsvc8;
+            reinterpret_cast<FnThisPtrPtr>(kAddrWorldRegNode)(
+                world, nullptr, const_cast<void*>(actualNameStr), nodeBase);
+            reinterpret_cast<FnThisPtr>(kAddrCharSetWorld)(newChar, nullptr, world);
+
+            callMapInsertByValStr(reinterpret_cast<uint8_t*>(sceneData) + 0x18,
+                                  kAddrSceneInsCharMap, actualNameStr, newChar);
+
+            void* poseData = reinterpret_cast<FnExeNew>(kAddrExeNew)(0x84);
+            bool loadedPose = false;
+            if (poseData) {
+                reinterpret_cast<FnThisRetPtr>(kAddrPoseDataCtor)(poseData, nullptr);
+                if (poseXmlCStr && poseXmlCStr[0]) {
+                    void** poseVtbl = *reinterpret_cast<void***>(poseData);
+                    if (poseVtbl && poseVtbl[0x08 / 4]) {
+                        reinterpret_cast<FnCharLoadXmlStr>(poseVtbl[0x08 / 4])(poseData, nullptr, poseXmlCStr, 0, 0);
+                        loadedPose = true;
+                    }
+                }
+            }
+            callMapInsertByValStr(reinterpret_cast<uint8_t*>(sceneData) + 0x524,
+                                  kAddrSceneInsPoseMap, actualNameStr, poseData);
+            if (poseData && !loadedPose) {
+                reinterpret_cast<FnThisVoid>(kAddrPoseDataClear)(poseData, nullptr);
+            }
+
+            void** pVtbl = *reinterpret_cast<void***>(persistMgr);
+            if (pVtbl && pVtbl[0xAC / 4]) {
+                reinterpret_cast<FnThisVoid>(pVtbl[0xAC / 4])(persistMgr, nullptr);
+            }
+            if (pVtbl && pVtbl[0x64 / 4]) {
+                reinterpret_cast<FnThisVoid>(pVtbl[0x64 / 4])(persistMgr, nullptr);
+            }
+            // Transition World from state 2 -> targetWorldState (calls FUN_00599C40):
+            // preserves Frame 0 bind pose (T-pose) and applies PoseData onto Frame 1!
+            reinterpret_cast<FnThisU32>(kAddrWorldSetState)(world, nullptr, targetWorldState);
+        }
+
+        if (rt) {
+            (*pPauseCnt)--;
+            if (*pPauseCnt <= 0) {
+                *pPauseCnt = 0;
+                rt[0x153] = 0;
+                reinterpret_cast<FnThisVoid>(kAddrResumeBgSim)(rt, nullptr);
+            }
+        }
+        return newChar;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+static bool sehSaveExactCharacterToElc(const void* msvc8PathBuf, void* targetChar) {
+    __try {
+        void* world = reinterpret_cast<FnGetWorld>(kAddrGetWorld)();
+        void* vmcs  = getVmcs();
+        if (!world || !vmcs || !msvc8PathBuf || !targetChar) return false;
         void* sceneData = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(world) + 0x26C);
         if (!sceneData) return false;
         void* elcIO = reinterpret_cast<FnGetElcIO>(kAddrGetElcIO)(
             sceneData, nullptr, reinterpret_cast<const void*>(kPtrElcExtStr));
         if (!elcIO) return false;
-        void* persistMgr = reinterpret_cast<FnThisRetPtr>(kAddrGetPersistMgr)(vmcs, nullptr);
-        if (!persistMgr) return false;
-        void** vtbl = *reinterpret_cast<void***>(persistMgr);
-        if (!vtbl || !vtbl[0x2C / 4]) return false;
-        reinterpret_cast<FnSaveCharacter>(vtbl[0x2C / 4])(persistMgr, nullptr, msvc8PathBuf, elcIO, charIndex);
+        void** ioVtbl = *reinterpret_cast<void***>(elcIO);
+        if (!ioVtbl || !ioVtbl[0x34 / 4]) return false;
+
+        uint8_t* rt = *reinterpret_cast<uint8_t* const*>(reinterpret_cast<const uint8_t*>(vmcs) + 0x14);
+        int* pPauseCnt = reinterpret_cast<int*>(kPtrBgSimPauseCount);
+        if (rt) {
+            if (*pPauseCnt == 0) {
+                rt[0x153] = 1;
+                reinterpret_cast<FnThisVoid>(kAddrStopSim)(rt, nullptr);
+            }
+            (*pPauseCnt)++;
+        }
+
+        // Save current FrameBuffer cursor and reset to bind pose (frame 0) before exporting,
+        // matching Endorphin's internal character cloner (0x004E3E15..0x004E3EFD), so a
+        // mid-simulation/animated pose is never baked into the exported .elc joint rest angles.
+        void* fbPtr = reinterpret_cast<uint8_t*>(world) + 0x168;
+        struct alignas(8) FbGuard {
+            void*   fb;
+            uint8_t state[0x80];
+        } guard = {};
+        guard.fb = fbPtr;
+        reinterpret_cast<FnThisPtr>(kAddrFbGuardSave)(guard.state, nullptr, fbPtr);
+        reinterpret_cast<FnThisVoid>(kAddrFbResetBindPose)(fbPtr, nullptr);
+
+        reinterpret_cast<FnThisPtr>(kAddrElcIOSetChar)(elcIO, nullptr, targetChar);
+        *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(elcIO) + 0x420) = fbPtr;
+        reinterpret_cast<FnThisPtr>(ioVtbl[0x34 / 4])(elcIO, nullptr, const_cast<void*>(msvc8PathBuf));
+
+        reinterpret_cast<FnThisVoid>(kAddrFbGuardRestore)(&guard, nullptr);
+
+        if (rt) {
+            (*pPauseCnt)--;
+            if (*pPauseCnt <= 0) {
+                *pPauseCnt = 0;
+                rt[0x153] = 0;
+                reinterpret_cast<FnThisVoid>(kAddrResumeBgSim)(rt, nullptr);
+            }
+        }
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -671,12 +953,16 @@ static int sehLoadAndAttachEvents(const char* xmlData, int xmlLen, void* newChar
                         reinterpret_cast<FnThisPtr>(kAddrObjSetParent)(ev, nullptr, eventsParentNode);
                         void** evVtbl = *reinterpret_cast<void***>(ev);
                         if (evVtbl) {
-                            if (evVtbl[0x148 / 4]) {
-                                reinterpret_cast<FnThisPtr>(evVtbl[0x148 / 4])(ev, nullptr, newChar);
-                            }
-                            if (evVtbl[0x144 / 4]) {
-                                reinterpret_cast<FnThisPtr>(evVtbl[0x144 / 4])(
-                                    ev, nullptr, const_cast<void*>(newCharNameMsvc8));
+                            void* boundChar = *reinterpret_cast<void* const*>(
+                                reinterpret_cast<const uint8_t*>(ev) + 0x168);
+                            if (boundChar != newChar) {
+                                if (evVtbl[0x148 / 4]) {
+                                    reinterpret_cast<FnThisPtr>(evVtbl[0x148 / 4])(ev, nullptr, newChar);
+                                }
+                                if (evVtbl[0x144 / 4]) {
+                                    reinterpret_cast<FnThisPtr>(evVtbl[0x144 / 4])(
+                                        ev, nullptr, const_cast<void*>(newCharNameMsvc8));
+                                }
                             }
                             // Register event in SceneData's event name map (matching SceneData::loadFromXml)
                             if (evVtbl[0x24 / 4]) {
@@ -748,23 +1034,45 @@ static void copySpecificCharacter(HWND ownerHwnd, void* targetChar, uint32_t cha
     sehGetCharInternalNameSafe(targetChar, internalName, sizeof(internalName));
     if (!internalName[0]) strncpy_s(internalName, dispName, _TRUNCATE);
 
-    std::string elcPath    = getClipboardElcPath();
-    std::string eventsPath = getClipboardEventsPath();
-    std::string metaPath   = getClipboardMetaPath();
+    std::string charXmlPath = getClipboardCharXmlPath();
+    std::string poseXmlPath = getClipboardPoseXmlPath();
+    std::string elcPath     = getClipboardElcPath();
+    std::string eventsPath  = getClipboardEventsPath();
+    std::string metaPath    = getClipboardMetaPath();
 
+    DeleteFileA(charXmlPath.c_str());
+    DeleteFileA(poseXmlPath.c_str());
     DeleteFileA(elcPath.c_str());
     DeleteFileA(eventsPath.c_str());
 
     bool savedChar = false;
     {
+        Msvc8Str charXmlStr("");
+        if (charXmlStr.alive && sehSerializeCharacterToXml(targetChar, charXmlStr.buf)) {
+            const char* xmlTxt = charXmlStr.c_str();
+            if (xmlTxt && xmlTxt[0] != '\0') {
+                savedChar = writeAllTextFileA(charXmlPath, xmlTxt) && fileExistsNonEmptyA(charXmlPath);
+            }
+        }
+    }
+    if (!savedChar) {
         Msvc8Str pathStr(elcPath.c_str());
         if (pathStr.alive) {
-            savedChar = sehInvokeNativeSaveCharacter(pathStr.buf, charIndex) && fileExistsNonEmptyA(elcPath);
+            savedChar = sehSaveExactCharacterToElc(pathStr.buf, targetChar) && fileExistsNonEmptyA(elcPath);
         }
     }
 
     int eventCount = 0;
     if (savedChar) {
+        {
+            Msvc8Str poseXmlStr("");
+            if (poseXmlStr.alive && sehSerializeCharacterPoseToXml(targetChar, poseXmlStr.buf)) {
+                const char* pTxt = poseXmlStr.c_str();
+                if (pTxt && pTxt[0] != '\0') {
+                    writeAllTextFileA(poseXmlPath, pTxt);
+                }
+            }
+        }
         Msvc8Str eventsXmlStr("");
         if (eventsXmlStr.alive && sehSerializeCharacterEvents(targetChar, eventsXmlStr.buf, &eventCount)) {
             if (eventCount > 0) {
@@ -871,10 +1179,14 @@ static void handlePasteCharacterWithTimeline(HWND ownerHwnd) {
         return;
     }
 
-    std::string elcPath    = getClipboardElcPath();
-    std::string eventsPath = getClipboardEventsPath();
-    std::string metaPath   = getClipboardMetaPath();
-    if (!fileExistsNonEmptyA(elcPath)) {
+    std::string charXmlPath = getClipboardCharXmlPath();
+    std::string poseXmlPath = getClipboardPoseXmlPath();
+    std::string elcPath     = getClipboardElcPath();
+    std::string eventsPath  = getClipboardEventsPath();
+    std::string metaPath    = getClipboardMetaPath();
+    bool hasCharXml = fileExistsNonEmptyA(charXmlPath);
+    bool hasElc     = fileExistsNonEmptyA(elcPath);
+    if (!hasCharXml && !hasElc) {
         MessageBoxA(ownerHwnd, "Character clipboard is empty.\nUse Character -> Copy Character + Timeline first.",
                     "Paste Character + Timeline", MB_OK | MB_ICONINFORMATION);
         return;
@@ -883,14 +1195,72 @@ static void handlePasteCharacterWithTimeline(HWND ownerHwnd) {
     g_busy = true;
 
     char oldInternalName[256] = {};
+    char oldDisplayName[256]  = {};
     GetPrivateProfileStringA("Clipboard", "InternalName", "", oldInternalName, sizeof(oldInternalName), metaPath.c_str());
+    GetPrivateProfileStringA("Clipboard", "DisplayName",  "", oldDisplayName,  sizeof(oldDisplayName),  metaPath.c_str());
 
-    // Collect existing event names BEFORE adding new events so we can deduplicate cleanly
+    // Collect existing event names & character names BEFORE adding new character
     std::unordered_set<std::string> existingEventNames;
     collectExistingEventNames(existingEventNames);
 
-    void* newChar = nullptr;
+    std::unordered_set<std::string> existingCharIntr;
+    std::unordered_set<std::string> existingCharDisp;
     {
+        SceneCharEntry existingChars[64];
+        size_t nChars = sehCollectSceneCharacters(existingChars, 64);
+        for (size_t i = 0; i < nChars; ++i) {
+            char b1[256] = {}, b2[256] = {};
+            if (sehGetCharInternalNameSafe(existingChars[i].charPtr, b1, sizeof(b1))) existingCharIntr.insert(b1);
+            if (sehGetCharDisplayNameSafe(existingChars[i].charPtr, b2, sizeof(b2)))  existingCharDisp.insert(b2);
+        }
+    }
+
+    void* newChar = nullptr;
+    if (hasCharXml) {
+        std::string charXml;
+        if (readAllTextFileA(charXmlPath, charXml) && !charXml.empty()) {
+            // Pick unique internal name (character01, character02, ...)
+            std::string uniqIntr;
+            for (int n = 1; n < 1000; ++n) {
+                char buf[32];
+                snprintf(buf, sizeof(buf), "character%02d", n);
+                if (existingCharIntr.find(buf) == existingCharIntr.end()) {
+                    uniqIntr = buf;
+                    break;
+                }
+            }
+            if (uniqIntr.empty()) uniqIntr = "character99";
+
+            // Pick unique display name (keep original if pasting into a fresh scene, else add Copy)
+            std::string baseDisp = oldDisplayName[0] ? std::string(oldDisplayName) : std::string("Character");
+            std::string uniqDisp = baseDisp;
+            if (existingCharDisp.find(uniqDisp) != existingCharDisp.end()) {
+                for (int n = 1; n < 1000; ++n) {
+                    std::string cand = (n == 1) ? (baseDisp + " Copy") : (baseDisp + " Copy " + std::to_string(n));
+                    if (existingCharDisp.find(cand) == existingCharDisp.end()) {
+                        uniqDisp = cand;
+                        break;
+                    }
+                }
+            }
+
+            std::string poseXml;
+            if (fileExistsNonEmptyA(poseXmlPath) && readAllTextFileA(poseXmlPath, poseXml) && !poseXml.empty()) {
+                std::unordered_set<std::string> dummyNames;
+                poseXml = prepareEventsXmlForPaste(poseXml, oldInternalName, uniqIntr, dummyNames);
+            }
+
+            Msvc8Str intrStr(uniqIntr.c_str());
+            Msvc8Str dispStr(uniqDisp.c_str());
+            if (intrStr.alive && dispStr.alive) {
+                newChar = sehAddCharacterFromXml(
+                    charXml.c_str(),
+                    poseXml.empty() ? nullptr : poseXml.c_str(),
+                    intrStr.buf, dispStr.buf);
+            }
+        }
+    }
+    if (!newChar && hasElc) {
         Msvc8Str pathStr(elcPath.c_str());
         if (pathStr.alive) {
             newChar = sehAddCharacterFromFile(pathStr.buf);

@@ -24,6 +24,7 @@
 #include "env_graphics_hook.h"
 #include "merge_character_hook.h"
 #include "default_folders_hook.h"
+#include "char_clipboard_hook.h"
 #include "save_character_hook.h"
 #include "batch_render_queue.h"
 #include "shatter_tool.h"
@@ -564,6 +565,7 @@ static void install() {
 
     // 11. Save Character (.elc) directly from Scene mode (Character -> Save Character... & File -> Save Character...)
     EndorphinCharSave::install();
+    EndorphinCharClipboard::install();
 
     // 12. In-Endorphin Camera Keyframing (Catmull-Rom spline / Slerp / Cut + Movie Export)
     EndorphinCamKeys::install();
@@ -672,6 +674,9 @@ static void flushDiagLog() {
     char charSaveBuf[256];
     EndorphinCharSave::formatDiagSummary(charSaveBuf, sizeof(charSaveBuf));
     fprintf(fp, "%s\n", charSaveBuf);
+    char charClipBuf[256];
+    EndorphinCharClipboard::formatDiagSummary(charClipBuf, sizeof(charClipBuf));
+    fprintf(fp, "%s\n", charClipBuf);
     char camKeyBuf[256];
     EndorphinCamKeys::formatDiagSummary(camKeyBuf, sizeof(camKeyBuf));
     fprintf(fp, "%s\n", camKeyBuf);

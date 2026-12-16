@@ -1603,6 +1603,30 @@ static void writeCrashLogFromPointers(PEXCEPTION_POINTERS ep, const char* source
         }
     }
 
+    // Top-of-stack module-resolved dump (catches DLL callers like mfc80 / behaviour plugins)
+    formatModuleAndOffset(c->Ebp, modBuf, sizeof(modBuf));
+    snprintf(line, sizeof(line), "EbpModule     : %s\r\nRawStackMods  :\r\n", modBuf);
+    writeLine(line);
+    int modHits = 0;
+    for (int i = 0; i < 128 && modHits < 20; ++i) {
+        uintptr_t slot = esp + static_cast<uintptr_t>(i) * 4;
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if (VirtualQuery(reinterpret_cast<void*>(slot), &mbi, sizeof(mbi)) == 0 ||
+            mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+            break;
+        }
+        uintptr_t val = *reinterpret_cast<const uintptr_t*>(slot);
+        if (val < 0x10000u) continue;
+        HMODULE hMod = nullptr;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCSTR>(val), &hMod) && hMod) {
+            formatModuleAndOffset(val, modBuf, sizeof(modBuf));
+            snprintf(line, sizeof(line), "  [ESP+0x%03X] %s\r\n", i * 4, modBuf);
+            writeLine(line);
+            modHits++;
+        }
+    }
+
     CloseHandle(h);
     InterlockedExchange(&g_crashInProgress, 0);
 }

@@ -1366,16 +1366,21 @@ static bool sehFilterRedundantChildSelection(void* itemsVec, void** outItems, si
 
         bool droppedAny = false;
         for (size_t i = 0; i < n; ++i) {
-            bool hasSelectedAncestor = false;
-            if (objs[i]) {
+            bool dropRedundantCollision = false;
+            // ONLY strip a CollisionModelData child when its parent MetaBodyData (MassObject) is also selected.
+            // Never strip MetaBodyData/MassObjects when a CharacterData or parent group is in the selection
+            // (otherwise marquee-selecting character parts in Force Event / Constraint "Selecting..." mode drops all parts!).
+            if (objs[i] && *reinterpret_cast<const uintptr_t*>(objs[i]) == EndorphinObjColor::kVtblCollisionModel) {
                 for (size_t j = 0; j < n; ++j) {
-                    if (i != j && objs[j] && sehIsDescendantOf(objs[j], objs[i], 0)) {
-                        hasSelectedAncestor = true;
+                    if (i != j && objs[j] &&
+                        *reinterpret_cast<const uintptr_t*>(objs[j]) == EndorphinObjColor::kVtblMetaBody &&
+                        sehIsDescendantOf(objs[j], objs[i], 0)) {
+                        dropRedundantCollision = true;
                         break;
                     }
                 }
             }
-            if (hasSelectedAncestor) {
+            if (dropRedundantCollision) {
                 droppedAny = true;
             } else {
                 outItems[outCount++] = beg[i];

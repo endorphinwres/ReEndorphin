@@ -121,6 +121,8 @@ static constexpr UINT kCmdSaveCharacter        = 0x8F40;
 static constexpr UINT kCmdMergeSceneToChar     = 0x8F41;
 static constexpr UINT kCmdSetCharacterColour   = 0x8F42;
 static constexpr UINT kCmdResetCharacterColour = 0x8F43;
+static constexpr UINT kCmdCopyCharTimeline     = 0x8F44;
+static constexpr UINT kCmdPasteCharTimeline    = 0x8F45;
 static constexpr UINT kCmdAddCharacter         = 0x810E; // Character -> Add Character...
 static constexpr UINT kCmdOpenCharacter  = 0x8161; // File -> Open Character...
 
@@ -697,6 +699,16 @@ static void injectSaveCharacterMenuItems(HWND hWnd, HMENU hMainMenu) {
             injectedAny = true;
         }
     }
+    if (GetMenuState(charMenu, kCmdCopyCharTimeline, MF_BYCOMMAND) == static_cast<UINT>(-1)) {
+        if (InsertMenuA(charMenu, static_cast<UINT>(addCharPos + 5),
+                        MF_BYPOSITION | MF_STRING, kCmdCopyCharTimeline, "Copy Character + Timeline")) {
+            injectedAny = true;
+        }
+        if (InsertMenuA(charMenu, static_cast<UINT>(addCharPos + 6),
+                        MF_BYPOSITION | MF_STRING, kCmdPasteCharTimeline, "Paste Character + Timeline")) {
+            injectedAny = true;
+        }
+    }
 
     // 2. Also insert "Save &Character..." right under "Open Character..." in the File menu
     int openCharPos = -1;
@@ -719,6 +731,22 @@ static void injectSaveCharacterMenuItems(HWND hWnd, HMENU hMainMenu) {
 
 static void updateSaveCharMenuState(HMENU hMenu) {
     if (!hMenu) return;
+
+    // Keep Timeline & Viewport context-menu Copy/Paste Character + Timeline enabled
+    // (MFC CFrameWnd::OnInitMenuPopup auto-disables unknown command IDs unless re-enabled here)
+    if (GetMenuState(hMenu, EndorphinCharClipboard::kCmdCtxPasteCharTimeline, MF_BYCOMMAND) != static_cast<UINT>(-1)) {
+        bool hasWorld = (reinterpret_cast<FnGetWorld>(kAddrGetWorld)() != nullptr);
+        MENUITEMINFOA cmii = {};
+        cmii.cbSize = sizeof(cmii);
+        cmii.fMask  = MIIM_STATE;
+        if (GetMenuState(hMenu, EndorphinCharClipboard::kCmdCtxCopyCharTimeline, MF_BYCOMMAND) != static_cast<UINT>(-1)) {
+            cmii.fState = hasWorld ? MFS_ENABLED : (MFS_DISABLED | MFS_GRAYED);
+            SetMenuItemInfoA(hMenu, EndorphinCharClipboard::kCmdCtxCopyCharTimeline, FALSE, &cmii);
+        }
+        cmii.fState = (hasWorld && EndorphinCharClipboard::hasClipboardData()) ? MFS_ENABLED : (MFS_DISABLED | MFS_GRAYED);
+        SetMenuItemInfoA(hMenu, EndorphinCharClipboard::kCmdCtxPasteCharTimeline, FALSE, &cmii);
+    }
+
     if (GetMenuState(hMenu, kCmdSaveCharacter, MF_BYCOMMAND) == static_cast<UINT>(-1)) return;
     InterlockedIncrement(&g_stats.initPopups);
     size_t nChars = sehGetWorldCharacterCount();
@@ -740,6 +768,12 @@ static void updateSaveCharMenuState(HMENU hMenu) {
         mii.fState = (canSave && nChars > 0) ? MFS_ENABLED : (MFS_DISABLED | MFS_GRAYED);
         SetMenuItemInfoA(hMenu, kCmdSetCharacterColour, FALSE, &mii);
         SetMenuItemInfoA(hMenu, kCmdResetCharacterColour, FALSE, &mii);
+    }
+    if (GetMenuState(hMenu, kCmdCopyCharTimeline, MF_BYCOMMAND) != static_cast<UINT>(-1)) {
+        mii.fState = (canSave && nChars > 0) ? MFS_ENABLED : (MFS_DISABLED | MFS_GRAYED);
+        SetMenuItemInfoA(hMenu, kCmdCopyCharTimeline, FALSE, &mii);
+        mii.fState = (canSave && EndorphinCharClipboard::hasClipboardData()) ? MFS_ENABLED : (MFS_DISABLED | MFS_GRAYED);
+        SetMenuItemInfoA(hMenu, kCmdPasteCharTimeline, FALSE, &mii);
     }
 }
 
@@ -789,6 +823,14 @@ static LRESULT CALLBACK mainFrameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         }
         if (cmd == kCmdResetCharacterColour) {
             handleCharacterColourCommand(hwnd, true);
+            return 0;
+        }
+        if (cmd == kCmdCopyCharTimeline) {
+            EndorphinCharClipboard::handleCopyCharacterWithTimeline(hwnd);
+            return 0;
+        }
+        if (cmd == kCmdPasteCharTimeline) {
+            EndorphinCharClipboard::handlePasteCharacterWithTimeline(hwnd);
             return 0;
         }
         if (EndorphinDefaultFolders::handleCommandIfOurs(hwnd, cmd)) {

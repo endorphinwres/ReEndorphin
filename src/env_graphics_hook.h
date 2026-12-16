@@ -44,6 +44,9 @@ static volatile LONG g_inSaveEnvironment = 0;
 //   m_ownedChildren (+0x6C), m_graphics (+0x174), and m_fluidObjects (+0x168).
 static constexpr uintptr_t kVtblSlotEnvMergeFrom   = 0x0095ED48; // EnvironmentCharacter::vftable[0x4C] -> 0x005A68B0
 static constexpr uintptr_t kAddrOrigEnvMergeFrom   = 0x005A68B0; // __thiscall void(EnvironmentCharacter*, CharacterData*) [RET 4]
+static constexpr uintptr_t kVtblSlotEnvLoadFile    = 0x0095ED1C; // EnvironmentCharacter::vftable[0x20] -> 0x0065C830
+static constexpr uintptr_t kAddrOrigEnvLoadFile    = 0x0065C830; // __thiscall int(EnvironmentCharacter*, const void* pathStr, int flag) [RET 8]
+static constexpr uintptr_t kPtrFrameTimeGlobal     = 0x00B40640; // DAT_00b40640 passed to TransformNode::getLocalTMForEdit (+0x0C)
 static constexpr uintptr_t kVtblSlotEnvSaveToXml   = 0x0095ED08; // EnvironmentCharacter::vftable[0x0C] -> 0x005A2FB0
 static constexpr uintptr_t kAddrOrigEnvSaveToXml   = 0x005A2FB0; // __thiscall void*(EnvironmentCharacter*, void* xmlNode) [RET 4]
 static constexpr uintptr_t kVtblSlotsSaveEnv[3]    = { 0x0094C6B8, 0x0094C9B8, 0x0094DE08 }; // PersistMgr::vftable[0x1C] -> 0x004FC160
@@ -70,6 +73,8 @@ static constexpr uintptr_t kVtblGraphicData        = 0x0095AC64; // NMData::Grap
 static constexpr uintptr_t kIatMsvc8StrCStr        = 0x00924FF0; // msvcp80!std::string::c_str()
 
 typedef void        (__fastcall *FnEnvMergeFrom)(void* envChar, void* edx, void* loadedEnv);
+typedef int         (__fastcall *FnEnvLoadFile)(void* envChar, void* edx, const void* pathStr, int flag);
+typedef float*      (__fastcall *FnSpatialGetTM)(void* spatial, void* edx, uint32_t frameArg);
 typedef void*       (__fastcall *FnEnvSaveToXml)(void* envChar, void* edx, void* xmlNode);
 typedef void        (__fastcall *FnSaveEnvironment)(void* persistMgr, void* edx, void* pathStr);
 typedef void*       (__cdecl    *FnGetWorld)();
@@ -85,6 +90,7 @@ typedef void        (__fastcall *FnRelSetPhysLevel)(void* relData, void* edx, in
 typedef void        (__fastcall *FnRelNotifyState)(void* ctx, void* edx, void* statePtr);
 
 static FnEnvMergeFrom    g_origEnvMergeFrom    = nullptr;
+static FnEnvLoadFile     g_origEnvLoadFile     = nullptr;
 static FnEnvSaveToXml    g_origEnvSaveToXml    = nullptr;
 static FnSaveEnvironment g_origSaveEnv         = nullptr;
 static FnCopyCtor        g_origGeometryAssign  = nullptr;
@@ -479,6 +485,61 @@ static void* installInlineHook6(uintptr_t targetAddr, const uint8_t expected[6],
     return trampSlot;
 }
 
+static bool sehResetTransformNodeToIdentity(void* objNode) {
+    if (!objNode) return false;
+    __try {
+        uint8_t* base = reinterpret_cast<uint8_t*>(objNode);
+        void* spatial = base + 4;
+        void** spVtbl = *reinterpret_cast<void***>(spatial);
+        if (!spVtbl || !spVtbl[3]) return false;
+        uint32_t frameArg = *reinterpret_cast<const uint32_t*>(kPtrFrameTimeGlobal);
+        float* tm = reinterpret_cast<FnSpatialGetTM>(spVtbl[3])(spatial, nullptr, frameArg);
+        if (!tm) return false;
+        static const float kIdent[16] = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f
+        };
+        memcpy(tm, kIdent, sizeof(kIdent));
+        *reinterpret_cast<uint32_t*>(base + 0xEC) = 2;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool resetEnvironmentTransform(void* envChar) {
+    if (!envChar) return false;
+    // EnvironmentCharacter's TransformNode subobject is at +0x04 (see 0x005A2FBE: LEA ECX, [EDI+4]; CALL TransformNode::saveToXml).
+    // MetaBody ("background") inherits TransformNode directly at +0x00 (see 0x005C0A70: MOV EBX, ECX; CALL TransformNode::loadFromXml).
+    bool ok = sehResetTransformNodeToIdentity(reinterpret_cast<uint8_t*>(envChar) + 4);
+    void* bg = findBackgroundMetaBody(envChar);
+    if (bg) {
+        sehResetTransformNodeToIdentity(bg);
+    }
+    return ok;
+}
+
+static bool resetActiveEnvironmentTransform() {
+    __try {
+        void* world = reinterpret_cast<FnGetWorld>(kAddrGetWorld)();
+        if (!world) return false;
+        void* envHolder = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(world) + 0x26C);
+        if (!envHolder) return false;
+        void* envChar = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(envHolder) + 0x24);
+        return resetEnvironmentTransform(envChar);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static int __fastcall hook_EnvLoadFile(void* envChar, void* /*edx*/, const void* pathStr, int flag) {
+    int ret = g_origEnvLoadFile ? g_origEnvLoadFile(envChar, nullptr, pathStr, flag) : 0;
+    resetEnvironmentTransform(envChar);
+    return ret;
+}
+
 static void install() {
     if (GetEnvironmentVariableA("ENDORPHIN_NO_ENV_GRAPHICS_FIX", nullptr, 0) > 0) {
         return;
@@ -486,6 +547,9 @@ static void install() {
     if (patchVtableSlot(kVtblSlotEnvMergeFrom, kAddrOrigEnvMergeFrom, reinterpret_cast<uintptr_t>(&hook_EnvMergeFrom))) {
         g_origEnvMergeFrom = reinterpret_cast<FnEnvMergeFrom>(kAddrOrigEnvMergeFrom);
         g_stats.active = true;
+    }
+    if (patchVtableSlot(kVtblSlotEnvLoadFile, kAddrOrigEnvLoadFile, reinterpret_cast<uintptr_t>(&hook_EnvLoadFile))) {
+        g_origEnvLoadFile = reinterpret_cast<FnEnvLoadFile>(kAddrOrigEnvLoadFile);
     }
     if (patchVtableSlot(kVtblSlotEnvSaveToXml, kAddrOrigEnvSaveToXml, reinterpret_cast<uintptr_t>(&hook_EnvSaveToXml))) {
         g_origEnvSaveToXml = reinterpret_cast<FnEnvSaveToXml>(kAddrOrigEnvSaveToXml);

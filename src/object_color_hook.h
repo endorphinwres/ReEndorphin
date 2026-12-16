@@ -139,6 +139,7 @@ static constexpr uintptr_t kAddrRtDynamicCast     = 0x006A6E9E; // __cdecl void*
 
 static constexpr uintptr_t kPtrVmcsSingleton      = 0x00AD7CD8; // VMCSEngine*
 static constexpr uintptr_t kPtrMainFrame          = 0x00ACDB40; // CMainFrame*
+static constexpr uintptr_t kVtblMultiSelectProxy  = 0x0094C164; // Properties::MultiSelectProxy::vftable
 
 static constexpr uintptr_t kRttiPropertySource    = 0x00A2E2D8; // RTTI: PropertySource
 static constexpr uintptr_t kRttiObjectNode        = 0x00A2E2BC; // RTTI: ObjectNode
@@ -703,6 +704,31 @@ struct CharNodeGeom {
 static void sehCollectSubtreeColorableGeoms(void* node, CharNodeGeom* outBuf, int& outCount, int maxOut, int depth) {
     if (!node || depth > 256 || outCount >= maxOut) return;
     __try {
+        // When box-dragging across multiple objects, Property Editor passes Properties::MultiSelectProxy*.
+        // Expand it to all currently selected ObjectNodes via VMCSEngine::getSelectionList().
+        if (depth == 0 && *reinterpret_cast<const uintptr_t*>(node) == kVtblMultiSelectProxy) {
+            void* vmcs = *reinterpret_cast<void* const*>(kPtrVmcsSingleton);
+            if (!vmcs) return;
+            const uint8_t* vec = reinterpret_cast<FnThisRetConstU8Ptr>(kAddrGetSelList)(vmcs, nullptr);
+            if (!vec) return;
+            void* const* sBegin = *reinterpret_cast<void* const* const*>(vec + 4);
+            void* const* sEnd   = *reinterpret_cast<void* const* const*>(vec + 8);
+            if (!sBegin || sEnd <= sBegin) return;
+            auto dynCast = reinterpret_cast<FnRtDynCast>(kAddrRtDynamicCast);
+            size_t cnt = static_cast<size_t>(sEnd - sBegin);
+            if (cnt > 4096) cnt = 4096;
+            for (size_t i = 0; i < cnt && outCount < maxOut; ++i) {
+                void* sel = sBegin[i];
+                if (!sel) continue;
+                void* obj = dynCast(sel, 0,
+                                    reinterpret_cast<void*>(kRttiPropertySource),
+                                    reinterpret_cast<void*>(kRttiObjectNode), 0);
+                if (obj) {
+                    sehCollectSubtreeColorableGeoms(obj, outBuf, outCount, maxOut, depth + 1);
+                }
+            }
+            return;
+        }
         ColorableGeom cg{};
         if (extractColorableGeomFromObjectNode(node, cg)) {
             bool dup = false;

@@ -565,6 +565,8 @@ static constexpr UINT kCmdCamToggleTrack   = 0x8F57;
 static constexpr UINT kCmdBatchRenderQueue = 0x8F5B;
 static constexpr UINT kCmdToggleShadows    = 0x8F5C;
 static constexpr UINT kCmdShadowSettings   = 0x8F5D;
+static constexpr UINT kCmdResetEnvXform    = 0x8F5E;
+static constexpr UINT kCmdShatterTool      = 0x8F5F;
 static constexpr UINT kCmdSaveViewport     = 0x812E; // View -> Save Viewport...
 
 // Floating panel child control IDs
@@ -2643,6 +2645,27 @@ static void injectCameraMenuItems(HWND hWnd, HMENU hMainMenu) {
         }
     }
 
+    // Add "Reset Environment Transform" to the Environment menu (fixes scenes whose Environment root got rotated/offset)
+    if (GetMenuState(hMainMenu, kCmdResetEnvXform, MF_BYCOMMAND) == static_cast<UINT>(-1)) {
+        int topCnt = GetMenuItemCount(hMainMenu);
+        for (int i = 0; i < topCnt; ++i) {
+            char buf[64] = {};
+            if (GetMenuStringA(hMainMenu, static_cast<UINT>(i), buf, static_cast<int>(sizeof(buf)), MF_BYPOSITION) > 0) {
+                std::string clean;
+                for (const char* p = buf; *p; ++p) if (*p != '&') clean.push_back(*p);
+                if (_stricmp(clean.c_str(), "Environment") == 0) {
+                    HMENU envMenu = GetSubMenu(hMainMenu, i);
+                    if (envMenu) {
+                        AppendMenuA(envMenu, MF_SEPARATOR, 0, nullptr);
+                        AppendMenuA(envMenu, MF_STRING, kCmdShatterTool,   "&Split Box Mass Object...");
+                        AppendMenuA(envMenu, MF_STRING, kCmdResetEnvXform, "Reset Environment &Transform (0,0,0)");
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
     // Add "Batch MP4 Render Queue..." to the File menu right after Export... (or near bottom before Exit)
     if (GetMenuState(hMainMenu, kCmdBatchRenderQueue, MF_BYCOMMAND) == static_cast<UINT>(-1)) {
         HMENU fileMenu = GetSubMenu(hMainMenu, 0);
@@ -2679,6 +2702,15 @@ static LRESULT CALLBACK mainFrameCamWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
         if (id == kCmdToggleSsao)       { actionToggleSsao(); return 0; }
         if (id == kCmdToggleShadows)    { actionToggleSoftShadows(); return 0; }
         if (id == kCmdShadowSettings)   { showShadowSettingsPanel(hwnd); return 0; }
+        if (id == kCmdShatterTool) {
+            EndorphinShatter::showPanel(hwnd);
+            return 0;
+        }
+        if (id == kCmdResetEnvXform) {
+            EndorphinEnvGraphics::resetActiveEnvironmentTransform();
+            forceViewportRepaint();
+            return 0;
+        }
         if (id == kCmdBatchRenderQueue) { EndorphinBatchQueue::showOrFocusWindow(hwnd); return 0; }
     } else if (msg == WM_MOUSEWHEEL && (GetAsyncKeyState(VK_CAPITAL) & 0x8000)) {
         short delta = GET_WHEEL_DELTA_WPARAM(wParam);
@@ -2726,6 +2758,14 @@ static LRESULT CALLBACK mainFrameCamWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
             mii.fMask  = MIIM_STATE;
             mii.fState = MFS_ENABLED;
             SetMenuItemInfoA(hPopup, kCmdBatchRenderQueue, FALSE, &mii);
+        }
+        if (GetMenuState(hPopup, kCmdResetEnvXform, MF_BYCOMMAND) != static_cast<UINT>(-1)) {
+            MENUITEMINFOA mii = {};
+            mii.cbSize = sizeof(mii);
+            mii.fMask  = MIIM_STATE;
+            mii.fState = MFS_ENABLED;
+            SetMenuItemInfoA(hPopup, kCmdResetEnvXform, FALSE, &mii);
+            SetMenuItemInfoA(hPopup, kCmdShatterTool,   FALSE, &mii);
         }
     } else if (msg == WM_NCDESTROY && hwnd == g_mainHwnd) {
         if (g_freeCamGetMsgHook) {

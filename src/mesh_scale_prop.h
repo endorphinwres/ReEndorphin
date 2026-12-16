@@ -47,6 +47,7 @@ static constexpr uintptr_t kAddrIterGetSubSource        = 0x00661840; // __thisc
 static constexpr uintptr_t kAddrGeomSetParam0           = 0x005B1BE0; // __thiscall void(Geometry*, float) [RET 4]
 static constexpr uintptr_t kAddrGeomSetParam1           = 0x005B1CA0; // __thiscall void(Geometry*, float) [RET 4]
 static constexpr uintptr_t kAddrGeomSetParam2           = 0x005B1D60; // __thiscall void(Geometry*, float) [RET 4]
+static constexpr uintptr_t kAddrSelMgrSetSelection      = 0x004B07E0; // __thiscall void(SelMgr*, vec*, a2, a3, a4, a5) [RET 0x14]
 static constexpr uintptr_t kAddrExeNew                  = 0x006A5C62; // __cdecl void*(size_t)
 static constexpr uintptr_t kPtrNullValType              = 0x00B599BC; // global sentinel for empty ValuePtr.type
 
@@ -117,6 +118,7 @@ typedef int     (__fastcall *FnValGetInt)(void* valType, void* edx, ValPtr* vp);
 typedef uint8_t (__fastcall *FnValGetBool)(void* valType, void* edx, ValPtr* vp);
 typedef void    (__fastcall *FnValRelease)(void* valType, void* edx, ValPtr* vp);
 typedef void    (__fastcall *FnGeomSetParam)(void* geom, void* edx, float val);
+typedef void    (__fastcall *FnSelMgrSetSel)(void* selMgr, void* edx, void* itemsVec, void* a2, void* a3, void* a4, void* a5);
 typedef void    (__fastcall *FnPrimSetSize)(void* vpPrim, void* edx, const float* size4);
 typedef void*   (__cdecl    *FnExeNew)(size_t sz);
 
@@ -132,6 +134,7 @@ static FnMeshTypeGetProp  g_origMeshTypeGetProp  = nullptr;
 static FnGeomSetParam     g_origSetParam0        = nullptr;
 static FnGeomSetParam     g_origSetParam1        = nullptr;
 static FnGeomSetParam     g_origSetParam2        = nullptr;
+static FnSelMgrSetSel     g_origSelMgrSetSel     = nullptr;
 
 // Persistent synthetic AttributeDef descriptors: [0]=Scale (uniform), [1]=Scale X, [2]=Scale Y, [3]=Scale Z
 static uint8_t* g_scaleAttrDefs[4] = { nullptr, nullptr, nullptr, nullptr };
@@ -441,7 +444,7 @@ static ValPtr* __fastcall hook_IterGetAttrVal(PropIter* it, void* /*edx*/, ValPt
             }
         } else if (pid == kPropIdCharColour || pid == kPropIdCharOpacity) {
             void* src = reinterpret_cast<FnIterGetSource>(kAddrIterGetSource)(it, nullptr);
-            if (src && isCharacterDataSource(src)) {
+            if (src && (isCharacterDataSource(src) || EndorphinObjColor::getCharacterFirstColorableGeom(src) != nullptr)) {
                 bool isOpacity = (pid == kPropIdCharOpacity);
                 ObjColorIntProxy* proxy = getOrCreateCharColourProxy(src, isOpacity);
                 if (proxy) {
@@ -1048,7 +1051,7 @@ static void addCharColourAndOpacityRows(void* propMgr, void* charPropItem, PropI
     if (!g_origIterGetAttrVal) return;
 
     void* charSrc = reinterpret_cast<FnIterGetSource>(kAddrIterGetSource)(charIter, nullptr);
-    if (!charSrc || !isCharacterDataSource(charSrc)) return;
+    if (!charSrc || (!isCharacterDataSource(charSrc) && EndorphinObjColor::getCharacterFirstColorableGeom(charSrc) == nullptr)) return;
 
     auto fnCtorDef = *reinterpret_cast<FnMsvc8CtorDef const*>(kIatMsvc8StrCtorDef);
     auto fnDtor    = *reinterpret_cast<FnMsvc8Dtor const*>(kIatMsvc8StrDtor);
@@ -1153,6 +1156,20 @@ static void addScaleRowsToGeomUi(void* propMgr, const uint8_t* geomSchema, void*
     fnDtor(emptyStr, nullptr);
 }
 
+static bool isMultiSelectionActive() {
+    __try {
+        void* vmcs = *reinterpret_cast<void* const*>(EndorphinObjColor::kPtrVmcsSingleton);
+        if (!vmcs) return false;
+        const uint8_t* vec = reinterpret_cast<EndorphinObjColor::FnThisRetConstU8Ptr>(EndorphinObjColor::kAddrGetSelList)(vmcs, nullptr);
+        if (!vec) return false;
+        void* const* sBegin = *reinterpret_cast<void* const* const*>(vec + 4);
+        void* const* sEnd   = *reinterpret_cast<void* const* const*>(vec + 8);
+        return (sBegin && sEnd > sBegin && (sEnd - sBegin) >= 2);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 // ---- Hook 1: PropertyManager::populateChildren (0x00676EC0) ----
 static void __fastcall hook_PopulateChildren(void* propMgr, void* /*edx*/,
                                              void* schemaNode,
@@ -1172,18 +1189,26 @@ static void __fastcall hook_PopulateChildren(void* propMgr, void* /*edx*/,
     const bool isGraphic  = (sNode && nodePropId == kPropIdGraphic);
     const bool isGeometry = (sNode && nodePropId == kPropIdGeometry);
     bool isCharacter = false;
+    bool isMultiTransform = false;
     if (sNode && !isGraphic && !isGeometry && iterType && objPtr) {
         PropIter probeIter = { iterType, objPtr };
         void* probeSrc = reinterpret_cast<FnIterGetSource>(kAddrIterGetSource)(&probeIter, nullptr);
-        if (probeSrc && isCharacterDataSource(probeSrc)) {
+        if (probeSrc) {
             auto fnCStr = *reinterpret_cast<FnMsvc8CStr const*>(kIatMsvc8StrCStr);
             const char* sn = fnCStr ? fnCStr(sNode + 0x10, nullptr) : nullptr;
-            if (sn && _stricmp(sn, "Character") == 0) {
+            if (sn && _stricmp(sn, "Character") == 0 && isCharacterDataSource(probeSrc)) {
                 isCharacter = true;
+            } else if (sn && isMultiSelectionActive() &&
+                       (_stricmp(sn, "Position And Orientation") == 0 ||
+                        _stricmp(sn, "Transform") == 0 ||
+                        _stricmp(sn, "TransformMatrix") == 0 ||
+                        _stricmp(sn, "Object") == 0) &&
+                       EndorphinObjColor::getCharacterFirstColorableGeom(probeSrc) != nullptr) {
+                isMultiTransform = true;
             }
         }
     }
-    if ((isGraphic || isGeometry || isCharacter) && propMgr) {
+    if ((isGraphic || isGeometry || isCharacter || isMultiTransform) && propMgr) {
         if (isGraphic) InterlockedIncrement(&g_stats.graphicVisits);
         listHead = *reinterpret_cast<uint8_t* const*>(reinterpret_cast<const uint8_t*>(propMgr) + 0x18);
         if (listHead) {
@@ -1193,13 +1218,15 @@ static void __fastcall hook_PopulateChildren(void* propMgr, void* /*edx*/,
 
     g_origPopulateChildren(propMgr, nullptr, schemaNode, iterType, objPtr, parentUiItem, parentIterPtr);
 
-    if (isCharacter && propMgr && listHead && prevTail) {
+    if ((isCharacter || isMultiTransform) && propMgr && listHead && prevTail) {
         uint8_t* firstNewNode = *reinterpret_cast<uint8_t* const*>(prevTail);
-        void* charPropItem = (firstNewNode && firstNewNode != listHead) ? (firstNewNode + 8) : parentUiItem;
+        void* targetUiItem = isMultiTransform
+            ? (parentUiItem ? parentUiItem : ((firstNewNode && firstNewNode != listHead) ? (firstNewNode + 8) : nullptr))
+            : ((firstNewNode && firstNewNode != listHead) ? (firstNewNode + 8) : parentUiItem);
         PropIter charIter = { iterType, objPtr };
         PropIter fallbackPar = { iterType, objPtr };
         PropIter* parIt = parentIterPtr ? reinterpret_cast<PropIter*>(parentIterPtr) : &fallbackPar;
-        addCharColourAndOpacityRows(propMgr, charPropItem, &charIter, parIt);
+        addCharColourAndOpacityRows(propMgr, targetUiItem, &charIter, parIt);
     }
 
     if (isGeometry && propMgr && listHead && prevTail) {
@@ -1297,6 +1324,88 @@ static void __fastcall hook_GeomSetParam1(void* geom, void* /*edx*/, float val) 
     notifyGraphicViewportPrimIfMesh(geom);
 }
 
+static bool sehIsDescendantOf(void* ancestor, void* candidate, int depth) {
+    if (!ancestor || !candidate || depth > 16) return false;
+    __try {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(ancestor);
+        void* const* cBeg = *reinterpret_cast<void* const* const*>(p + 0x80);
+        void* const* cEnd = *reinterpret_cast<void* const* const*>(p + 0x84);
+        if (!cBeg || !cEnd || cEnd <= cBeg) return false;
+        size_t n = static_cast<size_t>(cEnd - cBeg);
+        if (n > 4096) n = 4096;
+        for (size_t i = 0; i < n; ++i) {
+            if (!cBeg[i]) continue;
+            if (cBeg[i] == candidate) return true;
+            if (sehIsDescendantOf(cBeg[i], candidate, depth + 1)) return true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return false;
+}
+
+static bool sehFilterRedundantChildSelection(void* itemsVec, void** outItems, size_t maxOut, size_t& outCount) {
+    outCount = 0;
+    if (!itemsVec || !outItems || maxOut == 0) return false;
+    __try {
+        const uint8_t* v = reinterpret_cast<const uint8_t*>(itemsVec);
+        void* const* beg = *reinterpret_cast<void* const* const*>(v + 4);
+        void* const* end = *reinterpret_cast<void* const* const*>(v + 8);
+        if (!beg || !end || end <= beg) return false;
+        size_t cnt = static_cast<size_t>(end - beg);
+        if (cnt < 2 || cnt > maxOut) return false;
+
+        auto dynCast = reinterpret_cast<EndorphinObjColor::FnRtDynCast>(EndorphinObjColor::kAddrRtDynamicCast);
+        void* objs[1024];
+        size_t n = (cnt > 1024) ? 1024 : cnt;
+        for (size_t i = 0; i < n; ++i) {
+            objs[i] = beg[i] ? dynCast(beg[i], 0,
+                                       reinterpret_cast<void*>(EndorphinObjColor::kRttiPropertySource),
+                                       reinterpret_cast<void*>(EndorphinObjColor::kRttiObjectNode), 0)
+                             : nullptr;
+        }
+
+        bool droppedAny = false;
+        for (size_t i = 0; i < n; ++i) {
+            bool hasSelectedAncestor = false;
+            if (objs[i]) {
+                for (size_t j = 0; j < n; ++j) {
+                    if (i != j && objs[j] && sehIsDescendantOf(objs[j], objs[i], 0)) {
+                        hasSelectedAncestor = true;
+                        break;
+                    }
+                }
+            }
+            if (hasSelectedAncestor) {
+                droppedAny = true;
+            } else {
+                outItems[outCount++] = beg[i];
+            }
+        }
+        return droppedAny && outCount > 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Fix vanilla Endorphin bug: box-dragging over MassObjects selects both each MassObject AND its child
+// CollisionObject, causing MultiSelectProxy to drop Mass Object properties and causing the Move Gizmo
+// to double-apply translation (launching objects into the sky). Strip redundant children when their
+// parent is already in the same selection!
+static void __fastcall hook_SelMgrSetSelection(void* selMgr, void* /*edx*/,
+                                               void* itemsVec, void* a2, void* a3, void* a4, void* a5) {
+    if (itemsVec) {
+        void* filtered[1024];
+        size_t filteredCnt = 0;
+        if (sehFilterRedundantChildSelection(itemsVec, filtered, 1024, filteredCnt)) {
+            struct RawVec { uint32_t proxy; void** first; void** last; void** end; };
+            RawVec tmpVec = { 0, filtered, filtered + filteredCnt, filtered + filteredCnt };
+            g_origSelMgrSetSel(selMgr, nullptr, &tmpVec, a2, a3, a4, a5);
+            return;
+        }
+    }
+    g_origSelMgrSetSel(selMgr, nullptr, itemsVec, a2, a3, a4, a5);
+}
+
 static void __fastcall hook_GeomSetParam2(void* geom, void* /*edx*/, float val) {
     g_origSetParam2(geom, nullptr, sanitizeScaleForMesh(geom, val));
     notifyGraphicViewportPrimIfMesh(geom);
@@ -1339,6 +1448,15 @@ static void install(MatchFn matchBytes, DetourFn writeJumpDetour) {
         g_origSetParam1 = reinterpret_cast<FnGeomSetParam>(tr1);
         g_origSetParam2 = reinterpret_cast<FnGeomSetParam>(tr2);
         g_stats.setParamHooksActive = (ok0 && ok1 && ok2);
+    }
+
+    // 0x004B07E0: MOV EAX, [ESP+8] (8B 44 24 08); TEST EAX, EAX (85 C0)
+    static const uint8_t kSigSetSel[6] = { 0x8B, 0x44, 0x24, 0x08, 0x85, 0xC0 };
+    if (matchBytes(kAddrSelMgrSetSelection, kSigSetSel, sizeof(kSigSetSel))) {
+        void* trSel = nullptr;
+        if (writeJumpDetour(kAddrSelMgrSetSelection, reinterpret_cast<void*>(&hook_SelMgrSetSelection), 6, &trSel)) {
+            g_origSelMgrSetSel = reinterpret_cast<FnSelMgrSetSel>(trSel);
+        }
     }
 
     // Vtable hook on MeshType::vftable[0x48] (0x009608A4) to serve uniform Scale (0x317)

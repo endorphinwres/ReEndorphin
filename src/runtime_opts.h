@@ -26,6 +26,7 @@
 #include "default_folders_hook.h"
 #include "save_character_hook.h"
 #include "batch_render_queue.h"
+#include "shatter_tool.h"
 #include "camera_keyframes.h"
 
 namespace EndorphinOpts {

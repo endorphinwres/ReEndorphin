@@ -347,6 +347,8 @@ struct FastMeshStats {
     volatile LONG fastFaceSaves = 0;
     volatile LONG extObjSaves = 0;
     volatile LONG extObjLoads = 0;
+    volatile LONG packedFaceSaves = 0;
+    volatile LONG packedFaceLoads = 0;
 };
 
 static FastMeshStats g_stats;
@@ -681,6 +683,8 @@ static constexpr uintptr_t kAddrXmlAttrSetCStr    = 0x00427550; // __thiscall vo
 static constexpr uintptr_t kPtrFaceAttrNames      = 0x00B43C44; // const char*[3]
 static constexpr uintptr_t kIatMsvc8StrDtor       = 0x00924FF4; // msvcp80!std::string::~string()
 static constexpr size_t    kHugeMeshExtRefFaces   = 120000u;    // Above 120k faces, embed external .obj ref to avoid 2 GB XML DOM OOM
+static constexpr size_t    kPackedFacesThreshold  = 2000u;      // Pack embedded faces into 1 compact Base64 attribute instead of N XML <Face> DOM nodes
+static constexpr uint32_t  kPackedFacesMagic      = 0x52454631u; // 'REF1'
 
 typedef void* (__fastcall *FnGeomSaveToXml)(void* geom, void* edx, void* parentXml);
 typedef void  (__fastcall *FnGeomLoadFromXml)(void* geom, void* edx, void* xmlNode);
@@ -826,6 +830,292 @@ static std::string readXmlAttrString(void* xmlNode, const char* targetAttrName) 
     return {};
 }
 
+// Heap-allocated attribute reader for large attributes (e.g. reendoPackedFaces).
+// Caller must free() the returned pointer.
+static char* sehReadXmlAttrHeap(void* xmlNode, const char* targetAttrName, size_t* outLen) {
+    if (outLen) *outLen = 0;
+    if (!xmlNode || !targetAttrName) return nullptr;
+    __try {
+        auto fnCStr = *reinterpret_cast<FnMsvc8CStr const*>(kIatMsvc8StrCStr);
+        auto fnDtor = *reinterpret_cast<FnMsvc8StrDtor const*>(kIatMsvc8StrDtor);
+        if (!fnCStr || !fnDtor) return nullptr;
+
+        void* const* beg = *reinterpret_cast<void* const* const*>(reinterpret_cast<const uint8_t*>(xmlNode) + 0x40);
+        void* const* end = *reinterpret_cast<void* const* const*>(reinterpret_cast<const uint8_t*>(xmlNode) + 0x44);
+        if (!beg || end <= beg) return nullptr;
+
+        for (void* const* it = beg; it < end; ++it) {
+            void* attrObj = *it;
+            if (!attrObj) continue;
+            const char* name = fnCStr(reinterpret_cast<const uint8_t*>(attrObj) + 0x04, nullptr);
+            if (name && strcmp(name, targetAttrName) == 0) {
+                char* copy = nullptr;
+                void** vtbl = *reinterpret_cast<void***>(attrObj);
+                if (vtbl && vtbl[2]) {
+                    alignas(8) uint8_t valStr[32] = {};
+                    reinterpret_cast<FnXmlAttrGetVal>(vtbl[2])(attrObj, nullptr, valStr);
+                    const char* val = fnCStr(valStr, nullptr);
+                    if (val && val[0]) {
+                        size_t len = strlen(val);
+                        copy = static_cast<char*>(malloc(len + 1));
+                        if (copy) {
+                            memcpy(copy, val, len + 1);
+                            if (outLen) *outLen = len;
+                        }
+                    }
+                    fnDtor(valStr, nullptr);
+                }
+                return copy;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return nullptr;
+}
+
+static inline void writeVarU32(std::vector<uint8_t>& out, uint32_t v) {
+    while (v >= 0x80u) {
+        out.push_back(static_cast<uint8_t>((v & 0x7Fu) | 0x80u));
+        v >>= 7;
+    }
+    out.push_back(static_cast<uint8_t>(v));
+}
+
+static inline bool readVarU32(const uint8_t*& p, const uint8_t* end, uint32_t& out) {
+    uint32_t result = 0;
+    uint32_t shift = 0;
+    while (p < end && shift < 35u) {
+        uint8_t b = *p++;
+        result |= static_cast<uint32_t>(b & 0x7Fu) << shift;
+        if ((b & 0x80u) == 0) {
+            out = result;
+            return true;
+        }
+        shift += 7u;
+    }
+    return false;
+}
+
+static inline void writeDeltaI32(std::vector<uint8_t>& out, int32_t val, int32_t& prev) {
+    uint32_t diff = static_cast<uint32_t>(val) - static_cast<uint32_t>(prev);
+    prev = val;
+    uint32_t zz = (diff << 1) ^ static_cast<uint32_t>(static_cast<int32_t>(diff) >> 31);
+    writeVarU32(out, zz);
+}
+
+static inline bool readDeltaI32(const uint8_t*& p, const uint8_t* end, int32_t& prev, int32_t& out) {
+    uint32_t zz = 0;
+    if (!readVarU32(p, end, zz)) return false;
+    uint32_t diff = (zz >> 1) ^ (~(zz & 1u) + 1u);
+    prev = static_cast<int32_t>(static_cast<uint32_t>(prev) + diff);
+    out = prev;
+    return true;
+}
+
+static std::string encodeBase64(const uint8_t* data, size_t len) {
+    static constexpr char kB64[65] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.resize(((len + 2u) / 3u) * 4u);
+    char* dst = &out[0];
+    size_t i = 0;
+    while (i + 3u <= len) {
+        uint32_t v = (static_cast<uint32_t>(data[i]) << 16) |
+                     (static_cast<uint32_t>(data[i + 1]) << 8) |
+                     static_cast<uint32_t>(data[i + 2]);
+        dst[0] = kB64[(v >> 18) & 0x3Fu];
+        dst[1] = kB64[(v >> 12) & 0x3Fu];
+        dst[2] = kB64[(v >>  6) & 0x3Fu];
+        dst[3] = kB64[ v        & 0x3Fu];
+        dst += 4;
+        i += 3;
+    }
+    if (i < len) {
+        uint32_t v = static_cast<uint32_t>(data[i]) << 16;
+        if (i + 1 < len) v |= static_cast<uint32_t>(data[i + 1]) << 8;
+        dst[0] = kB64[(v >> 18) & 0x3Fu];
+        dst[1] = kB64[(v >> 12) & 0x3Fu];
+        dst[2] = (i + 1 < len) ? kB64[(v >> 6) & 0x3Fu] : '=';
+        dst[3] = '=';
+    }
+    return out;
+}
+
+static bool decodeBase64(const char* src, size_t len, std::vector<uint8_t>& out) {
+    if (!src || len == 0 || (len & 3u) != 0) return false;
+    static int8_t lut[256];
+    static bool lutInit = false;
+    if (!lutInit) {
+        memset(lut, -1, sizeof(lut));
+        for (int i = 0; i < 26; ++i) lut['A' + i] = static_cast<int8_t>(i);
+        for (int i = 0; i < 26; ++i) lut['a' + i] = static_cast<int8_t>(26 + i);
+        for (int i = 0; i < 10; ++i) lut['0' + i] = static_cast<int8_t>(52 + i);
+        lut['+'] = 62;
+        lut['/'] = 63;
+        lutInit = true;
+    }
+    size_t pad = 0;
+    if (src[len - 1] == '=') ++pad;
+    if (len >= 2 && src[len - 2] == '=') ++pad;
+    out.clear();
+    out.resize((len / 4u) * 3u - pad);
+    uint8_t* dst = out.empty() ? nullptr : &out[0];
+    size_t di = 0;
+    for (size_t i = 0; i < len; i += 4u) {
+        int8_t a = lut[static_cast<uint8_t>(src[i])];
+        int8_t b = lut[static_cast<uint8_t>(src[i + 1])];
+        bool cPad = (src[i + 2] == '=');
+        bool dPad = (src[i + 3] == '=');
+        int8_t c = cPad ? 0 : lut[static_cast<uint8_t>(src[i + 2])];
+        int8_t d = dPad ? 0 : lut[static_cast<uint8_t>(src[i + 3])];
+        if (a < 0 || b < 0 || c < 0 || d < 0) return false;
+        uint32_t v = (static_cast<uint32_t>(a) << 18) | (static_cast<uint32_t>(b) << 12) |
+                     (static_cast<uint32_t>(c) << 6) | static_cast<uint32_t>(d);
+        if (di < out.size()) dst[di++] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        if (!cPad && di < out.size()) dst[di++] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        if (!dPad && di < out.size()) dst[di++] = static_cast<uint8_t>(v & 0xFFu);
+    }
+    return di == out.size();
+}
+
+static bool packFacesToBase64(const Msvc8FaceRaw* faces, size_t faceCount, std::string& outB64) {
+    if (!faces || faceCount == 0) return false;
+    try {
+        std::vector<uint8_t> bin;
+        bin.reserve(8u + faceCount * 8u);
+        uint32_t magic = kPackedFacesMagic;
+        uint32_t cnt32 = static_cast<uint32_t>(faceCount);
+        const uint8_t* mp = reinterpret_cast<const uint8_t*>(&magic);
+        const uint8_t* cp = reinterpret_cast<const uint8_t*>(&cnt32);
+        bin.insert(bin.end(), mp, mp + 4);
+        bin.insert(bin.end(), cp, cp + 4);
+
+        int32_t prevV = 0, prevVt = 0, prevVn = 0;
+        for (size_t i = 0; i < faceCount; ++i) {
+            const Msvc8FaceRaw& f = faces[i];
+            const int32_t* vBeg  = reinterpret_cast<const int32_t*>(f.vIdx.first);
+            const int32_t* vEnd  = reinterpret_cast<const int32_t*>(f.vIdx.last);
+            const int32_t* vtBeg = reinterpret_cast<const int32_t*>(f.vtIdx.first);
+            const int32_t* vtEnd = reinterpret_cast<const int32_t*>(f.vtIdx.last);
+            const int32_t* vnBeg = reinterpret_cast<const int32_t*>(f.vnIdx.first);
+            const int32_t* vnEnd = reinterpret_cast<const int32_t*>(f.vnIdx.last);
+
+            uint32_t vCnt  = (vBeg  && vEnd  > vBeg)  ? static_cast<uint32_t>(vEnd  - vBeg)  : 0u;
+            uint32_t vtCnt = (vtBeg && vtEnd > vtBeg) ? static_cast<uint32_t>(vtEnd - vtBeg) : 0u;
+            uint32_t vnCnt = (vnBeg && vnEnd > vnBeg) ? static_cast<uint32_t>(vnEnd - vnBeg) : 0u;
+
+            bool vnSameAsV = (vnCnt > 0 && vnCnt == vCnt && memcmp(vBeg, vnBeg, vCnt * sizeof(int32_t)) == 0);
+            bool extCounts = (vtCnt > 0 && vtCnt != vCnt) || (vnCnt > 0 && vnCnt != vCnt);
+            uint8_t flags = static_cast<uint8_t>(vCnt <= 14u ? vCnt : 15u);
+            if (vtCnt > 0) flags |= 0x10u;
+            if (vnCnt > 0) flags |= 0x20u;
+            if (vnSameAsV) flags |= 0x40u;
+            if (extCounts) flags |= 0x80u;
+            bin.push_back(flags);
+
+            if (vCnt >= 15u) writeVarU32(bin, vCnt);
+            if (extCounts) {
+                if (vtCnt > 0) writeVarU32(bin, vtCnt);
+                if (vnCnt > 0) writeVarU32(bin, vnCnt);
+            }
+            for (uint32_t j = 0; j < vCnt; ++j) writeDeltaI32(bin, vBeg[j], prevV);
+            for (uint32_t j = 0; j < vtCnt; ++j) writeDeltaI32(bin, vtBeg[j], prevVt);
+            if (vnCnt > 0 && !vnSameAsV) {
+                for (uint32_t j = 0; j < vnCnt; ++j) writeDeltaI32(bin, vnBeg[j], prevVn);
+            }
+        }
+        outB64 = encodeBase64(bin.data(), bin.size());
+        return !outB64.empty();
+    } catch (...) {
+        return false;
+    }
+}
+
+static bool unpackFacesFromBase64(void* meshType, const char* b64, size_t b64Len) {
+    if (!meshType || !b64 || b64Len == 0) return false;
+    try {
+        std::vector<uint8_t> bin;
+        if (!decodeBase64(b64, b64Len, bin) || bin.size() < 8u) return false;
+
+        uint32_t magic = 0, faceCount = 0;
+        memcpy(&magic, bin.data(), 4);
+        memcpy(&faceCount, bin.data() + 4, 4);
+        if (magic != kPackedFacesMagic || faceCount == 0 || faceCount > 20000000u) return false;
+
+        auto exeNew = reinterpret_cast<FnExeNew>(kAddrExeNew);
+        auto exeDel = reinterpret_cast<FnExeDelete>(kAddrExeDelete);
+        uint8_t* mt = reinterpret_cast<uint8_t*>(meshType);
+        auto* fVec = reinterpret_cast<Msvc8VecRaw*>(mt + 0x34);
+
+        const size_t fBytes = static_cast<size_t>(faceCount) * sizeof(Msvc8FaceRaw);
+        auto* fMem = reinterpret_cast<Msvc8FaceRaw*>(exeNew(fBytes));
+        if (!fMem) return false;
+        memset(fMem, 0, fBytes);
+
+        const uint8_t* p = bin.data() + 8;
+        const uint8_t* end = bin.data() + bin.size();
+        int32_t prevV = 0, prevVt = 0, prevVn = 0;
+        std::vector<int32_t> tmpV, tmpVt, tmpVn;
+
+        for (uint32_t i = 0; i < faceCount; ++i) {
+            if (p >= end) { goto fail; }
+            uint8_t flags = *p++;
+            uint32_t vCnt = flags & 0x0Fu;
+            if (vCnt == 15u && !readVarU32(p, end, vCnt)) { goto fail; }
+            bool hasVt     = (flags & 0x10u) != 0;
+            bool hasVn     = (flags & 0x20u) != 0;
+            bool vnSameAsV = (flags & 0x40u) != 0;
+            bool extCounts = (flags & 0x80u) != 0;
+
+            uint32_t vtCnt = hasVt ? vCnt : 0u;
+            uint32_t vnCnt = hasVn ? vCnt : 0u;
+            if (extCounts) {
+                if (hasVt && !readVarU32(p, end, vtCnt)) { goto fail; }
+                if (hasVn && !readVarU32(p, end, vnCnt)) { goto fail; }
+            }
+            if (vCnt > 65536u || vtCnt > 65536u || vnCnt > 65536u) { goto fail; }
+
+            tmpV.resize(vCnt);
+            for (uint32_t j = 0; j < vCnt; ++j) {
+                if (!readDeltaI32(p, end, prevV, tmpV[j])) { goto fail; }
+            }
+            tmpVt.resize(vtCnt);
+            for (uint32_t j = 0; j < vtCnt; ++j) {
+                if (!readDeltaI32(p, end, prevVt, tmpVt[j])) { goto fail; }
+            }
+            if (hasVn && !vnSameAsV) {
+                tmpVn.resize(vnCnt);
+                for (uint32_t j = 0; j < vnCnt; ++j) {
+                    if (!readDeltaI32(p, end, prevVn, tmpVn[j])) { goto fail; }
+                }
+            }
+
+            Msvc8FaceRaw& dst = fMem[i];
+            if ((vCnt  > 0 && !allocAndFillIntVec(dst.vIdx,  tmpV.data(),  vCnt,  exeNew)) ||
+                (vtCnt > 0 && !allocAndFillIntVec(dst.vtIdx, tmpVt.data(), vtCnt, exeNew)) ||
+                (hasVn && !allocAndFillIntVec(dst.vnIdx, vnSameAsV ? tmpV.data() : tmpVn.data(), vnCnt, exeNew))) {
+                goto fail;
+            }
+        }
+
+        fVec->myaux = 0;
+        fVec->first = fMem;
+        fVec->last  = fMem + faceCount;
+        fVec->end   = fMem + faceCount;
+        return true;
+
+    fail:
+        for (uint32_t k = 0; k < faceCount; ++k) {
+            freeMsvc8VecRaw(fMem[k].vIdx, exeDel);
+            freeMsvc8VecRaw(fMem[k].vtIdx, exeDel);
+            freeMsvc8VecRaw(fMem[k].vnIdx, exeDel);
+        }
+        exeDel(fMem);
+        return false;
+    } catch (...) {
+        return false;
+    }
+}
+
 static void* __fastcall hook_GeomSaveToXml(void* geom, void* /*edx*/, void* parentXml) {
     if (geom && *reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(geom) + 0x08) == 0x0F) {
         void* meshType = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(geom) + 0x0C);
@@ -857,6 +1147,28 @@ static void* __fastcall hook_GeomSaveToXml(void* geom, void* /*edx*/, void* pare
                     return geomXml;
                 }
             }
+            if (faceCount >= kPackedFacesThreshold) {
+                std::string packedB64;
+                if (packFacesToBase64(reinterpret_cast<const Msvc8FaceRaw*>(fBeg), faceCount, packedB64)) {
+                    // Keep Vertices/Normals/TexCoords native (3 XML nodes), hide only the N-million <Face> DOM nodes!
+                    void* savedFBeg = *reinterpret_cast<void**>(mt + 0x38);
+                    void* savedFEnd = *reinterpret_cast<void**>(mt + 0x3C);
+                    *reinterpret_cast<void**>(mt + 0x38) = nullptr;
+                    *reinterpret_cast<void**>(mt + 0x3C) = nullptr;
+
+                    void* geomXml = g_origGeomSaveToXml(geom, nullptr, parentXml);
+
+                    *reinterpret_cast<void**>(mt + 0x38) = savedFBeg;
+                    *reinterpret_cast<void**>(mt + 0x3C) = savedFEnd;
+
+                    if (geomXml) {
+                        void* attr = reinterpret_cast<FnXmlGetOrCreateAt>(kAddrXmlGetOrCreateAt)(geomXml, nullptr, "reendoPackedFaces");
+                        reinterpret_cast<FnXmlAttrSetCStr>(kAddrXmlAttrSetCStr)(&attr, nullptr, packedB64.c_str());
+                        InterlockedIncrement(&g_stats.packedFaceSaves);
+                    }
+                    return geomXml;
+                }
+            }
         }
     }
     return g_origGeomSaveToXml(geom, nullptr, parentXml);
@@ -873,6 +1185,18 @@ static void __fastcall hook_GeomLoadFromXml(void* geom, void* /*edx*/, void* xml
     const uint8_t* fBeg = *reinterpret_cast<const uint8_t* const*>(mt + 0x38);
     const uint8_t* fEnd = *reinterpret_cast<const uint8_t* const*>(mt + 0x3C);
     if (fBeg && fEnd > fBeg) return; // Already loaded embedded faces
+
+    size_t packedLen = 0;
+    char* packedB64 = sehReadXmlAttrHeap(xmlNode, "reendoPackedFaces", &packedLen);
+    if (packedB64) {
+        bool ok = unpackFacesFromBase64(meshType, packedB64, packedLen);
+        free(packedB64);
+        if (ok) {
+            *reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(geom) + 0x04) = 1; // dirty
+            InterlockedIncrement(&g_stats.packedFaceLoads);
+            return;
+        }
+    }
 
     std::string objPath = readXmlAttrString(xmlNode, "reendoObjPath");
     if (!objPath.empty() && GetFileAttributesA(objPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -940,7 +1264,7 @@ static void install(MatchFn matchBytes, DetourFn writeJumpDetour) {
 static inline void formatDiagSummary(char* buf, size_t cap) {
     snprintf(buf, cap,
              "fastMeshActive=%d objHooks=%d drawHook=%d saveHooks=%d objFast=%ld objFallback=%ld objMs=%ld "
-             "directBakes=%ld directTris=%ld bakeMs=%ld fastVecSaves=%ld fastFaceSaves=%ld extObjSaves=%ld extObjLoads=%ld",
+             "directBakes=%ld directTris=%ld bakeMs=%ld fastVecSaves=%ld fastFaceSaves=%ld extObjSaves=%ld extObjLoads=%ld packedSaves=%ld packedLoads=%ld",
              g_stats.active ? 1 : 0,
              g_stats.objHooksActive ? 1 : 0,
              g_stats.drawHookActive ? 1 : 0,
@@ -954,7 +1278,9 @@ static inline void formatDiagSummary(char* buf, size_t cap) {
              g_stats.fastVecSaves,
              g_stats.fastFaceSaves,
              g_stats.extObjSaves,
-             g_stats.extObjLoads);
+             g_stats.extObjLoads,
+             g_stats.packedFaceSaves,
+             g_stats.packedFaceLoads);
 }
 #endif // !REENDO_FAST_OBJ_CORE_ONLY
 

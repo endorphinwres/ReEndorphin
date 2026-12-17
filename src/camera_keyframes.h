@@ -2371,6 +2371,8 @@ static void loadSsaoConfig() {
     // Default ON (1) so subtle ambient occlusion & soft shadows are immediately visible; user can toggle anytime
     UINT val = GetPrivateProfileIntA("SSAO", "Enabled", 1, ini.c_str());
     VkBackend::setSsaoEnabled(val != 0);
+    int aoStr = static_cast<int>(GetPrivateProfileIntA("SSAO", "AoStrength", 85, ini.c_str()));
+    VkBackend::setSsaoStrength(static_cast<float>(aoStr) / 100.0f);
     UINT shVal = GetPrivateProfileIntA("SSAO", "SoftShadows", 1, ini.c_str());
     VkBackend::setSoftShadowsEnabled(shVal != 0);
 
@@ -2384,6 +2386,13 @@ static void loadSsaoConfig() {
 static void saveSsaoConfig(bool enabled) {
     std::string ini = getSsaoIniPath();
     WritePrivateProfileStringA("SSAO", "Enabled", enabled ? "1" : "0", ini.c_str());
+}
+
+static void saveAoStrengthConfig(float strength) {
+    std::string ini = getSsaoIniPath();
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%d", static_cast<int>(strength * 100.0f + 0.5f));
+    WritePrivateProfileStringA("SSAO", "AoStrength", buf, ini.c_str());
 }
 
 static void saveSoftShadowsConfig(bool enabled) {
@@ -2418,34 +2427,39 @@ static void actionToggleSoftShadows() {
     forceViewportRepaint();
 }
 
-// ---- Compact Dark-Themed Shadow Settings Panel (Direction, Angle/Length, Strength) ----
+// ---- Compact Dark-Themed Shadow & AO Settings Panel ----
 static HWND g_shadowPanelHwnd = nullptr;
 static bool g_shadowClassReg  = false;
 static constexpr int kShCtlSldAz   = 301;
 static constexpr int kShCtlSldTilt = 302;
 static constexpr int kShCtlSldStr  = 303;
 static constexpr int kShCtlSldHgt  = 308;
+static constexpr int kShCtlSldAo   = 310;
 static constexpr int kShCtlLblAz   = 304;
 static constexpr int kShCtlLblTilt = 305;
 static constexpr int kShCtlLblStr  = 306;
 static constexpr int kShCtlLblHgt  = 309;
+static constexpr int kShCtlLblAo   = 311;
 static constexpr int kShCtlBtnRst  = 307;
 static constexpr int kShWinW       = 300;
-static constexpr int kShWinH       = 208;
+static constexpr int kShWinH       = 240;
 
 static void syncShadowPanelLabels(HWND hwnd) {
     if (!hwnd) return;
     float az = 45.0f, tlt = 4.0f, str = 0.32f, hgt = 10.0f;
     VkBackend::getShadowConfig(az, tlt, str, hgt);
-    char b1[48], b2[48], b3[48], b4[48];
+    float aoStr = VkBackend::getSsaoStrength();
+    char b1[48], b2[48], b3[48], b4[48], b5[48];
     snprintf(b1, sizeof(b1), "Direction: %d deg", static_cast<int>(az + 0.5f));
     snprintf(b2, sizeof(b2), "Angle/Len: %d deg", static_cast<int>(tlt + 0.5f));
-    snprintf(b3, sizeof(b3), "Strength:  %d%%",   static_cast<int>(str * 100.0f + 0.5f));
+    snprintf(b3, sizeof(b3), "Shadow Str: %d%%",  static_cast<int>(str * 100.0f + 0.5f));
     snprintf(b4, sizeof(b4), "Height:    %d m",   static_cast<int>(hgt + 0.5f));
+    snprintf(b5, sizeof(b5), "AO Strength: %d%%", static_cast<int>(aoStr * 100.0f + 0.5f));
     SetDlgItemTextA(hwnd, kShCtlLblAz,   b1);
     SetDlgItemTextA(hwnd, kShCtlLblTilt, b2);
     SetDlgItemTextA(hwnd, kShCtlLblStr,  b3);
     SetDlgItemTextA(hwnd, kShCtlLblHgt,  b4);
+    SetDlgItemTextA(hwnd, kShCtlLblAo,   b5);
 }
 
 static LRESULT CALLBACK shadowPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -2476,7 +2490,12 @@ static LRESULT CALLBACK shadowPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
             HWND s4 = mk("msctls_trackbar32", "", TBS_HORZ | TBS_NOTICKS, 122, 128, 168, 22, kShCtlSldHgt);
             if (s4) { SendMessageA(s4, TBM_SETRANGE, TRUE, MAKELPARAM(3, 22)); SendMessageA(s4, TBM_SETPOS, TRUE, static_cast<LPARAM>(hgt + 0.5f)); }
 
-            mk("BUTTON", "Reset Overhead", BS_OWNERDRAW, 10, 166, 280, 26, kShCtlBtnRst);
+            float aoStr = VkBackend::getSsaoStrength();
+            mk("STATIC", "AO Strength: 85%",  SS_CENTERIMAGE, 10, 160, 110, 22, kShCtlLblAo);
+            HWND s5 = mk("msctls_trackbar32", "", TBS_HORZ | TBS_NOTICKS, 122, 160, 168, 22, kShCtlSldAo);
+            if (s5) { SendMessageA(s5, TBM_SETRANGE, TRUE, MAKELPARAM(0, 200)); SendMessageA(s5, TBM_SETPOS, TRUE, static_cast<LPARAM>(aoStr * 100.0f + 0.5f)); }
+
+            mk("BUTTON", "Reset Defaults", BS_OWNERDRAW, 10, 198, 280, 26, kShCtlBtnRst);
             syncShadowPanelLabels(hwnd);
             return 0;
         }
@@ -2489,7 +2508,7 @@ static LRESULT CALLBACK shadowPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
             RECT rc;
             GetClientRect(hwnd, &rc);
             FillRect(hdc, &rc, g_brRowBg);
-            drawEndorphinFrameAndTitle(hdc, rc.right, rc.bottom, "Shadow Settings");
+            drawEndorphinFrameAndTitle(hdc, rc.right, rc.bottom, "Shadow & AO Settings");
             EndPaint(hwnd, &ps);
             return 0;
         }
@@ -2537,16 +2556,29 @@ static LRESULT CALLBACK shadowPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
             break;
         }
         case WM_HSCROLL: {
-            int az  = static_cast<int>(SendMessageA(GetDlgItem(hwnd, kShCtlSldAz),   TBM_GETPOS, 0, 0));
-            int tlt = static_cast<int>(SendMessageA(GetDlgItem(hwnd, kShCtlSldTilt), TBM_GETPOS, 0, 0));
-            int str = static_cast<int>(SendMessageA(GetDlgItem(hwnd, kShCtlSldStr),  TBM_GETPOS, 0, 0));
-            int hgt = static_cast<int>(SendMessageA(GetDlgItem(hwnd, kShCtlSldHgt),  TBM_GETPOS, 0, 0));
-            if (!VkBackend::isSoftShadowsEnabled()) {
-                VkBackend::setSoftShadowsEnabled(true);
-                saveSoftShadowsConfig(true);
+            HWND srcCtl = reinterpret_cast<HWND>(lParam);
+            HWND hAoSld = GetDlgItem(hwnd, kShCtlSldAo);
+            if (srcCtl == hAoSld) {
+                int aoStr = static_cast<int>(SendMessageA(hAoSld, TBM_GETPOS, 0, 0));
+                if (aoStr > 0 && !VkBackend::isSsaoEnabled()) {
+                    VkBackend::setSsaoEnabled(true);
+                    saveSsaoConfig(true);
+                }
+                float aoF = static_cast<float>(aoStr) / 100.0f;
+                VkBackend::setSsaoStrength(aoF);
+                saveAoStrengthConfig(aoF);
+            } else {
+                int az  = static_cast<int>(SendMessageA(GetDlgItem(hwnd, kShCtlSldAz),   TBM_GETPOS, 0, 0));
+                int tlt = static_cast<int>(SendMessageA(GetDlgItem(hwnd, kShCtlSldTilt), TBM_GETPOS, 0, 0));
+                int str = static_cast<int>(SendMessageA(GetDlgItem(hwnd, kShCtlSldStr),  TBM_GETPOS, 0, 0));
+                int hgt = static_cast<int>(SendMessageA(GetDlgItem(hwnd, kShCtlSldHgt),  TBM_GETPOS, 0, 0));
+                if (!VkBackend::isSoftShadowsEnabled()) {
+                    VkBackend::setSoftShadowsEnabled(true);
+                    saveSoftShadowsConfig(true);
+                }
+                VkBackend::setShadowConfig(static_cast<float>(az), static_cast<float>(tlt), static_cast<float>(str) / 100.0f, static_cast<float>(hgt));
+                saveShadowParamsConfig(static_cast<float>(az), static_cast<float>(tlt), static_cast<float>(str) / 100.0f, static_cast<float>(hgt));
             }
-            VkBackend::setShadowConfig(static_cast<float>(az), static_cast<float>(tlt), static_cast<float>(str) / 100.0f, static_cast<float>(hgt));
-            saveShadowParamsConfig(static_cast<float>(az), static_cast<float>(tlt), static_cast<float>(str) / 100.0f, static_cast<float>(hgt));
             syncShadowPanelLabels(hwnd);
             forceViewportRepaint();
             return 0;
@@ -2555,10 +2587,13 @@ static LRESULT CALLBACK shadowPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
             if (LOWORD(wParam) == kShCtlBtnRst) {
                 VkBackend::setShadowConfig(45.0f, 4.0f, 0.32f, 10.0f);
                 saveShadowParamsConfig(45.0f, 4.0f, 0.32f, 10.0f);
+                VkBackend::setSsaoStrength(0.85f);
+                saveAoStrengthConfig(0.85f);
                 SendMessageA(GetDlgItem(hwnd, kShCtlSldAz),   TBM_SETPOS, TRUE, 45);
                 SendMessageA(GetDlgItem(hwnd, kShCtlSldTilt), TBM_SETPOS, TRUE, 4);
                 SendMessageA(GetDlgItem(hwnd, kShCtlSldStr),  TBM_SETPOS, TRUE, 32);
                 SendMessageA(GetDlgItem(hwnd, kShCtlSldHgt),  TBM_SETPOS, TRUE, 10);
+                SendMessageA(GetDlgItem(hwnd, kShCtlSldAo),   TBM_SETPOS, TRUE, 85);
                 syncShadowPanelLabels(hwnd);
                 forceViewportRepaint();
                 return 0;
@@ -2597,7 +2632,7 @@ static void showShadowSettingsPanel(HWND owner) {
         x = orc.left + 80;
         y = orc.top + 80;
     }
-    g_shadowPanelHwnd = CreateWindowExA(WS_EX_TOOLWINDOW, "ReEndoShadowSettingsWnd", "Shadow Settings",
+    g_shadowPanelHwnd = CreateWindowExA(WS_EX_TOOLWINDOW, "ReEndoShadowSettingsWnd", "Shadow & AO Settings",
                                         WS_POPUP | WS_CLIPCHILDREN, x, y, kShWinW, kShWinH,
                                         owner, nullptr, GetModuleHandleA(nullptr), nullptr);
     if (g_shadowPanelHwnd) {
@@ -2641,7 +2676,7 @@ static void injectCameraMenuItems(HWND hWnd, HMENU hMainMenu) {
                         kCmdToggleSsao, "&Ambient Occlusion");
             AppendMenuA(viewMenu, MF_STRING | (VkBackend::isSoftShadowsEnabled() ? MF_CHECKED : MF_UNCHECKED),
                         kCmdToggleShadows, "Soft &Shadows");
-            AppendMenuA(viewMenu, MF_STRING, kCmdShadowSettings, "Shadow Se&ttings...");
+            AppendMenuA(viewMenu, MF_STRING, kCmdShadowSettings, "Shadow && AO Se&ttings...");
         }
     }
 

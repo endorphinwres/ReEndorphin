@@ -246,6 +246,8 @@ public:
     // Toggleable Screen-Space Ambient Occlusion (SSAO) & Subtle Overhead Soft Shadows
     static void setSsaoEnabled(bool enabled);
     static bool isSsaoEnabled();
+    static void setSsaoStrength(float strength);
+    static float getSsaoStrength();
     static void setSoftShadowsEnabled(bool enabled);
     static bool isSoftShadowsEnabled();
     static void setShadowConfig(float azimuthDeg, float tiltDeg, float strength, float heightM = 10.0f);

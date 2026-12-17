@@ -12,6 +12,7 @@
 #include <cstdio>
 
 static volatile LONG g_vkSsaoEnabled = 0;
+static float g_vkSsaoStrength = 0.85f;
 static volatile LONG g_vkSoftShadowsEnabled = 0;
 static float g_vkShadowAzimuthDeg = 45.0f;
 static float g_vkShadowTiltDeg    = 4.0f;
@@ -24,6 +25,16 @@ void VkBackend::setSsaoEnabled(bool enabled) {
 
 bool VkBackend::isSsaoEnabled() {
     return InterlockedCompareExchange(&g_vkSsaoEnabled, 0, 0) != 0;
+}
+
+void VkBackend::setSsaoStrength(float strength) {
+    if (strength < 0.0f) strength = 0.0f;
+    if (strength > 2.0f) strength = 2.0f;
+    g_vkSsaoStrength = strength;
+}
+
+float VkBackend::getSsaoStrength() {
+    return g_vkSsaoStrength;
 }
 
 void VkBackend::setSoftShadowsEnabled(bool enabled) {
@@ -3600,7 +3611,7 @@ void VkBackend::recordSsaoPass(VkCommandBuffer cmd) {
         uboData.params[0] = 1.0f / (float)ext.width;
         uboData.params[1] = 1.0f / (float)ext.height;
         uboData.params[2] = 0.55f; // world-space AO radius (meters)
-        uboData.params[3] = isSsaoEnabled() ? 0.85f : 0.0f;
+        uboData.params[3] = isSsaoEnabled() ? g_vkSsaoStrength : 0.0f;
 
         uboData.shadowParams[0] = m_shadowLightDirView[0];
         uboData.shadowParams[1] = m_shadowLightDirView[1];

@@ -56,10 +56,10 @@ table {
 .info-box {
     border-left: 2px solid #2A7FFF;
     padding-left: 8px;
-    margin: 4px 0 8px 0;
+    margin: 4px 0 7px 0;
     color: #B4BCC2;
     font-size: 11px;
-    line-height: 1.65;
+    line-height: 1.62;
 }
 .info-box b {
     color: #E4EAF0;
@@ -84,7 +84,7 @@ a.feat-link:hover b, a.feat-link:active b {
     color: #7CC0FF;
     font-size: 11px;
     font-weight: bold;
-    margin-top: 6px;
+    margin-top: 7px;
 }
 a:link, a:visited {
     font-weight: bold;
@@ -162,7 +162,7 @@ a.back-btn:hover, a.back-btn:active {
 </style>
 <script type="text/javascript">
 function showPage(id) {
-    var pages = ['page-home', 'page-vulkan', 'page-mp4', 'page-models', 'page-camera', 'page-smooth'];
+    var pages = ['page-home', 'page-vulkan', 'page-shadows', 'page-mp4', 'page-models', 'page-char', 'page-camera', 'page-smooth'];
     for (var i = 0; i < pages.length; i++) {
         var el = document.getElementById(pages[i]);
         if (el) {
@@ -188,7 +188,7 @@ function showPage(id) {
                             Runtime Patches for <i>endorphin</i> 2.7.1
                         </div>
                         <div class="ver-row">
-                            <span class="ver-badge">ReEndorphin v<!--VER-->2.7.7<!--/VER--></span>
+                            <span class="ver-badge">ReEndorphin v<!--VER-->2.7.8<!--/VER--></span>
                         </div>
                     </td>
                 </tr>
@@ -207,8 +207,10 @@ function showPage(id) {
                             <div class="info-box">
                                 <b>What's Included:</b><br>
                                 <span class="arrow">&rsaquo;</span> <a href="#" class="feat-link" onclick="return showPage('page-vulkan');">Native <b>Vulkan</b> GPU viewport</a><br>
+                                <span class="arrow">&rsaquo;</span> <a href="#" class="feat-link" onclick="return showPage('page-shadows');"><b>Soft Shadows</b> &amp; <b>Ambient Occlusion</b></a><br>
                                 <span class="arrow">&rsaquo;</span> <a href="#" class="feat-link" onclick="return showPage('page-mp4');">Export Movies in <b>MP4</b> up to <b>4K</b></a><br>
-                                <span class="arrow">&rsaquo;</span> <a href="#" class="feat-link" onclick="return showPage('page-models');">Full <b>3D Model</b> import with <b>collision</b></a><br>
+                                <span class="arrow">&rsaquo;</span> <a href="#" class="feat-link" onclick="return showPage('page-models');"><b>3D Models</b>, <b>Collision</b> &amp; <b>Env Tools</b></a><br>
+                                <span class="arrow">&rsaquo;</span> <a href="#" class="feat-link" onclick="return showPage('page-char');"><b>Copy/Paste Characters</b> + <b>Timeline</b></a><br>
                                 <span class="arrow">&rsaquo;</span> <a href="#" class="feat-link" onclick="return showPage('page-camera');"><b>Camera keyframes</b>, <b>FOV</b> &amp; <b>free-look</b></a><br>
                                 <span class="arrow">&rsaquo;</span> <a href="#" class="feat-link" onclick="return showPage('page-smooth');">Its smooth as fuck now</a>
                             </div>
@@ -247,7 +249,35 @@ function showPage(id) {
                     <span class="kbd">Shift + F</span> &nbsp;<b>Free Cam</b> (WASD + Q/E + RMB look, Scroll = speed)<br>
                     <span class="kbd">Caps Lock + LMB</span> &nbsp;<b>Free-Look</b> &nbsp;|&nbsp; <span class="kbd">Caps Lock + Scroll</span> &nbsp;<b>FOV</b> (<span class="kbd">MMB</span> reset)<br>
                     <span class="kbd">Shift + K</span> &nbsp;<b>Set Keyframe</b> &nbsp;|&nbsp; <span class="kbd">Shift + P</span> &nbsp;<b>Toggle Camera Path</b><br>
-                    <b>Panel:</b> <b>Camera &rarr; Camera Keyframes...</b> (Smooth / Linear / Cut). Auto-saves as <code>.camkeys</code> with your scene.
+                    <b>Camera Menu:</b> <b>Camera Keyframes...</b> (Smooth / Linear / Cut), <b>Drop Impact Shake</b> &amp; <b>Smooth Track Selected Target</b>. Auto-saves as <code>.camkeys</code>.
+                </div>
+            </div>
+
+            <!-- SHADOWS & AMBIENT OCCLUSION GUIDE -->
+            <div id="page-shadows" style="display: none;">
+                <div class="back-row">
+                    <a href="#" class="back-btn" onclick="return showPage('page-home');">&larr; Back</a>
+                    <div class="sub-title">Soft Shadows &amp; Ambient Occlusion</div>
+                </div>
+                <div class="guide-box">
+                    &bull; Toggle anytime under <b>View &rarr; Ambient Occlusion</b> and <b>View &rarr; Soft Shadows</b>.<br>
+                    &bull; Open <b>View &rarr; Shadow &amp; AO Settings...</b> for live sliders:<br>
+                    &nbsp;&nbsp;&ndash; <b>AO Strength</b> (0%&ndash;200%), <b>Shadow Strength</b>, <b>Direction</b>, <b>Angle/Len</b> &amp; <b>Height</b>.<br>
+                    &bull; Settings auto-save to <code>reendo_ssao.ini</code> and render in both viewport &amp; MP4 exports.
+                </div>
+            </div>
+
+            <!-- COPY/PASTE CHARACTERS + TIMELINE GUIDE -->
+            <div id="page-char" style="display: none;">
+                <div class="back-row">
+                    <a href="#" class="back-btn" onclick="return showPage('page-home');">&larr; Back</a>
+                    <div class="sub-title">Copy/Paste Characters + Timeline</div>
+                </div>
+                <div class="guide-box">
+                    &bull; Copy any character <b>with its full timeline &amp; starting pose</b> and paste into the same scene or another scene.<br>
+                    &bull; Right-click a character on the <b>Timeline</b>, right-click the <b>3D Viewport</b>, or use the <b>Character</b> menu.<br>
+                    &bull; Preserves animations, behaviours, ActivePoses, constraints, forces &amp; exact rig angles.<br>
+                    &bull; Also includes <b>Character &rarr; Save Character (.elc)...</b> directly from Scene mode.
                 </div>
             </div>
 
@@ -258,7 +288,7 @@ function showPage(id) {
                     <div class="sub-title">MP4 Movie Export (Up to 4K)</div>
                 </div>
                 <div class="guide-box">
-                    &bull; Open <b>File &rarr; Export Movie...</b> and pick <b>H.264 MP4</b> or legacy <b>AVI</b>.<br>
+                    &bull; Open <b>File &rarr; Export Movie...</b> and pick <b>H.264 MP4</b> (60 FPS default) or legacy <b>AVI</b>.<br>
                     &bull; Choose presets up to <b>3840&times;2160 (4K)</b>, <b>1080&times;1920 Vertical</b>, <b>Square</b>, or <b>Custom</b> resolution.<br>
                     &bull; Renders directly on the GPU offscreen &mdash; works even above your monitor size.<br>
                     &bull; Auto-hides gizmos, cubes, events, selection highlights &amp; viewport HUD during export (keeps <b>Camera Lock</b> active).
@@ -269,13 +299,13 @@ function showPage(id) {
             <div id="page-models" style="display: none;">
                 <div class="back-row">
                     <a href="#" class="back-btn" onclick="return showPage('page-home');">&larr; Back</a>
-                    <div class="sub-title">3D Models, Collision &amp; Environments</div>
+                    <div class="sub-title">3D Models, Collision &amp; Environment Tools</div>
                 </div>
                 <div class="guide-box">
-                    &bull; Import <b>.obj</b> models via <b>File &rarr; Import</b> (fast C++ parser + instant GPU upload).<br>
-                    &bull; Select any 3D model to edit <b>Scale / Scale X/Y/Z</b>, <b>Collision</b> toggle, and <b>Material</b> in the <b>Property Editor</b>.<br>
-                    &bull; <b>Save / Load / Add To Environment (.elc)</b> preserves all 3D models &amp; fluid objects automatically.<br>
-                    &bull; <i>Tip:</i> Uncheck <b>Collision</b> on decorative background meshes to save RAM.
+                    &bull; Import <b>.obj</b> models via <b>File &rarr; Import</b> (fast C++ parser + packed fast scene saves).<br>
+                    &bull; Edit <b>Scale X/Y/Z</b>, <b>Collision</b>, <b>Material</b> &amp; multi-selection <b>Colour / Opacity</b> in the <b>Property Editor</b>.<br>
+                    &bull; <b>Environment &rarr; Split Box Mass Object...</b> splits any box mass object into a grid of pieces.<br>
+                    &bull; <b>Environment &rarr; Reset Environment Transform</b> fixes off-axis environments automatically.
                 </div>
             </div>
 
@@ -286,9 +316,9 @@ function showPage(id) {
                     <div class="sub-title">Native Vulkan GPU Viewport</div>
                 </div>
                 <div class="guide-box">
-                    &bull; Replaces Endorphin's 2007 OpenGL 1.4 renderer with native <b>Vulkan</b> &amp; VRAM-cached geometry.<br>
+                    &bull; Replaces Endorphin's 2007 OpenGL 1.4 renderer with a native <b>Vulkan</b> backend &amp; VRAM-cached geometry.<br>
                     &bull; <b>Infinite far-clip</b> + <b>Reversed-Z 32-bit float depth</b> eliminates clipping &amp; Z-fighting on huge arenas.<br>
-                    &bull; Includes <b>AVX2 multi-threaded Karma</b> physics, multi-level Undo, crash recovery backups &amp; <b>Save Character (.elc)</b> from Scene mode.
+                    &bull; Handles hundreds of thousands of vertices at high FPS with hardware-accelerated offscreen rendering.
                 </div>
             </div>
 

@@ -1279,8 +1279,13 @@ static void __fastcall hook_UndoClearAll(void* mgr, void* /*edx*/) {
         return;
     }
 
-    // Scene teardown / load / destructor: clear normally without snapshotting
+    // Scene teardown / load / reload / import / destructor: clear normally without snapshotting.
+    // 0x004FA000..0x004FD500 covers PersistMgr::reloadScene (0x004FA330, called by Reload Character
+    // right after World::setState(0)), PersistMgr::importFile (0x004FB710), and PersistMgr::loadScene
+    // (0x004FCBD0). Calling saveSceneSilentPreservingState (FUN_00469800 -> FUN_0059b5a0) here while
+    // the world is torn down overwrites every character's starting pose & position with T-pose!
     if ((retAddr >= 0x0046BB30u && retAddr < 0x0046BEA0u) ||
+        (retAddr >= 0x004FA000u && retAddr < 0x004FD500u) ||
         (retAddr >= 0x00666360u && retAddr < 0x00666400u)) {
         g_origUndoClearAll(mgr, nullptr);
         return;

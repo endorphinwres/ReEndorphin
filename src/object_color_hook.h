@@ -283,6 +283,13 @@ static bool isCustomMaterialPtr(void* mat) {
 }
 
 static void* __fastcall hook_GetRenderColor(void* ro, void* /*edx*/, void* drawModes, uint32_t flags) {
+    // Strip Simulation Event / Animation Event grey material overrides:
+    //   0x00200000 = "animated" (Character: Simulation Level / Kinematic)
+    //   0x01000000 = "collisionOnly" (Collision Only / Collision With Momentum)
+    //   0x04000000 = partial simulation-level colour blend
+    // Selection & dependent highlights (0x800, 0x20, 0x400, 0x2000) remain intact.
+    flags &= ~(0x00200000u | 0x01000000u | 0x04000000u);
+
     // Preserve selection highlight (0x800), but keep custom user colours during simulation / active pose / constraints!
     if (ro && (flags & 0x800u) == 0 && g_stats.customMatsCreated > 0) {
         void* mat = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(ro) + 0x24);

@@ -591,11 +591,18 @@ struct GlContext {
             normalMatDirty = true;
             camFovOverridden = true;
             camOverrideFovY = overFovY;
-        } else if (EndorphinCamKeys::getManualFovOverride(overFovY)) {
-            camFovOverridden = true;
-            camOverrideFovY = overFovY;
         } else {
-            camFovOverridden = false;
+            float overRollDeg = 0.0f;
+            if (EndorphinCamKeys::getManualRollOverride(overRollDeg)) {
+                EndorphinCamKeys::applyRollToViewMatrix(mvStack[0].m, overRollDeg);
+                normalMatDirty = true;
+            }
+            if (EndorphinCamKeys::getManualFovOverride(overFovY)) {
+                camFovOverridden = true;
+                camOverrideFovY = overFovY;
+            } else {
+                camFovOverridden = false;
+            }
         }
         vk.setCameraViewMatrix(mvStack[0].m);
     }
@@ -2022,6 +2029,7 @@ BOOL APIENTRY vk_wglSwapBuffers(HDC hdc) {
     if (!g_curCtx) return TRUE;
     g_curCtx->flushBatch();
     g_curCtx->vk.present();
+    EndorphinOpts::syncViewportFpsMode();
     if ((g_curCtx->vk.diagStats().frameCount % 60) == 1) {
         EndorphinOpts::flushDiagLog();
     }

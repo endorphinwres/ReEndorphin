@@ -904,6 +904,14 @@ static CRITICAL_SECTION g_spillLock;
 static bool             g_spillLockInit = false;
 static volatile LONG    g_poolSpillCount = 0;
 static std::vector<PoolSpillEntry> g_poolSpills;
+struct SpillCacheEntry {
+    void*  ptr;
+    size_t size;
+};
+static std::vector<SpillCacheEntry> g_spillCache;
+static size_t g_spillCacheBytes = 0;
+static constexpr size_t kMaxSpillCacheBlocks = 12;
+static constexpr size_t kMaxSpillCacheBytes  = 96u * 1024u * 1024u;
 static void* volatile   g_activeKeaPoolBase = nullptr;
 alignas(64) static uint8_t g_keaDummyZeroBuf[64] = {};
 
@@ -958,18 +966,40 @@ static int lookupVaSize(void* p) {
     return sz;
 }
 
+static void drainSpillCache() {
+    if (!g_spillLockInit) return;
+    EnterCriticalSection(&g_spillLock);
+    for (const SpillCacheEntry& c : g_spillCache) {
+        if (c.ptr) VirtualFree(c.ptr, 0, MEM_RELEASE);
+    }
+    g_spillCache.clear();
+    g_spillCacheBytes = 0;
+    LeaveCriticalSection(&g_spillLock);
+}
+
+static void recycleOrFreeSpillLocked(void* p, size_t sz) {
+    if (!p) return;
+    if (g_spillCache.size() < kMaxSpillCacheBlocks && (g_spillCacheBytes + sz) <= kMaxSpillCacheBytes) {
+        g_spillCache.push_back({ p, sz });
+        g_spillCacheBytes += sz;
+    } else {
+        VirtualFree(p, 0, MEM_RELEASE);
+    }
+}
+
 static void freePoolSpillsForPool(uint32_t* pool, int newDepth) {
     if (g_poolSpillCount == 0 || !g_spillLockInit) return;
     EnterCriticalSection(&g_spillLock);
     size_t i = 0;
     while (i < g_poolSpills.size()) {
         if (g_poolSpills[i].pool == pool && g_poolSpills[i].depth > newDepth) {
-            void* p = g_poolSpills[i].ptr;
+            void*  p  = g_poolSpills[i].ptr;
+            size_t sz = g_poolSpills[i].size;
             g_poolSpills[i] = g_poolSpills.back();
             g_poolSpills.pop_back();
             InterlockedDecrement(&g_poolSpillCount);
             InterlockedIncrement(&g_stats.poolSpillFrees);
-            if (p) VirtualFree(p, 0, MEM_RELEASE);
+            recycleOrFreeSpillLocked(p, sz);
         } else {
             ++i;
         }
@@ -981,7 +1011,7 @@ static void flushAllPoolSpills() {
     if (g_poolSpillCount == 0 || !g_spillLockInit) return;
     EnterCriticalSection(&g_spillLock);
     for (const PoolSpillEntry& e : g_poolSpills) {
-        if (e.ptr) VirtualFree(e.ptr, 0, MEM_RELEASE);
+        recycleOrFreeSpillLocked(e.ptr, e.size);
         InterlockedIncrement(&g_stats.poolSpillFrees);
     }
     g_poolSpills.clear();
@@ -1008,21 +1038,54 @@ static void* __cdecl hook_KeaPoolAlloc(uint32_t* pool, int size, const char* /*n
         }
     }
 
-    // Spill path: allocate this individual array (e.g. A, Achol, Ainv) via VirtualAlloc
-    void* va = VirtualAlloc(nullptr, static_cast<size_t>(uSize), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!va && g_oomEvictCb) {
-        g_oomEvictCb();
-        va = VirtualAlloc(nullptr, static_cast<size_t>(uSize), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    // Fast path: reuse a warm cached spill VA block (zero syscalls, zero page-fault zero-fills!)
+    void* va = nullptr;
+    size_t allocSz = static_cast<size_t>(uSize);
+    if (g_spillLockInit) {
+        EnterCriticalSection(&g_spillLock);
+        size_t bestIdx = static_cast<size_t>(-1);
+        size_t bestSz  = static_cast<size_t>(-1);
+        const size_t maxFit = static_cast<size_t>(uSize) * 2u + 65536u;
+        for (size_t i = 0; i < g_spillCache.size(); ++i) {
+            size_t csz = g_spillCache[i].size;
+            if (csz >= uSize && csz <= maxFit && csz < bestSz) {
+                bestSz  = csz;
+                bestIdx = i;
+            }
+        }
+        if (bestIdx != static_cast<size_t>(-1)) {
+            va = g_spillCache[bestIdx].ptr;
+            allocSz = g_spillCache[bestIdx].size;
+            g_spillCacheBytes -= allocSz;
+            g_spillCache[bestIdx] = g_spillCache.back();
+            g_spillCache.pop_back();
+            g_poolSpills.push_back({ pool, pool ? static_cast<int>(pool[2]) : 0, va, allocSz });
+            InterlockedIncrement(&g_poolSpillCount);
+        }
+        LeaveCriticalSection(&g_spillLock);
+    }
+    if (va) {
+        InterlockedIncrement(&g_stats.poolSpills);
+        updateAtomicMax(&g_stats.poolSpillPeakKB, static_cast<LONG>((allocSz + 1023u) >> 10));
+        return va;
+    }
+
+    // Cold spill path: allocate via VirtualAlloc (drain spill cache on OOM before retrying)
+    va = VirtualAlloc(nullptr, allocSz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!va) {
+        drainSpillCache();
+        if (g_oomEvictCb) g_oomEvictCb();
+        va = VirtualAlloc(nullptr, allocSz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     }
     if (va) {
         if (g_spillLockInit) {
             EnterCriticalSection(&g_spillLock);
-            g_poolSpills.push_back({ pool, pool ? static_cast<int>(pool[2]) : 0, va, static_cast<size_t>(uSize) });
+            g_poolSpills.push_back({ pool, pool ? static_cast<int>(pool[2]) : 0, va, allocSz });
             InterlockedIncrement(&g_poolSpillCount);
             LeaveCriticalSection(&g_spillLock);
         }
         InterlockedIncrement(&g_stats.poolSpills);
-        updateAtomicMax(&g_stats.poolSpillPeakKB, static_cast<LONG>((uSize + 1023u) >> 10));
+        updateAtomicMax(&g_stats.poolSpillPeakKB, static_cast<LONG>((allocSz + 1023u) >> 10));
         return va;
     }
     return nullptr;
@@ -1138,7 +1201,8 @@ static void* __cdecl hook_MeChunkGetMemory(int* chunk, int size) {
     // OOM Recovery Path (native CRT allocator returned NULL!)
     InterlockedIncrement(&g_stats.oomHits);
 
-    // Step 1: Evict unused BVH cache and retry Karma's native allocator
+    // Step 1: Drain spill cache + evict unused BVH cache and retry Karma's native allocator
+    drainSpillCache();
     if (g_oomEvictCb) {
         g_oomEvictCb();
         mem = g_origMeChunkGetMemory(chunk, size);

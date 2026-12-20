@@ -1399,6 +1399,13 @@ static bool isMetaBodyNode(void* node) {
 
 static void collectGraphicNodesRecursive(void* node, int depth, std::vector<void*>& outNodes) {
     if (!node || depth > 16) return;
+    // Skip hidden ObjectNodes (ObjectNode::visible at +0x68, verified in FUN_00589E30)
+    if (depth > 0 && *reinterpret_cast<const uint8_t*>(reinterpret_cast<const uint8_t*>(node) + 0x68) == 0) {
+        if (*reinterpret_cast<const uintptr_t*>(node) == kVtblGraphicData) {
+            InterlockedIncrement(&g_stats.meshesSkipped);
+        }
+        return;
+    }
     if (depth > 0 && *reinterpret_cast<const uintptr_t*>(node) == kVtblGraphicData) {
         if (!isGraphicCollisionEnabled(node)) {
             InterlockedIncrement(&g_stats.meshesSkipped);

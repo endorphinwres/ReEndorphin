@@ -3423,12 +3423,21 @@ void VkBackend::recordShadowMapPass(VkCommandBuffer cmd) {
             // Camera world position & forward vector (-Z in camera space)
             float camX = invV[12], camY = invV[13], camZ = invV[14];
             float fwdX = -invV[8], fwdY = -invV[9], fwdZ = -invV[10];
-            float cx = camX + fwdX * 6.0f;
+            // Center shadow box on where the camera ray hits the floor (y = 0),
+            // clamped to [4m, 36m] so zoomed-out arena shots stay centered on the action
+            // instead of sliding a shadow-box edge across nearby walls.
+            float focusDist = 10.0f;
+            if (fwdY < -0.08f && camY > 0.2f) {
+                focusDist = -camY / fwdY;
+                if (focusDist < 4.0f)  focusDist = 4.0f;
+                if (focusDist > 36.0f) focusDist = 36.0f;
+            }
+            float cx = camX + fwdX * focusDist;
             float cy = 0.0f; // Fixed world floor reference so zooming/tilting NEVER pops roofs/cages in & out!
-            float cz = camZ + fwdZ * 6.0f;
+            float cz = camZ + fwdZ * focusDist;
 
-            // Snap center XZ to shadow texel size (28m / 2048) to prevent shadow swimming during camera moves
-            const float halfExt = 14.0f;
+            // 48m x 48m arena-scale coverage at 4096x4096 (1.17cm/texel - catches thin cage wires cleanly!)
+            const float halfExt = 24.0f;
             const float texelWorld = (2.0f * halfExt) / (float)SHADOW_MAP_SIZE;
             cx = floorf(cx / texelWorld + 0.5f) * texelWorld;
             cz = floorf(cz / texelWorld + 0.5f) * texelWorld;

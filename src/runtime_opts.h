@@ -37,6 +37,7 @@ struct OptStats {
     bool updateHooked = false;
     bool treeHooksActive = false;
     bool prioHooked = false;
+    bool fps60Hooked = false;
     uint32_t lfhHeapsEnabled = 0;
     uint32_t appConfigsRepaired = 0;
     volatile LONG updateCheckSkipped = 0;
@@ -76,6 +77,11 @@ static constexpr uintptr_t kAddrSubExpandSelect  = 0x004447E0; // __thiscall voi
 static constexpr uintptr_t kAddrGetNodeDispName  = 0x00584A10; // __thiscall const msvc8_str* (void* objNode)
 static constexpr uintptr_t kIatMsvc8StringCStr   = 0x00924FF0; // msvcp80!std::string::c_str() (__thiscall)
 static constexpr uintptr_t kIatSetThreadPriority = 0x00924288; // kernel32!SetThreadPriority
+
+// Viewport & RuntimeEngine 60 FPS hooks (default Endorphin caps viewport at 30fps / 33ms)
+static constexpr uintptr_t kAddrVpStartRenderTimer = 0x00537380; // __thiscall void (Viewport*, uint32_t periodMs) [RET 4]
+static constexpr uintptr_t kAddrRtStartPlayback    = 0x00472650; // __thiscall void (RuntimeEngine*, uint32_t a, uint32_t b) [RET 8]
+static constexpr uintptr_t kAddrRtStartSim         = 0x00474300; // __thiscall void (RuntimeEngine*, uint32_t a) [RET 4]
 
 // ---- Trampoline allocator ----
 static uint8_t* g_trampPage = nullptr;
@@ -132,10 +138,16 @@ typedef void (__fastcall *FnViewStep)(void* viewObj, void* edx);
 typedef HTREEITEM (__fastcall *FnTreeFindOrInsert)(void* treeCtrl, void* edx, void* node, int img, int selImg, HTREEITEM parent, HTREEITEM insertAfter);
 typedef void (__fastcall *FnTreeRefreshSub)(void* treeCtrl, void* edx, void* node, HTREEITEM parent);
 typedef BOOL (WINAPI *FnSetThreadPriority)(HANDLE hThread, int nPriority);
+typedef void (__fastcall *FnVpStartRenderTimer)(void* self, void* edx, uint32_t periodMs);
+typedef void (__fastcall *FnRtStartPlayback)(void* self, void* edx, uint32_t a, uint32_t b);
+typedef void (__fastcall *FnRtStartSim)(void* self, void* edx, uint32_t a);
 
-static FnTreeFindOrInsert  g_origTreeFindOrInsert = nullptr;
-static FnTreeRefreshSub    g_origTreeRefreshSub   = nullptr;
-static FnSetThreadPriority g_origSetThreadPriority = nullptr;
+static FnTreeFindOrInsert   g_origTreeFindOrInsert   = nullptr;
+static FnTreeRefreshSub     g_origTreeRefreshSub     = nullptr;
+static FnSetThreadPriority  g_origSetThreadPriority  = nullptr;
+static FnVpStartRenderTimer g_origVpStartRenderTimer = nullptr;
+static FnRtStartPlayback    g_origRtStartPlayback    = nullptr;
+static FnRtStartSim         g_origRtStartSim         = nullptr;
 
 static inline const char* callMsvc8CStr(const void* strObj) {
     if (!strObj) return "";
@@ -219,6 +231,60 @@ struct ScopedTreeRefresh {
 // ---- Fix #1: Skip dead 2007 port-80 update check (~20s startup freeze) ----
 static void __fastcall hook_UpdateCheck(void* /*self*/, void* /*edx*/, uint32_t /*arg1*/) {
     InterlockedIncrement(&g_stats.updateCheckSkipped);
+}
+
+// ---- Fix #3b: Unlock 60 FPS viewport & playback while keeping native 30Hz simulation speed ----
+// Endorphin defaults both [Viewport + 0x370] (33ms) and [RuntimeEngine + 0x288] (30Hz) to 30 FPS.
+// During playback & idle camera movement we run 60 FPS (16ms viewport + 60Hz RuntimeEngine playback).
+// During live simulation we keep BOTH [Viewport + 0x370] = 33ms AND [RuntimeEngine + 0x288] = native (30Hz)
+// so Karma physics simulation runs at 100% full speed with zero extra redraw overhead.
+static void*   g_viewportObjPtr      = nullptr;
+static void*   g_runtimeEngineObjPtr = nullptr;
+static int32_t g_origSimDisplayFps   = 30;
+
+static inline void syncViewportFpsMode() {
+    if (!g_viewportObjPtr) return;
+    bool isSim = g_runtimeEngineObjPtr &&
+        (*reinterpret_cast<const uint8_t*>(reinterpret_cast<const uint8_t*>(g_runtimeEngineObjPtr) + 0x291) != 0);
+    auto* pInterval = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(g_viewportObjPtr) + 0x370);
+    *pInterval = isSim ? 33u : 16u;
+}
+
+static void __fastcall hook_VpStartRenderTimer(void* self, void* edx, uint32_t periodMs) {
+    if (self) g_viewportObjPtr = self;
+    if (periodMs == 0 || periodMs > 16) periodMs = 16;
+    if (self) {
+        auto* pInterval = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(self) + 0x370);
+        if (*pInterval == 0 || *pInterval > 16) *pInterval = 16;
+    }
+    if (g_origVpStartRenderTimer) g_origVpStartRenderTimer(self, edx, periodMs);
+}
+
+static void __fastcall hook_RtStartPlayback(void* self, void* edx, uint32_t a, uint32_t b) {
+    if (self) {
+        g_runtimeEngineObjPtr = self;
+        auto* pFps = reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(self) + 0x288);
+        if (*pFps > 0 && *pFps < 60) g_origSimDisplayFps = *pFps;
+        if (*pFps < 60) *pFps = 60;
+    }
+    if (g_viewportObjPtr) {
+        *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(g_viewportObjPtr) + 0x370) = 16u;
+    }
+    if (g_origRtStartPlayback) g_origRtStartPlayback(self, edx, a, b);
+}
+
+static void __fastcall hook_RtStartSim(void* self, void* edx, uint32_t a) {
+    if (self) {
+        g_runtimeEngineObjPtr = self;
+        auto* pFps = reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(self) + 0x288);
+        if (*pFps == 60 && g_origSimDisplayFps > 0 && g_origSimDisplayFps < 60) {
+            *pFps = g_origSimDisplayFps;
+        }
+    }
+    if (g_viewportObjPtr) {
+        *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(g_viewportObjPtr) + 0x370) = 33u;
+    }
+    if (g_origRtStartSim) g_origRtStartSim(self, edx, a);
 }
 
 // ---- Fix #2A: O(1) CTreeCtrl child lookup by name (replaces O(N^2) FUN_0045bd30) ----
@@ -531,6 +597,29 @@ static void install() {
                 }
             }
         }
+        // 3b. Unlock 60 FPS viewport redraw + 60 FPS playback/sim display rate
+        // Endorphin defaults <FrameRate> in UserCameraSettings.xml to 30 (33ms redraw timer &
+        // dirty-redraw gate at [Viewport+0x370]) and RuntimeEngine::displayFrameRate (+0x288) to 30.
+        static const uint8_t kSigVpStartTimer[5] = { 0x56, 0x8B, 0xF1, 0x8B, 0x06 };
+        static const uint8_t kSigRtStartPlay[7]  = { 0x83, 0xEC, 0x08, 0x56, 0x57, 0x8B, 0xF1 };
+        static const uint8_t kSigRtStartSim[7]   = { 0x83, 0xEC, 0x0C, 0x53, 0x56, 0x8B, 0xF1 };
+        bool okVp = false, okPlay = false, okSim = false;
+        if (matchBytes(kAddrVpStartRenderTimer, kSigVpStartTimer, sizeof(kSigVpStartTimer))) {
+            void* tramp = nullptr;
+            okVp = writeJumpDetour(kAddrVpStartRenderTimer, reinterpret_cast<void*>(&hook_VpStartRenderTimer), 5, &tramp);
+            g_origVpStartRenderTimer = reinterpret_cast<FnVpStartRenderTimer>(tramp);
+        }
+        if (matchBytes(kAddrRtStartPlayback, kSigRtStartPlay, sizeof(kSigRtStartPlay))) {
+            void* tramp = nullptr;
+            okPlay = writeJumpDetour(kAddrRtStartPlayback, reinterpret_cast<void*>(&hook_RtStartPlayback), 7, &tramp);
+            g_origRtStartPlayback = reinterpret_cast<FnRtStartPlayback>(tramp);
+        }
+        if (matchBytes(kAddrRtStartSim, kSigRtStartSim, sizeof(kSigRtStartSim))) {
+            void* tramp = nullptr;
+            okSim = writeJumpDetour(kAddrRtStartSim, reinterpret_cast<void*>(&hook_RtStartSim), 7, &tramp);
+            g_origRtStartSim = reinterpret_cast<FnRtStartSim>(tramp);
+        }
+        g_stats.fps60Hooked = (okVp && okPlay && okSim);
     }
 
     // 4. Quality-of-Life hooks: multi-level Undo/Redo, clean rolling backups, crash diagnostics
@@ -590,13 +679,14 @@ static void install() {
 
 static inline void formatDiagSummary(char* buf, size_t cap) {
     snprintf(buf, cap,
-             "optsActive=%d updateHook=%d treeHooks=%d prioHook=%d lfh=%u appRepaired=%u "
+             "optsActive=%d updateHook=%d treeHooks=%d prioHook=%d fps60Hook=%d lfh=%u appRepaired=%u "
              "updateSkipped=%ld prioBoosted=%ld treeRefreshes=%ld treePrunes=%ld "
              "treeDeleted=%ld treeCached=%ld treeDirect=%ld treePopulates=%ld treeInserts=%ld",
              g_stats.active ? 1 : 0,
              g_stats.updateHooked ? 1 : 0,
              g_stats.treeHooksActive ? 1 : 0,
              g_stats.prioHooked ? 1 : 0,
+             g_stats.fps60Hooked ? 1 : 0,
              g_stats.lfhHeapsEnabled,
              g_stats.appConfigsRepaired,
              g_stats.updateCheckSkipped,

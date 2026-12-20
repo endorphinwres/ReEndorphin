@@ -394,7 +394,7 @@ private:
     float m_shadowLightDirView[3] = { 0.14f, 0.98f, 0.14f };
     bool  m_shadowMapRendered = false;
 
-    static constexpr uint32_t SHADOW_MAP_SIZE = 2048;
+    static constexpr uint32_t SHADOW_MAP_SIZE = 4096;
     VkImage          m_shadowImg = VK_NULL_HANDLE;
     VkDeviceMemory   m_shadowMem = VK_NULL_HANDLE;
     VkImageView      m_shadowView = VK_NULL_HANDLE;

@@ -545,6 +545,7 @@ static float g_liveView[16]    = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
 static float g_liveFovYDeg     = 45.0f;
 static bool  g_manualFovActive = false;
 static float g_manualFovYDeg   = 45.0f;
+static float g_manualRollDeg   = 0.0f; // Camera roll (Dutch angle) in degrees, [-180, 180]
 
 // Endorphin 2.7.1.7332 addresses (verified in Ghidra)
 static constexpr uintptr_t kIatUser32SetMenu  = 0x009256F4;
@@ -579,8 +580,9 @@ static constexpr int kCtlComboMode   = 106;
 static constexpr int kCtlBtnSave     = 107;
 static constexpr int kCtlBtnLoad     = 108;
 static constexpr int kCtlLblStatus   = 109;
-static constexpr int kCtlBtnResetFov = 110;
-static constexpr int kCtlBtnFreeCam  = 111;
+static constexpr int kCtlBtnResetFov  = 110;
+static constexpr int kCtlBtnResetRoll = 117;
+static constexpr int kCtlBtnFreeCam   = 111;
 static constexpr int kCtlBtnAddShake = 112;
 static constexpr int kCtlComboShake  = 113;
 static constexpr int kCtlBtnTrack    = 114;
@@ -605,6 +607,7 @@ static HWND      g_panelHwnd       = nullptr;
 static HFONT     g_uiFont          = nullptr;
 static int       g_lastUiFrame     = -999999;
 static float     g_lastUiFov       = -1.0f;
+static float     g_lastUiRoll      = -9999.0f;
 
 // Free Cam (WASD + Mouse Look) state
 static bool          g_freeCamEnabled      = false;
@@ -808,6 +811,64 @@ static inline bool getManualFovOverride(float& outFovYDeg) {
     return active;
 }
 
+static inline bool getManualRollOverride(float& outRollDeg) {
+    AcquireSRWLockShared(&g_camLock);
+    outRollDeg = g_manualRollDeg;
+    bool active = (fabsf(g_manualRollDeg) > 1e-3f);
+    ReleaseSRWLockShared(&g_camLock);
+    return active;
+}
+
+static inline float getActiveLiveRollDeg() {
+    AcquireSRWLockShared(&g_camLock);
+    float r = g_manualRollDeg;
+    ReleaseSRWLockShared(&g_camLock);
+    return r;
+}
+
+// Left-multiply OpenGL column-major view matrix by Rz(+rollDeg) around camera forward axis (-Z)
+static inline void applyRollToViewMatrix(float v[16], float rollDeg) {
+    if (fabsf(rollDeg) < 1e-4f) return;
+    float a = rollDeg * 0.0174532925f;
+    float c = cosf(a);
+    float s = sinf(a);
+    for (int col = 0; col < 4; ++col) {
+        float vx = v[col * 4 + 0];
+        float vy = v[col * 4 + 1];
+        v[col * 4 + 0] = c * vx - s * vy;
+        v[col * 4 + 1] = s * vx + c * vy;
+    }
+}
+
+static inline float extractRollDegFromQuat(const Quat& camRot) {
+    float V[16];
+    composeViewMatrix({ 0.0f, 0.0f, 0.0f }, camRot, V);
+    Vec3 rx = { V[0], V[4], V[8] };
+    Vec3 f  = { -V[2], -V[6], -V[10] };
+    if (fabsf(f.y) > 0.995f) return 0.0f;
+    // Level right = normalize(cross(f, (0, 1, 0))) = normalize((-f.z, 0, f.x))
+    Vec3 r0 = { -f.z, 0.0f, f.x };
+    float r0Len = sqrtf(r0.x * r0.x + r0.z * r0.z);
+    if (r0Len < 1e-5f) return 0.0f;
+    r0.x /= r0Len; r0.z /= r0Len;
+    // Level up = cross(r0, f)
+    Vec3 u0 = {
+        r0.y * f.z - r0.z * f.y,
+        r0.z * f.x - r0.x * f.z,
+        r0.x * f.y - r0.y * f.x
+    };
+    float dotR = rx.x * r0.x + rx.y * r0.y + rx.z * r0.z;
+    float dotU = rx.x * u0.x + rx.y * u0.y + rx.z * u0.z;
+    return atan2f(-dotU, dotR) * 57.2957795f;
+}
+
+static inline float wrapRollDeg(float deg) {
+    while (deg >  180.0f) deg -= 360.0f;
+    while (deg < -180.0f) deg += 360.0f;
+    if (fabsf(deg) < 0.05f) deg = 0.0f;
+    return deg;
+}
+
 static inline float getActiveLiveFovYDeg() {
     AcquireSRWLockShared(&g_camLock);
     float f = g_manualFovActive ? g_manualFovYDeg : g_liveFovYDeg;
@@ -841,7 +902,24 @@ static void resetManualFov() {
     forceViewportRepaint();
 }
 
+static void adjustManualRoll(float deltaDeg) {
+    AcquireSRWLockExclusive(&g_camLock);
+    g_manualRollDeg = wrapRollDeg(g_manualRollDeg + deltaDeg);
+    ReleaseSRWLockExclusive(&g_camLock);
+    refreshPanelUi();
+    forceViewportRepaint();
+}
+
+static void resetManualRoll() {
+    AcquireSRWLockExclusive(&g_camLock);
+    g_manualRollDeg = 0.0f;
+    ReleaseSRWLockExclusive(&g_camLock);
+    refreshPanelUi();
+    forceViewportRepaint();
+}
+
 static bool      g_freeLookActive  = false;
+static bool      g_rollDragActive  = false;
 static int       g_freeLookLastX   = 0;
 static int       g_freeLookLastY   = 0;
 
@@ -1049,7 +1127,8 @@ static void tickFreeCamMovement() {
                     ((GetAsyncKeyState(VK_SHIFT)   & 0x8000) == 0);
     bool altDown  = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
 
-    float fwd = 0.0f, rgt = 0.0f, up = 0.0f;
+    float fwd = 0.0f, rgt = 0.0f, up = 0.0f, rollInput = 0.0f;
+    bool resetRollKey = false;
     if (!ctrlOnly && !altDown) {
         if (GetAsyncKeyState('W') & 0x8000) fwd += 1.0f;
         if (GetAsyncKeyState('S') & 0x8000) fwd -= 1.0f;
@@ -1057,6 +1136,9 @@ static void tickFreeCamMovement() {
         if (GetAsyncKeyState('A') & 0x8000) rgt -= 1.0f;
         if ((GetAsyncKeyState('E') & 0x8000) || (GetAsyncKeyState(VK_SPACE) & 0x8000)) up += 1.0f;
         if ((GetAsyncKeyState('Q') & 0x8000) || (GetAsyncKeyState('C') & 0x8000))       up -= 1.0f;
+        if (GetAsyncKeyState('Z') & 0x8000) rollInput -= 1.0f;
+        if (GetAsyncKeyState('X') & 0x8000) rollInput += 1.0f;
+        if (GetAsyncKeyState('R') & 0x8000) resetRollKey = true;
     }
 
     float len = sqrtf(fwd * fwd + rgt * rgt + up * up);
@@ -1064,6 +1146,19 @@ static void tickFreeCamMovement() {
 
     float mult = (GetAsyncKeyState(VK_SHIFT) & 0x8000) ? 2.5f : 1.0f;
     float targetSpeed = g_freeCamSpeed * mult;
+
+    bool rollChanged = false;
+    if (resetRollKey) {
+        AcquireSRWLockExclusive(&g_camLock);
+        if (fabsf(g_manualRollDeg) > 1e-3f) { g_manualRollDeg = 0.0f; rollChanged = true; }
+        ReleaseSRWLockExclusive(&g_camLock);
+    } else if (rollInput != 0.0f) {
+        float rollRate = 55.0f * ((GetAsyncKeyState(VK_SHIFT) & 0x8000) ? 2.0f : 1.0f);
+        AcquireSRWLockExclusive(&g_camLock);
+        g_manualRollDeg = wrapRollDeg(g_manualRollDeg + rollInput * rollRate * dt);
+        ReleaseSRWLockExclusive(&g_camLock);
+        rollChanged = true;
+    }
 
     // Smoothly drain pending RMB mouse-look deltas in lockstep with WASD movement
     float lookStepX = 0.0f, lookStepY = 0.0f;
@@ -1080,10 +1175,16 @@ static void tickFreeCamMovement() {
     bool hasVel = (g_freeCamVel[0] != 0.0f || g_freeCamVel[1] != 0.0f || g_freeCamVel[2] != 0.0f);
     if (fwd == 0.0f && rgt == 0.0f && up == 0.0f && !hasVel &&
         lookStepX == 0.0f && lookStepY == 0.0f) {
+        if (rollChanged) {
+            refreshPanelUi();
+            forceViewportRepaint();
+        }
         return;
     }
 
-    if (sehStepFreeCam(fwd, rgt, up, targetSpeed, lookStepX, lookStepY, dt)) {
+    bool moved = sehStepFreeCam(fwd, rgt, up, targetSpeed, lookStepX, lookStepY, dt);
+    if (moved || rollChanged) {
+        if (rollChanged) refreshPanelUi();
         forceViewportRepaint();
     }
 }
@@ -1126,7 +1227,8 @@ static LRESULT CALLBACK freeCamGetMsgProc(int code, WPARAM wParam, LPARAM lParam
                     if (vk >= 'a' && vk <= 'z') vk = vk - 'a' + 'A';
                 }
                 if (vk == 'W' || vk == 'A' || vk == 'S' || vk == 'D' ||
-                    vk == 'Q' || vk == 'E' || vk == 'C' || vk == VK_SPACE) {
+                    vk == 'Q' || vk == 'E' || vk == 'C' || vk == 'Z' ||
+                    vk == 'X' || vk == 'R' || vk == VK_SPACE) {
                     m->message = WM_NULL;
                 }
             }
@@ -1140,12 +1242,26 @@ static LRESULT CALLBACK viewportFovWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
     if (msg == WM_TIMER && wParam == kFreeCamTimerId) {
         tickFreeCamMovement();
         return 0;
+    } else if (msg == WM_RBUTTONDOWN &&
+               (GetAsyncKeyState(VK_CAPITAL) & 0x8000) &&
+               !(GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
+               !(GetAsyncKeyState(VK_MENU) & 0x8000)) {
+        if (sehGetActiveViewportCamera() != nullptr) {
+            g_rollDragActive = true;
+            g_freeLookActive = false;
+            g_freeCamRmbLook = false;
+            g_freeLookLastX  = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+            g_freeLookLastY  = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+            SetCapture(hwnd);
+            return 0;
+        }
     } else if (msg == WM_RBUTTONDOWN && g_freeCamEnabled &&
                !(GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
                !(GetAsyncKeyState(VK_MENU) & 0x8000)) {
         if (sehGetActiveViewportCamera() != nullptr) {
             g_freeCamRmbLook = true;
             g_freeLookActive = true;
+            g_rollDragActive = false;
             g_freeLookLastX  = static_cast<int>(static_cast<short>(LOWORD(lParam)));
             g_freeLookLastY  = static_cast<int>(static_cast<short>(HIWORD(lParam)));
             SetFocus(hwnd);
@@ -1159,11 +1275,31 @@ static LRESULT CALLBACK viewportFovWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
         if (sehGetActiveViewportCamera() != nullptr) {
             g_freeCamRmbLook = false;
             g_freeLookActive = true;
+            g_rollDragActive = false;
             g_freeLookLastX  = static_cast<int>(static_cast<short>(LOWORD(lParam)));
             g_freeLookLastY  = static_cast<int>(static_cast<short>(HIWORD(lParam)));
             SetCapture(hwnd);
             return 0;
         }
+    } else if (msg == WM_MOUSEMOVE && g_rollDragActive) {
+        if ((wParam & MK_RBUTTON) == 0) {
+            g_rollDragActive = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            return 0;
+        }
+        int x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+        int dx = x - g_freeLookLastX;
+        g_freeLookLastX = x;
+        if (dx != 0) {
+            adjustManualRoll(static_cast<float>(dx) * 0.35f);
+        }
+        return 0;
+    } else if (msg == WM_RBUTTONUP && g_rollDragActive) {
+        g_rollDragActive = false;
+        if (GetCapture() == hwnd) ReleaseCapture();
+        return 0;
+    } else if ((msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE) && g_rollDragActive) {
+        g_rollDragActive = false;
     } else if (msg == WM_MOUSEMOVE && g_freeLookActive) {
         DWORD reqBtn = g_freeCamRmbLook ? MK_RBUTTON : MK_LBUTTON;
         if ((wParam & reqBtn) == 0) {
@@ -1216,11 +1352,13 @@ static LRESULT CALLBACK viewportFovWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
         }
     } else if (msg == WM_MBUTTONDOWN && (GetAsyncKeyState(VK_CAPITAL) & 0x8000)) {
         resetManualFov();
+        resetManualRoll();
         return 0;
     } else if (msg == WM_NCDESTROY && hwnd == g_vpHwnd) {
         KillTimer(hwnd, kFreeCamTimerId);
         setFreeCamHighResTimer(false);
         g_freeLookActive = false;
+        g_rollDragActive = false;
         g_freeCamRmbLook = false;
         g_freeCamEnabled = false;
         if (prev) SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(prev));
@@ -1263,11 +1401,15 @@ static inline bool evaluateCameraOverride(float outViewMat[16], float& outFovYDe
     Vec3 pos;
     Quat rot;
     float fovY = g_manualFovActive ? g_manualFovYDeg : g_liveFovYDeg;
+    float manualRoll = g_manualRollDeg;
     bool haveBase = false;
     if (usePath) {
         haveBase = g_track.evaluate(static_cast<float>(curFrame), pos, rot, fovY);
     } else if (g_hasLiveCam) {
-        decomposeViewMatrix(g_liveView, pos, rot);
+        float rolledLive[16];
+        memcpy(rolledLive, g_liveView, sizeof(rolledLive));
+        if (fabsf(manualRoll) > 1e-3f) applyRollToViewMatrix(rolledLive, manualRoll);
+        decomposeViewMatrix(rolledLive, pos, rot);
         haveBase = true;
     }
     void* trackNode = g_trackTargetNode;
@@ -1289,6 +1431,13 @@ static inline bool evaluateCameraOverride(float outViewMat[16], float& outFovYDe
             }
             g_trackLastFrame = curFrame;
             rot = composeLookAtQuat(pos, g_trackSmoothedPos);
+            if (!usePath && fabsf(manualRoll) > 1e-3f) {
+                float tv[16];
+                composeViewMatrix(pos, rot, tv);
+                applyRollToViewMatrix(tv, manualRoll);
+                Vec3 dummyP;
+                decomposeViewMatrix(tv, dummyP, rot);
+            }
         }
     }
 
@@ -1325,6 +1474,7 @@ static void onSceneLoadedOrNew(const std::string& scenePath) {
     g_track.clear();
     g_playbackEnabled = false;
     g_manualFovActive = false;
+    g_manualRollDeg = 0.0f;
     g_trackActive = false;
     g_trackTargetNode = nullptr;
     g_trackTargetName.clear();
@@ -1366,7 +1516,12 @@ static void actionSetKeyframeAtCurrentFrame() {
     }
     CameraKeyframe kf;
     kf.frame = curFrame;
-    decomposeViewMatrix(g_liveView, kf.pos, kf.rot);
+    float rolledLive[16];
+    memcpy(rolledLive, g_liveView, sizeof(rolledLive));
+    if (fabsf(g_manualRollDeg) > 1e-3f) {
+        applyRollToViewMatrix(rolledLive, g_manualRollDeg);
+    }
+    decomposeViewMatrix(rolledLive, kf.pos, kf.rot);
     kf.fovYDeg = g_manualFovActive ? g_manualFovYDeg : g_liveFovYDeg;
     kf.mode = g_defaultMode;
     g_track.setKeyframe(kf);
@@ -1483,6 +1638,7 @@ static void actionTogglePlayback() {
     if (turningOff && hasHoldPose) {
         g_manualFovYDeg   = holdFov;
         g_manualFovActive = (fabsf(holdFov - g_liveFovYDeg) > 0.25f);
+        g_manualRollDeg   = wrapRollDeg(extractRollDegFromQuat(holdRot));
     }
     ReleaseSRWLockExclusive(&g_camLock);
 
@@ -1780,16 +1936,17 @@ static void refreshPanelUi() {
     auto shakesCopy = g_track.shakes();
     bool playOn     = g_playbackEnabled;
     float curFov    = g_manualFovActive ? g_manualFovYDeg : g_liveFovYDeg;
+    float curRoll   = g_manualRollDeg;
     ReleaseSRWLockShared(&g_camLock);
 
     if (hStatus) {
         char sbuf[160];
         if (g_freeCamEnabled) {
-            snprintf(sbuf, sizeof(sbuf), "  F%d  |  Keys: %zu  |  FOV: %.0f  |  WASD %.1f m/s",
-                     curFrame, keysCopy.size(), curFov, g_freeCamSpeed);
+            snprintf(sbuf, sizeof(sbuf), "  F%d | K:%zu | FOV:%.0f | Roll:%.0f | %.1fm/s",
+                     curFrame, keysCopy.size(), curFov, curRoll, g_freeCamSpeed);
         } else {
-            snprintf(sbuf, sizeof(sbuf), "  Frame: %d   |   Keys: %zu   |   FOV: %.0f   |   Path: %s",
-                     curFrame, keysCopy.size(), curFov, playOn ? "ON" : "OFF");
+            snprintf(sbuf, sizeof(sbuf), "  F%d | Keys:%zu | FOV:%.0f | Roll:%.0f | %s",
+                     curFrame, keysCopy.size(), curFov, curRoll, playOn ? "ON" : "OFF");
         }
         SetWindowTextA(hStatus, sbuf);
         InvalidateRect(hStatus, nullptr, TRUE);
@@ -1883,7 +2040,8 @@ static LRESULT CALLBACK camKeysPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 SendMessageA(hCombo, CB_SETCURSEL, static_cast<WPARAM>(g_defaultMode), 0);
             }
             mk("BUTTON", "Free Cam: OFF (Shift+F)", BS_OWNERDRAW, 6,   295, 154, 22, kCtlBtnFreeCam);
-            mk("BUTTON", "Reset FOV",               BS_OWNERDRAW, 166, 295, 156, 22, kCtlBtnResetFov);
+            mk("BUTTON", "Reset FOV",               BS_OWNERDRAW, 166, 295, 76,  22, kCtlBtnResetFov);
+            mk("BUTTON", "Reset Roll",              BS_OWNERDRAW, 246, 295, 76,  22, kCtlBtnResetRoll);
             mk("BUTTON", "Save...",                 BS_OWNERDRAW, 6,   321, 102, 21, kCtlBtnSave);
             mk("BUTTON", "Load...",                 BS_OWNERDRAW, 112, 321, 102, 21, kCtlBtnLoad);
             mk("BUTTON", "Clear",                   BS_OWNERDRAW, 218, 321, 104, 21, kCtlBtnClear);
@@ -1952,11 +2110,11 @@ static LRESULT CALLBACK camKeysPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             HFONT oldF = reinterpret_cast<HFONT>(SelectObject(hdc, g_uiFontBold ? g_uiFontBold : g_uiFont));
             SetTextColor(hdc, kColTextMain);
             RECT f1 = { 8, h - 33, w - 8, h - 18 };
-            DrawTextA(hdc, "Free Cam: WASD + Q/E + RMB Drag  (Scroll = Speed)", -1, &f1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            DrawTextA(hdc, "Free Cam: WASD + Q/E + Z/X Roll + R Reset + RMB", -1, &f1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             SelectObject(hdc, g_uiFont);
             SetTextColor(hdc, kColTextMuted);
             RECT f2 = { 8, h - 18, w - 8, h - 3 };
-            DrawTextA(hdc, "Caps Lock + LMB: Free-Look  |  Caps Lock + Scroll: FOV", -1, &f2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            DrawTextA(hdc, "Caps + LMB: Look | RMB: Roll | Scroll: FOV | MMB: Rst", -1, &f2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             SelectObject(hdc, oldF);
 
             // Exact Property Editor gradient title bar + white border frame
@@ -2109,10 +2267,12 @@ static LRESULT CALLBACK camKeysPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         case WM_TIMER: {
             if (wParam == kTimerId) {
                 int f = sehGetCurrentFrame();
-                float curFov = getActiveLiveFovYDeg();
-                if (f != g_lastUiFrame || fabsf(curFov - g_lastUiFov) > 0.1f) {
+                float curFov  = getActiveLiveFovYDeg();
+                float curRoll = getActiveLiveRollDeg();
+                if (f != g_lastUiFrame || fabsf(curFov - g_lastUiFov) > 0.1f || fabsf(curRoll - g_lastUiRoll) > 0.1f) {
                     g_lastUiFrame = f;
-                    g_lastUiFov = curFov;
+                    g_lastUiFov   = curFov;
+                    g_lastUiRoll  = curRoll;
                     HWND hStatus = GetDlgItem(hwnd, kCtlLblStatus);
                     if (hStatus) {
                         AcquireSRWLockShared(&g_camLock);
@@ -2121,11 +2281,11 @@ static LRESULT CALLBACK camKeysPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                         ReleaseSRWLockShared(&g_camLock);
                         char sbuf[160];
                         if (g_freeCamEnabled) {
-                            snprintf(sbuf, sizeof(sbuf), "  F%d  |  Keys: %zu  |  FOV: %.0f  |  WASD %.1f m/s",
-                                     f, cnt, curFov, g_freeCamSpeed);
+                            snprintf(sbuf, sizeof(sbuf), "  F%d | K:%zu | FOV:%.0f | Roll:%.0f | %.1fm/s",
+                                     f, cnt, curFov, curRoll, g_freeCamSpeed);
                         } else {
-                            snprintf(sbuf, sizeof(sbuf), "  Frame: %d   |   Keys: %zu   |   FOV: %.0f   |   Path: %s",
-                                     f, cnt, curFov, playOn ? "ON" : "OFF");
+                            snprintf(sbuf, sizeof(sbuf), "  F%d | Keys:%zu | FOV:%.0f | Roll:%.0f | %s",
+                                     f, cnt, curFov, curRoll, playOn ? "ON" : "OFF");
                         }
                         SetWindowTextA(hStatus, sbuf);
                     }
@@ -2266,6 +2426,10 @@ static LRESULT CALLBACK camKeysPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             }
             if (id == kCtlBtnResetFov) {
                 resetManualFov();
+                return 0;
+            }
+            if (id == kCtlBtnResetRoll) {
+                resetManualRoll();
                 return 0;
             }
             break;
@@ -2692,8 +2856,8 @@ static void injectCameraMenuItems(HWND hWnd, HMENU hMainMenu) {
                     HMENU envMenu = GetSubMenu(hMainMenu, i);
                     if (envMenu) {
                         AppendMenuA(envMenu, MF_SEPARATOR, 0, nullptr);
-                        AppendMenuA(envMenu, MF_STRING, kCmdShatterTool,   "&Split Box Mass Object...");
-                        AppendMenuA(envMenu, MF_STRING, kCmdResetEnvXform, "Reset Environment &Transform (0,0,0)");
+                        AppendMenuA(envMenu, MF_STRING, kCmdShatterTool,    "&Split Box Mass Object...");
+                        AppendMenuA(envMenu, MF_STRING, kCmdResetEnvXform,  "Reset Environment &Transform (0,0,0)");
                     }
                     break;
                 }

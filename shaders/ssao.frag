@@ -142,8 +142,8 @@ void main() {
 
                 float rot = noise * 6.2831853;
                 float cR = cos(rot), sR = sin(rot);
-                const float kShadowTexel = 1.0 / 2048.0;
-                const float kPcfRadius = 2.6 * kShadowTexel;
+                const float kShadowTexel = 1.0 / 4096.0;
+                const float kPcfRadius = 2.4 * kShadowTexel;
                 const vec2 poisson[9] = vec2[9](
                     vec2( 0.000,  0.000),
                     vec2( 0.520,  0.180), vec2(-0.480,  0.290),

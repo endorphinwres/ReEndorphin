@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include "endo_file_dialog.h"
 
 namespace EndorphinDefaultFolders {
 
@@ -199,33 +200,63 @@ static void saveSettings() {
 // ============================================================================
 // comdlg32.dll GetOpenFileNameA / GetSaveFileNameA Hook
 // ============================================================================
-static BOOL runRedirectedFileDialog(LPOPENFILENAMEA lpofn, FnGetFileNameA origFn) {
+static BOOL runRedirectedFileDialog(LPOPENFILENAMEA lpofn, FnGetFileNameA origFn, bool isSave) {
     if (!origFn) return FALSE;
-    if (!lpofn || !g_enabled) return origFn(lpofn);
+    if (!lpofn) return origFn(lpofn);
 
     InterlockedIncrement(&g_stats.dialogsIntercepted);
 
-    FolderCat cat = classifyFileDialog(lpofn->lpstrFilter, lpofn->lpstrDefExt, lpofn->lpstrTitle);
+    FolderCat cat = g_enabled
+        ? classifyFileDialog(lpofn->lpstrFilter, lpofn->lpstrDefExt, lpofn->lpstrTitle)
+        : FolderCat::None;
     const std::string& customDir = dirRefForCat(cat);
-    if (cat == FolderCat::None || !dirExistsA(customDir)) {
-        return origFn(lpofn);
+    const bool hasCustomDir = (cat != FolderCat::None && dirExistsA(customDir));
+    if (hasCustomDir) InterlockedIncrement(&g_stats.dialogsRedirected);
+
+    // Use our custom Endorphin-themed (#626675) file picker for all standard single-file
+    // Open/Save dialogs (matching Camera Keyframes & Property Editor 1:1).
+    const bool canUseThemed =
+        (lpofn->Flags & (OFN_ENABLETEMPLATE | OFN_ENABLETEMPLATEHANDLE | OFN_ALLOWMULTISELECT)) == 0;
+    if (canUseThemed) {
+        std::vector<EndorphinFileDialog::QuickPlace> customPlaces;
+        if (dirExistsA(g_dirScenes))       customPlaces.push_back({ "Scenes",       g_dirScenes,       false });
+        if (dirExistsA(g_dirCharacters))   customPlaces.push_back({ "Characters",   g_dirCharacters,   false });
+        if (dirExistsA(g_dirPoses))        customPlaces.push_back({ "Poses",        g_dirPoses,        false });
+        if (dirExistsA(g_dirEnvironments)) customPlaces.push_back({ "Environments", g_dirEnvironments, false });
+
+        auto res = EndorphinFileDialog::showThemedFileDialog(
+            lpofn, isSave, hasCustomDir ? customDir : std::string(), customPlaces);
+        if (res == EndorphinFileDialog::Result::Confirmed) return TRUE;
+        if (res == EndorphinFileDialog::Result::Cancelled) return FALSE;
+        // FallbackWindows -> continue below to native Windows Explorer dialog
     }
 
-    InterlockedIncrement(&g_stats.dialogsRedirected);
+    // Save caller fields so we never leave dangling pointers or mutated flags
+    LPCSTR        origInitialDir = lpofn->lpstrInitialDir;
+    DWORD         origFlags      = lpofn->Flags;
+    LPOFNHOOKPROC origHook       = lpofn->lpfnHook;
 
-    // Save caller fields so we never leave dangling pointers
-    LPCSTR origInitialDir = lpofn->lpstrInitialDir;
-    DWORD  origFlags      = lpofn->Flags;
-    char   savedCwd[MAX_PATH * 2] = {};
-    DWORD  cwdLen = GetCurrentDirectoryA(static_cast<DWORD>(sizeof(savedCwd)), savedCwd);
+    // Upgrade legacy Windows XP-style MFC file dialogs to modern Windows 10/11 Explorer dialog
+    if ((lpofn->Flags & (OFN_ENABLETEMPLATE | OFN_ENABLETEMPLATEHANDLE)) == 0 &&
+        (lpofn->Flags & OFN_ENABLEHOOK) != 0) {
+        lpofn->Flags   &= ~OFN_ENABLEHOOK;
+        lpofn->lpfnHook = nullptr;
+    }
 
-    // Keep a local copy of customDir on the stack for the duration of the modal dialog
+    if (!hasCustomDir) {
+        BOOL res = origFn(lpofn);
+        lpofn->Flags    = origFlags;
+        lpofn->lpfnHook = origHook;
+        return res;
+    }
+
+    char  savedCwd[MAX_PATH * 2] = {};
+    DWORD cwdLen = GetCurrentDirectoryA(static_cast<DWORD>(sizeof(savedCwd)), savedCwd);
+
     std::string dirCopy = customDir;
     lpofn->lpstrInitialDir = dirCopy.c_str();
     lpofn->Flags |= OFN_NOCHANGEDIR;
 
-    // If lpstrFile has a pre-filled filename (or path from an old directory), strip the old directory
-    // and prepend customDir so BOTH classic (OFN_ENABLEHOOK) and Vista+ dialogs obey customDir 100%.
     if (lpofn->lpstrFile && lpofn->nMaxFile > 4) {
         std::string curFile(lpofn->lpstrFile);
         if (!curFile.empty()) {
@@ -250,15 +281,16 @@ static BOOL runRedirectedFileDialog(LPOPENFILENAMEA lpofn, FnGetFileNameA origFn
 
     lpofn->lpstrInitialDir = origInitialDir;
     lpofn->Flags           = origFlags;
+    lpofn->lpfnHook        = origHook;
     return res;
 }
 
 static BOOL WINAPI hook_GetOpenFileNameA(LPOPENFILENAMEA lpofn) {
-    return runRedirectedFileDialog(lpofn, g_origGetOpenFileNameA);
+    return runRedirectedFileDialog(lpofn, g_origGetOpenFileNameA, false);
 }
 
 static BOOL WINAPI hook_GetSaveFileNameA(LPOPENFILENAMEA lpofn) {
-    return runRedirectedFileDialog(lpofn, g_origGetSaveFileNameA);
+    return runRedirectedFileDialog(lpofn, g_origGetSaveFileNameA, true);
 }
 
 static uint8_t* allocLocalTramp(size_t bytes) {
@@ -537,6 +569,7 @@ static void onSetMenu(HWND hWnd, HMENU hMenu) {
     if (!hWnd || !IsWindow(hWnd) || !hMenu) return;
     g_mainHwnd = hWnd;
     g_stats.wndHooked = true;
+    EndorphinFileDialog::installStdDialogThemer();
     injectDefaultFoldersMenu(hWnd, hMenu);
 }
 

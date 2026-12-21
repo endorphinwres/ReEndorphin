@@ -214,9 +214,13 @@ static BOOL runRedirectedFileDialog(LPOPENFILENAMEA lpofn, FnGetFileNameA origFn
     if (hasCustomDir) InterlockedIncrement(&g_stats.dialogsRedirected);
 
     // Use our custom Endorphin-themed (#626675) file picker for all standard single-file
-    // Open/Save dialogs (matching Camera Keyframes & Property Editor 1:1).
+    // Open/Save dialogs (including Scene Save As, whose OFN_ENABLETEMPLATE only adds the
+    // optional unchecked "Bake data" box — users can click "Windows..." if they ever need Bake).
+    const bool isSceneSaveAs = isSave &&
+        (classifyFileDialog(lpofn->lpstrFilter, lpofn->lpstrDefExt, lpofn->lpstrTitle) == FolderCat::Scenes);
     const bool canUseThemed =
-        (lpofn->Flags & (OFN_ENABLETEMPLATE | OFN_ENABLETEMPLATEHANDLE | OFN_ALLOWMULTISELECT)) == 0;
+        ((lpofn->Flags & OFN_ALLOWMULTISELECT) == 0) &&
+        (isSceneSaveAs || (lpofn->Flags & (OFN_ENABLETEMPLATE | OFN_ENABLETEMPLATEHANDLE)) == 0);
     if (canUseThemed) {
         std::vector<EndorphinFileDialog::QuickPlace> customPlaces;
         if (dirExistsA(g_dirScenes))       customPlaces.push_back({ "Scenes",       g_dirScenes,       false });

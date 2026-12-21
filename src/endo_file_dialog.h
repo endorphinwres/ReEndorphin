@@ -27,10 +27,17 @@ struct FilterSpec {
     std::vector<std::string> patterns; // lowercase extensions like ".fbx", or "*" for all
 };
 
+enum class SortCol : int {
+    Name = 0,
+    Size = 1,
+    Date = 2
+};
+
 struct FileEntry {
     std::string name;
     bool        isDir = false;
     uint64_t    size  = 0;
+    uint64_t    modTimeRaw = 0;
     SYSTEMTIME  modTime = {};
 };
 
@@ -167,6 +174,8 @@ struct DialogState {
     std::vector<QuickPlace> places;
     std::vector<FileEntry>  entries;
     std::string             searchText;
+    SortCol                 sortCol    = SortCol::Name;
+    bool                    sortAsc    = true;
     std::string             resultPath;
     Result                  result     = Result::Cancelled;
     bool                    done       = false;
@@ -219,6 +228,63 @@ static constexpr int kIdLblPath  = 612;
 static constexpr int kIdLblFind  = 613;
 static constexpr int kIdLblName  = 614;
 static constexpr int kIdLblType  = 615;
+static constexpr int kIdSortName = 616;
+static constexpr int kIdSortSize = 617;
+static constexpr int kIdSortDate = 618;
+
+static SortCol g_savedSortCol = SortCol::Name;
+static bool    g_savedSortAsc = true;
+static bool    g_sortPrefLoaded = false;
+
+static std::string getSortIniPath() {
+    char exe[MAX_PATH] = {};
+    if (GetModuleFileNameA(nullptr, exe, MAX_PATH) == 0) return "";
+    std::string p(exe);
+    size_t sl = p.find_last_of("\\/");
+    if (sl == std::string::npos) return "";
+    return p.substr(0, sl + 1) + "reendo_folders.ini";
+}
+
+static void loadSortPref() {
+    if (g_sortPrefLoaded) return;
+    g_sortPrefLoaded = true;
+    std::string ini = getSortIniPath();
+    if (ini.empty()) return;
+    int col = GetPrivateProfileIntA("FileDialog", "SortCol", 0, ini.c_str());
+    int asc = GetPrivateProfileIntA("FileDialog", "SortAsc", 1, ini.c_str());
+    if (col < 0 || col > 2) col = 0;
+    g_savedSortCol = static_cast<SortCol>(col);
+    g_savedSortAsc = (asc != 0);
+}
+
+static void saveSortPref(SortCol col, bool asc) {
+    g_savedSortCol = col;
+    g_savedSortAsc = asc;
+    std::string ini = getSortIniPath();
+    if (ini.empty()) return;
+    char cb[8], ab[8];
+    snprintf(cb, sizeof(cb), "%d", static_cast<int>(col));
+    snprintf(ab, sizeof(ab), "%d", asc ? 1 : 0);
+    WritePrivateProfileStringA("FileDialog", "SortCol", cb, ini.c_str());
+    WritePrivateProfileStringA("FileDialog", "SortAsc", ab, ini.c_str());
+}
+
+static void updateSortHeaders(DialogState* st) {
+    if (!st || !st->hwnd) return;
+    const char* arrow = st->sortAsc ? " ^" : " v";
+    std::string sName = "Name";
+    std::string sSize = "Size";
+    std::string sDate = "Date modified";
+    if (st->sortCol == SortCol::Name) sName += arrow;
+    if (st->sortCol == SortCol::Size) sSize += arrow;
+    if (st->sortCol == SortCol::Date) sDate += arrow;
+    SetDlgItemTextA(st->hwnd, kIdSortName, sName.c_str());
+    SetDlgItemTextA(st->hwnd, kIdSortSize, sSize.c_str());
+    SetDlgItemTextA(st->hwnd, kIdSortDate, sDate.c_str());
+    InvalidateRect(GetDlgItem(st->hwnd, kIdSortName), nullptr, TRUE);
+    InvalidateRect(GetDlgItem(st->hwnd, kIdSortSize), nullptr, TRUE);
+    InvalidateRect(GetDlgItem(st->hwnd, kIdSortDate), nullptr, TRUE);
+}
 
 static void populateFileList(DialogState* st) {
     if (!st || !st->hwnd) return;
@@ -243,6 +309,8 @@ static void populateFileList(DialogState* st) {
             fe.name  = std::move(nm);
             fe.isDir = isDir;
             fe.size  = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | static_cast<uint64_t>(fd.nFileSizeLow);
+            fe.modTimeRaw = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
+                            static_cast<uint64_t>(fd.ftLastWriteTime.dwLowDateTime);
             FILETIME lft = {};
             FileTimeToLocalFileTime(&fd.ftLastWriteTime, &lft);
             FileTimeToSystemTime(&lft, &fe.modTime);
@@ -251,8 +319,26 @@ static void populateFileList(DialogState* st) {
         FindClose(hFind);
     }
 
-    std::sort(st->entries.begin(), st->entries.end(), [](const FileEntry& a, const FileEntry& b) {
-        if (a.isDir != b.isDir) return a.isDir > b.isDir;
+    const SortCol sortCol = st->sortCol;
+    const bool    sortAsc = st->sortAsc;
+    std::sort(st->entries.begin(), st->entries.end(), [sortCol, sortAsc](const FileEntry& a, const FileEntry& b) {
+        if (sortCol == SortCol::Name) {
+            if (a.isDir != b.isDir) return a.isDir > b.isDir;
+            int cmp = _stricmp(a.name.c_str(), b.name.c_str());
+            return sortAsc ? (cmp < 0) : (cmp > 0);
+        }
+        // When sorting by Date or Size, put files first so the most recent / largest scenes
+        // appear immediately at the top instead of buried underneath subfolders.
+        if (a.isDir != b.isDir) return a.isDir < b.isDir;
+        if (sortCol == SortCol::Date) {
+            if (a.modTimeRaw != b.modTimeRaw) {
+                return sortAsc ? (a.modTimeRaw < b.modTimeRaw) : (a.modTimeRaw > b.modTimeRaw);
+            }
+        } else if (sortCol == SortCol::Size) {
+            if (a.size != b.size) {
+                return sortAsc ? (a.size < b.size) : (a.size > b.size);
+            }
+        }
         return _stricmp(a.name.c_str(), b.name.c_str()) < 0;
     });
 
@@ -372,11 +458,22 @@ static void layoutControls(DialogState* st) {
     MoveWindow(GetDlgItem(st->hwnd, kIdLblFind),  pathX + pathW + 8, topY, 40, 22, TRUE);
     MoveWindow(GetDlgItem(st->hwnd, kIdEditFind), W - 10 - findW, topY, findW, 22, TRUE);
 
-    int listY = topY + 30;
+    int hdrY  = topY + 28;
+    int hdrH  = 20;
+    int listY = hdrY + hdrH;
     int botH  = 92;
+    int listW = W - 20;
     int listH = std::max(100, H - listY - botH);
 
-    MoveWindow(GetDlgItem(st->hwnd, kIdFiles), 10, listY, W - 20, listH, TRUE);
+    int sbW   = GetSystemMetrics(SM_CXVSCROLL);
+    int dateW = 108 + sbW + 8;
+    int sizeW = 68 + 4;
+    int nameW = std::max(80, listW - dateW - sizeW);
+
+    MoveWindow(GetDlgItem(st->hwnd, kIdSortName), 10,                 hdrY, nameW, hdrH, TRUE);
+    MoveWindow(GetDlgItem(st->hwnd, kIdSortSize), 10 + nameW,         hdrY, sizeW, hdrH, TRUE);
+    MoveWindow(GetDlgItem(st->hwnd, kIdSortDate), 10 + nameW + sizeW, hdrY, dateW, hdrH, TRUE);
+    MoveWindow(GetDlgItem(st->hwnd, kIdFiles),    10, listY, listW, listH, TRUE);
 
     int row1Y = listY + listH + 8;
     int row2Y = row1Y + 26;
@@ -399,9 +496,14 @@ static void drawOwnerButton(DialogState* st, const DRAWITEMSTRUCT* dis) {
     HDC hdc = dis->hDC;
     RECT rc = dis->rcItem;
     bool pressed  = (dis->itemState & ODS_SELECTED) != 0;
-    bool isAccent = (dis->CtlID == kIdBtnOk);
+    bool isHdr    = (dis->CtlID == kIdSortName || dis->CtlID == kIdSortSize || dis->CtlID == kIdSortDate);
+    bool isHdrAct = (dis->CtlID == kIdSortName && st->sortCol == SortCol::Name) ||
+                    (dis->CtlID == kIdSortSize && st->sortCol == SortCol::Size) ||
+                    (dis->CtlID == kIdSortDate && st->sortCol == SortCol::Date);
+    bool isAccent = (dis->CtlID == kIdBtnOk) || isHdrAct;
     HBRUSH br = isAccent ? (pressed ? st->brAccentHi : st->brAccent)
-                         : (pressed ? st->brBtnHot   : st->brBtnFace);
+                         : (isHdr ? (pressed ? st->brListBg : st->brBtnHot)
+                                  : (pressed ? st->brBtnHot : st->brBtnFace));
     FillRect(hdc, &rc, br);
 
     HPEN hi = CreatePen(PS_SOLID, 1, pressed ? kColBevelLo : kColBevelHi);
@@ -421,10 +523,24 @@ static void drawOwnerButton(DialogState* st, const DRAWITEMSTRUCT* dis) {
     char txt[64] = {};
     GetWindowTextA(dis->hwndItem, txt, static_cast<int>(sizeof(txt)));
     SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, kColText);
+    SetTextColor(hdc, (isHdr && !isHdrAct) ? kColTextMuted : kColText);
     HGDIOBJ of = SelectObject(hdc, isAccent ? st->fontBold : st->fontUi);
     if (pressed) OffsetRect(&rc, 1, 1);
-    DrawTextA(hdc, txt, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if (isHdr) {
+        UINT align = DT_LEFT;
+        if (dis->CtlID == kIdSortName) {
+            rc.left += 8;
+        } else if (dis->CtlID == kIdSortSize) {
+            rc.right -= 6;
+            align = DT_RIGHT;
+        } else if (dis->CtlID == kIdSortDate) {
+            rc.right -= (GetSystemMetrics(SM_CXVSCROLL) + 8);
+            align = DT_RIGHT;
+        }
+        DrawTextA(hdc, txt, -1, &rc, align | DT_VCENTER | DT_SINGLELINE);
+    } else {
+        DrawTextA(hdc, txt, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
     SelectObject(hdc, of);
 }
 
@@ -657,6 +773,22 @@ static LRESULT CALLBACK dlgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             }
             return 0;
         }
+        if (id == kIdSortName || id == kIdSortSize || id == kIdSortDate) {
+            SortCol clicked = (id == kIdSortName) ? SortCol::Name
+                            : (id == kIdSortSize) ? SortCol::Size
+                                                  : SortCol::Date;
+            if (st->sortCol == clicked) {
+                st->sortAsc = !st->sortAsc;
+            } else {
+                st->sortCol = clicked;
+                // Name defaults A-Z; Date defaults newest-first; Size defaults largest-first
+                st->sortAsc = (clicked == SortCol::Name);
+            }
+            saveSortPref(st->sortCol, st->sortAsc);
+            updateSortHeaders(st);
+            populateFileList(st);
+            return 0;
+        }
         if (id == kIdEditFind && code == EN_CHANGE) {
             char fbuf[128] = {};
             GetDlgItemTextA(hwnd, kIdEditFind, fbuf, static_cast<int>(sizeof(fbuf)));
@@ -710,9 +842,12 @@ static Result showThemedFileDialog(LPOPENFILENAMEA lpofn,
                                    const std::vector<QuickPlace>& customPlaces) {
     if (!lpofn) return Result::FallbackWindows;
 
+    loadSortPref();
     DialogState st;
-    st.ofn    = lpofn;
-    st.isSave = isSave;
+    st.ofn     = lpofn;
+    st.isSave  = isSave;
+    st.sortCol = g_savedSortCol;
+    st.sortAsc = g_savedSortAsc;
     st.title  = (lpofn->lpstrTitle && lpofn->lpstrTitle[0])
                     ? lpofn->lpstrTitle
                     : (isSave ? "Save File" : "Open File");
@@ -844,6 +979,10 @@ static Result showThemedFileDialog(LPOPENFILENAMEA lpofn,
     mk("STATIC",   "Find:",      SS_CENTERIMAGE | SS_RIGHT, 0, kIdLblFind);
     mk("EDIT",     "",           ES_AUTOHSCROLL | WS_BORDER, 0, kIdEditFind);
 
+    mk("BUTTON",   "Name",          BS_OWNERDRAW, 0, kIdSortName);
+    mk("BUTTON",   "Size",          BS_OWNERDRAW, 0, kIdSortSize);
+    mk("BUTTON",   "Date modified", BS_OWNERDRAW, 0, kIdSortDate);
+
     HWND hFiles = mk("LISTBOX", "", LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_BORDER, 0, kIdFiles);
     SendMessageA(hFiles, LB_SETITEMHEIGHT, 0, 20);
 
@@ -863,6 +1002,7 @@ static Result showThemedFileDialog(LPOPENFILENAMEA lpofn,
     mk("BUTTON", "Cancel",                 BS_OWNERDRAW, 0, kIdBtnCanc);
 
     layoutControls(&st);
+    updateSortHeaders(&st);
     populateFileList(&st);
 
     bool ownerWasEnabled = false;
@@ -873,7 +1013,13 @@ static Result showThemedFileDialog(LPOPENFILENAMEA lpofn,
 
     ShowWindow(st.hwnd, SW_SHOW);
     SetForegroundWindow(st.hwnd);
-    SetFocus(GetDlgItem(st.hwnd, kIdEditFind));
+    if (isSave) {
+        HWND hName = GetDlgItem(st.hwnd, kIdEditName);
+        SetFocus(hName);
+        SendMessageA(hName, EM_SETSEL, 0, -1);
+    } else {
+        SetFocus(GetDlgItem(st.hwnd, kIdEditFind));
+    }
 
     MSG msg = {};
     while (!st.done && GetMessageA(&msg, nullptr, 0, 0) > 0) {

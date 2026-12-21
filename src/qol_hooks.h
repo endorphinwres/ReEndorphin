@@ -769,6 +769,7 @@ static constexpr uintptr_t kAddrDocLoadScene     = 0x00466A30; // __thiscall int
 static constexpr uintptr_t kAddrDocOnSave        = 0x004666E0; // __thiscall int(CEndorphinDoc*, const char*) [RET 4]
 static constexpr uintptr_t kAddrDocOnNew         = 0x00466970; // __thiscall int(CEndorphinDoc*)
 static constexpr uintptr_t kAddrDocOnNewTemplate = 0x00467050; // __thiscall int(CEndorphinDoc*, uint32_t) [RET 4]
+static constexpr uintptr_t kAddrReloadCharacter  = 0x00436130; // __thiscall void(CMainFrame*)
 static constexpr uintptr_t kAddrStartSimulation  = 0x004F28E0; // __thiscall void(void*, int) [RET 4]
 static constexpr uintptr_t kAddrAppOnIdle        = 0x00465010; // __thiscall int(CWinApp*, long) [RET 4]
 static constexpr uintptr_t kAddrSetSelection     = 0x00469000; // __thiscall void(VMCSEngine*, void* vec, int flag) [RET 8]
@@ -834,6 +835,7 @@ static FnThisCStrRetInt  g_origDocLoadScene     = nullptr;
 static FnThisCStrRetInt  g_origDocOnSave        = nullptr;
 static FnThisRetInt      g_origDocOnNew         = nullptr;
 static FnThisU32RetInt   g_origDocOnNewTemplate = nullptr;
+static FnThisVoid        g_origReloadCharacter  = nullptr;
 static FnThisInt         g_origStartSimulation  = nullptr;
 static FnThisLongRetInt  g_origAppOnIdle        = nullptr;
 static FnSetSelection    g_origSetSelection     = nullptr;
@@ -1364,6 +1366,22 @@ static int __fastcall hook_DocOnNewTemplate(void* doc, void* /*edx*/, uint32_t t
         onNewSceneLoaded("");
     }
     return res;
+}
+
+// ---- Hook 9b: CMainFrame::OnReloadCharacter (0x00436130) ----
+// Reload Character saves to a temp .els, tears down the world (World::setState(0)),
+// reloads the scene directly (bypassing DocLoadScene), and shows a modal "Character has been
+// reloaded." MessageBox which pumps OnIdle BEFORE starting poses finish evaluating!
+// Wrapping it in g_inDocLifecycle and refreshing g_sceneLoadTickMs prevents hook_UndoClearAll
+// and hook_AppOnIdle from calling FUN_00469800 -> World::syncPoses and wiping poses to T-pose.
+static void __fastcall hook_ReloadCharacter(void* frame, void* /*edx*/) {
+    g_inDocLifecycle++;
+    g_origReloadCharacter(frame, nullptr);
+    g_inDocLifecycle--;
+    uint64_t now = GetTickCount64();
+    g_sceneLoadTickMs = now;
+    g_lastAutosaveMs  = now;
+    g_undoHistory.clearAll();
 }
 
 // ---- Hook 10: OnSaveDocument (0x004666E0) -> Pre-Save Rolling Backup ----
@@ -1948,12 +1966,20 @@ static void install(HMODULE selfDll, MatchFn matchBytes, DetourFn writeJumpDetou
     static const uint8_t kSigUndoPushCmd[5]   = { 0x53, 0x55, 0x56, 0x8B, 0xF1 };
     static const uint8_t kSigStdPrologue[5]   = { 0x55, 0x8B, 0xEC, 0x6A, 0xFF };
     static const uint8_t kSigAppOnIdle[6]     = { 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00 };
+    static const uint8_t kSigReloadChar[5]    = { 0x55, 0x8D, 0x6C, 0x24, 0x98 };
     static const uint8_t kSigSetSelection[8]  = { 0x8B, 0x44, 0x24, 0x08, 0x8B, 0x54, 0x24, 0x04 };
 
     if (matchBytes(kAddrSetSelection, kSigSetSelection, 8)) {
         void* trSel = nullptr;
         if (writeJumpDetour(kAddrSetSelection, reinterpret_cast<void*>(&hook_SetSelection), 8, &trSel)) {
             g_origSetSelection = reinterpret_cast<FnSetSelection>(trSel);
+        }
+    }
+
+    if (matchBytes(kAddrReloadCharacter, kSigReloadChar, 5)) {
+        void* trReload = nullptr;
+        if (writeJumpDetour(kAddrReloadCharacter, reinterpret_cast<void*>(&hook_ReloadCharacter), 5, &trReload)) {
+            g_origReloadCharacter = reinterpret_cast<FnThisVoid>(trReload);
         }
     }
 

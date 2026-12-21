@@ -2106,6 +2106,14 @@ void APIENTRY vk_glClear(GLbitfield mask) {
 void APIENTRY vk_glViewport(GLint x, GLint y, GLsizei w, GLsizei h) {
     ScopedLock lk;
     if (!g_curCtx) return;
+    if (g_movieCaptureActive && g_movieCaptureW > 0 && g_movieCaptureH > 0 &&
+        x == 0 && y == 0 && w > 150 && h > 150) {
+        g_curCtx->vpX = 0; g_curCtx->vpY = 0;
+        g_curCtx->vpW = (int)g_movieCaptureW;
+        g_curCtx->vpH = (int)g_movieCaptureH;
+        g_curCtx->vpExplicit = true;
+        return;
+    }
     g_curCtx->vpX = x; g_curCtx->vpY = y;
     g_curCtx->vpW = std::max((int)w, 1);
     g_curCtx->vpH = std::max((int)h, 1);
@@ -2115,6 +2123,13 @@ void APIENTRY vk_glViewport(GLint x, GLint y, GLsizei w, GLsizei h) {
 void APIENTRY vk_glScissor(GLint x, GLint y, GLsizei w, GLsizei h) {
     ScopedLock lk;
     if (!g_curCtx) return;
+    if (g_movieCaptureActive && g_movieCaptureW > 0 && g_movieCaptureH > 0 &&
+        x == 0 && y == 0 && w > 150 && h > 150) {
+        g_curCtx->scX = 0; g_curCtx->scY = 0;
+        g_curCtx->scW = (int)g_movieCaptureW;
+        g_curCtx->scH = (int)g_movieCaptureH;
+        return;
+    }
     g_curCtx->scX = x; g_curCtx->scY = y;
     g_curCtx->scW = std::max((int)w, 0);
     g_curCtx->scH = std::max((int)h, 0);

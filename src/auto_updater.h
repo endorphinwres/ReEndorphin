@@ -19,7 +19,7 @@
 #include <string>
 
 #ifndef REENDO_VERSION
-#define REENDO_VERSION "2.8.1"
+#define REENDO_VERSION "2.8.2"
 #endif
 
 namespace EndorphinUpdater {

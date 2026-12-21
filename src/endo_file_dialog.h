@@ -1296,7 +1296,8 @@ static LRESULT CALLBACK themedStdDlgSubclassProc(HWND hwnd, UINT msg, WPARAM wPa
         FillRect(reinterpret_cast<HDC>(wParam), &rc, g_dlgBrBg);
         return 1;
     }
-    if (msg == WM_PAINT && GetDlgItem(hwnd, 0xFFFF) != nullptr) {
+    if (msg == WM_PAINT && GetDlgItem(hwnd, 0xFFFF) != nullptr &&
+        GetDlgItem(hwnd, 0x02C6) == nullptr && GetDlgItem(hwnd, 0x02C8) == nullptr) {
         // Standard Win32 MessageBox paints a bright white footer strip in WM_PAINT;
         // paint clean #626675 across the whole dialog instead (icon/text/buttons are child controls).
         PAINTSTRUCT ps;
@@ -1329,16 +1330,17 @@ static LRESULT CALLBACK themedStdDlgSubclassProc(HWND hwnd, UINT msg, WPARAM wPa
 }
 
 static LRESULT CALLBACK dlgCbtHookProc(int code, WPARAM wParam, LPARAM lParam) {
-    if (code == HCBT_ACTIVATE || code == HCBT_CREATEWND) {
+    // Only inspect on HCBT_ACTIVATE (during HCBT_CREATEWND the dialog title and child controls
+    // aren't populated yet, which let ChooseColor slip past the title/ID check!).
+    if (code == HCBT_ACTIVATE) {
         HWND hwnd = reinterpret_cast<HWND>(wParam);
         if (hwnd && IsWindow(hwnd) && !GetPropA(hwnd, "ReEndoOrigDlgProc")) {
             char cls[32] = {};
             if (GetClassNameA(hwnd, cls, static_cast<int>(sizeof(cls))) > 0 && strcmp(cls, "#32770") == 0) {
-                // Skip Windows ChooseColor dialog (has custom colour spectrum) & Explorer file dialogs
-                char title[64] = {};
-                GetWindowTextA(hwnd, title, static_cast<int>(sizeof(title)));
-                if (_stricmp(title, "Color") != 0 && _stricmp(title, "Colour") != 0 &&
-                    GetDlgItem(hwnd, 0x0470) == nullptr /* not comdlg32 OFN */) {
+                // Skip Explorer Open/Save file dialogs (0x0470); ChooseColor IS themed safely
+                // because WM_PAINT skips ChooseColor (0x02C6/0x02C8) so all colour swatches & spectrum render!
+                bool isComDlgFile = (GetDlgItem(hwnd, 0x0470) != nullptr);
+                if (!isComDlgFile) {
                     if (!g_dlgBrBg)   g_dlgBrBg   = CreateSolidBrush(kColBg);
                     if (!g_dlgBrEdit) g_dlgBrEdit = CreateSolidBrush(kColEditBg);
                     if (!g_dlgBrList) g_dlgBrList = CreateSolidBrush(kColListBg);
@@ -1348,6 +1350,7 @@ static LRESULT CALLBACK dlgCbtHookProc(int code, WPARAM wParam, LPARAM lParam) {
                         SetPropA(hwnd, "ReEndoOrigDlgProc", reinterpret_cast<HANDLE>(prev));
                         applyDarkTitleBar(hwnd);
                         EnumChildWindows(hwnd, themeChildControlsProc, 0);
+                        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
                     }
                 }
             }

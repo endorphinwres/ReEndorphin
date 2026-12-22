@@ -8,6 +8,39 @@ AI was used to make this as it would not be possible otherwise
 
 ---
 
+## How to Download & Install
+
+> [!IMPORTANT]
+> **Do NOT click the green `<> Code` -> `Download ZIP` button!** That only downloads the raw source code and will not work. Use the download link below instead.
+
+### 1. Download
+- **Direct download (recommended):** [**Download ReEndorphin-Release.zip (Latest)**](https://github.com/endorphinwres/ReEndorphin/releases/latest/download/ReEndorphin-Release.zip)
+- **Or via Releases:** Go to the [**Releases page**](https://github.com/endorphinwres/ReEndorphin/releases/latest), scroll down to **Assets**, and click **`ReEndorphin-Release.zip`**.
+
+### 2. Extract the ZIP
+- Right-click `ReEndorphin-Release.zip` and choose **Extract All...** (do **not** drag files straight from inside the unopened zip if you're unsure — extract it first).
+
+### 3. Open your Endorphin `bin` folder
+Find the folder that contains **`endorphin.exe`**:
+- **Easiest way:** Right-click your Endorphin desktop or Start Menu shortcut and click **Open file location**.
+- **Default location:**
+  ```text
+  C:\Program Files (x86)\NaturalMotion\endorphin Learning Edition 2.7.1\bin\
+  ```
+
+### 4. Copy the files into `bin`
+Copy **all 4 extracted files** directly into the **`bin`** folder, right next to **`endorphin.exe`** (not the outer folder):
+- `opengl32.dll`
+- `ReEndo_GettingStarted.html`
+- `ReEndo_Logo.png`
+- `ReEndo.ico`
+
+### 5. Launch Endorphin
+- Open Endorphin normally — you're done! Future updates will automatically notify and update themselves when you open Endorphin.
+- **To uninstall:** Simply delete those 4 files from your `bin` folder. `endorphin.exe` is never modified on disk.
+
+---
+
 ## What ReEndo Fixes
 
 ### 1. Native Vulkan 1.1+ Viewport Renderer (`vk_backend.cpp`, `gl_frontend.cpp`)
@@ -56,19 +89,6 @@ Gives imported `.obj` 3D models (`NMData::GraphicData` / `Geometry::MeshType`) f
 Speeds up heavy multi-body collision islands (where characters + props merge into one huge constraint matrix):
 - **Vtable hooks on `keaMatrix_pcSparse_SSE`** (`factorize` at `0x00801C70`, `solveUnit` at `0x00801840`): Replaces 2002 SSE1 / x87 single-threaded sparse Cholesky factorization and multi-RHS triangular solves with zero-spill 256-bit **AVX2+FMA3** Structure-of-Arrays (SoA) kernels (with automatic SSE2 fallback on older CPUs).
 - **Multi-core giant-island parallelization**: Splits large single-island factorize panels and `solveUnit` RHS strips across up to 6 CPU cores via a lock-free warm-spinning thread pool (`KarmaThreadPool`), keeping exact FP32 physics accuracy (`maxDiff = 0.0`).
-
----
-
-## Installation
-
-1. Download **`ReEndorphin-Release.zip`** from the [Releases](https://github.com/endorphinwres/ReEndorphin/releases) page and extract it (or build from source — see [Building](#building)).
-2. Open your Endorphin installation folder and go into its **`bin`** subfolder (the folder where `endorphin.exe` is located):
-   - **Default path:** `C:\Program Files (x86)\NaturalMotion\endorphin Learning Edition 2.7.1\bin\`
-   - **Quick way to find it:** Right-click your Endorphin shortcut and click **Open file location** to jump straight into the `bin` folder.
-3. Place all 4 extracted files (`opengl32.dll`, `ReEndo_GettingStarted.html`, `ReEndo_Logo.png`, and `ReEndo.ico`) directly into that **`bin`** folder next to `endorphin.exe` (not the outer install folder).
-4. Launch Endorphin normally.
-
-To uninstall, simply delete those 4 files from your Endorphin `bin` folder. `endorphin.exe` is never modified on disk.
 
 ---
 

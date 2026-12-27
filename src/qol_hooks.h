@@ -844,6 +844,7 @@ static FnSetSelection    g_origSetSelection     = nullptr;
 static SnapshotUndoHistory  g_undoHistory;
 static RollingBackupManager g_backupMgr;
 static std::string          g_tempUndoDir;
+static std::string          g_preSimRecoveryPath;
 static std::string          g_currentScenePath;
 static bool                 g_inSnapshotRestore  = false;
 static bool                 g_inSilentSave       = false;
@@ -1314,9 +1315,17 @@ static void __fastcall hook_UndoClearAll(void* mgr, void* /*edx*/) {
 }
 
 // ---- Hook 7, 8, 9: Document Lifecycle (Load / New / NewFromTemplate) ----
+static void clearPreSimRecoverySnapshot() {
+    if (!g_preSimRecoveryPath.empty()) {
+        DeleteFileA(g_preSimRecoveryPath.c_str());
+        g_preSimRecoveryPath.clear();
+    }
+}
+
 static void onNewSceneLoaded(const char* pathOpt) {
     g_currentScenePath = (pathOpt && pathOpt[0]) ? pathOpt : getActiveScenePath();
     g_backupMgr.resetSceneTracking();
+    clearPreSimRecoverySnapshot();
     uint64_t now = GetTickCount64();
     g_lastAutosaveMs   = now;
     g_sceneLoadTickMs  = now;
@@ -1382,20 +1391,13 @@ static void __fastcall hook_ReloadCharacter(void* frame, void* /*edx*/) {
     g_sceneLoadTickMs = now;
     g_lastAutosaveMs  = now;
     g_undoHistory.clearAll();
+    clearPreSimRecoverySnapshot();
 }
 
-// ---- Hook 10: OnSaveDocument (0x004666E0) -> Pre-Save Rolling Backup ----
+// ---- Hook 10: OnSaveDocument (0x004666E0) ----
 static int __fastcall hook_DocOnSave(void* doc, void* /*edx*/, const char* path) {
     uint64_t existingSz = (path && path[0]) ? getFileSizeBytesA(path) : 0;
     bool heavy = isHeavyScene() || (existingSz >= (4ULL * 1024ULL * 1024ULL));
-    if (!heavy && g_cfg.maxBackups > 0 && path && path[0] && fileExistsA(path)) {
-        uint32_t pruned = 0;
-        if (g_backupMgr.backupFromFile(path, path, "presave", nullptr, &pruned)) {
-            InterlockedIncrement(&g_stats.cleanBackupsSaved);
-            InterlockedIncrement(&g_stats.preSaveBackups);
-            if (pruned > 0) InterlockedExchangeAdd(&g_stats.backupsPruned, static_cast<LONG>(pruned));
-        }
-    }
     // Free cached collision BVHs before heavy XML serialization so 32-bit endorphin.exe has max VA headroom
     if (heavy && g_onBeforeHeavySaveCb) {
         g_onBeforeHeavySaveCb();
@@ -1412,47 +1414,56 @@ static int __fastcall hook_DocOnSave(void* doc, void* /*edx*/, const char* path)
     return res;
 }
 
-// Helper: take a clean rolling backup (reusing fresh baseline file when possible for near-zero latency)
-static bool takeCleanBackup(const char* tag, volatile LONG* categoryCounter, bool allowPoseExit) {
-    if (g_cfg.maxBackups == 0 || !isSceneLoaded() || isAnySimRunning()) return false;
-    if (!allowPoseExit && isActivePoseSelected()) return false;
-    std::string scenePath = getActiveScenePath();
-    uint32_t pruned = 0;
-    bool written = false;
+// Atomically capture the live scene into a single %TEMP% pre-sim recovery snapshot.
+// Never touches the user's .els file or creates a ReEndo_Backups folder; only copied out
+// if Endorphin actually crashes and the user chooses "Yes" in Crash Recovery.
+static bool savePreSimRecoverySnapshot() {
+    if (!isSceneLoaded() || g_tempUndoDir.empty()) return false;
+    ensureDirA(g_tempUndoDir);
+    std::string tmpPath  = g_tempUndoDir + "\\presim_recovery.tmp.els";
+    std::string destPath = g_tempUndoDir + "\\presim_recovery.els";
+    DeleteFileA(tmpPath.c_str());
 
-    // Fast path: if baseline is fresh and on disk, copy it directly without re-serializing!
-    const SnapshotEntry& base = g_undoHistory.lastBaseline();
-    if (!g_undoHistory.baselineDirty() && base.valid()) {
-        written = g_backupMgr.backupFromFile(base.path, scenePath, tag, nullptr, &pruned);
-    } else {
-        auto saveFn = allowPoseExit ? saveSceneSilentAllowPoseExit : saveSceneSilentPreservingState;
-        written = g_backupMgr.backupLiveScene(g_tempUndoDir, scenePath, tag, saveFn, nullptr, &pruned);
+    if (!saveSceneSilentAllowPoseExit(tmpPath) || getFileSizeBytesA(tmpPath) < 512ULL) {
+        DeleteFileA(tmpPath.c_str());
+        return false;
     }
 
-    if (written) {
-        InterlockedIncrement(&g_stats.cleanBackupsSaved);
-        if (categoryCounter) InterlockedIncrement(categoryCounter);
-        if (pruned > 0) InterlockedExchangeAdd(&g_stats.backupsPruned, static_cast<LONG>(pruned));
+    if (!MoveFileExA(tmpPath.c_str(), destPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
+        if (!CopyFileA(tmpPath.c_str(), destPath.c_str(), FALSE)) {
+            DeleteFileA(tmpPath.c_str());
+            return false;
+        }
+        DeleteFileA(tmpPath.c_str());
     }
-    return written;
+
+    g_preSimRecoveryPath = destPath;
+    InterlockedIncrement(&g_stats.cleanBackupsSaved);
+    InterlockedIncrement(&g_stats.preSimBackups);
+    return true;
 }
 
-// ---- Hook 11: StartSimulation (0x004F28E0) -> Clean Pre-Simulation Backup ----
+// ---- Hook 11: StartSimulation (0x004F28E0) -> Always Capture Clean Pre-Sim Temp Snapshot ----
 static void __fastcall hook_StartSimulation(void* self, void* /*edx*/, int param2) {
-    if (!g_inSnapshotRestore && !g_inSilentSave && isSceneLoaded() && !isAnySimRunning() && !isHeavyScene()) {
-        // Refresh baseline if edits happened right before clicking Simulate (sim exits pose edit anyway)
-        if (g_undoHistory.baselineDirty()) {
+    if (!g_inSnapshotRestore && !g_inSilentSave && isSceneLoaded()) {
+        // If playback (rt+0x150) or Active Pose live preview (rt+0x290) is active, stop it first
+        // (StartSimulation calls the exact same StopPlaybackSim at 0x004F292A anyway) so the
+        // pre-sim snapshot always succeeds even when hitting Ctrl+Space straight from Active Pose!
+        if (isAnySimRunning()) {
+            stopSimIfRunning();
+        }
+        // Always capture the live pre-sim recovery snapshot (even on heavy scenes >= 4 MB)
+        savePreSimRecoverySnapshot();
+
+        // Keep undo baseline updated on light scenes
+        if (!isHeavyScene() && g_undoHistory.baselineDirty()) {
             g_undoHistory.refreshBaselineIfDirty(saveSceneSilentAllowPoseExit, GetTickCount64(), 0);
         }
-        if (!isHeavyScene() && isSceneDirty()) {
-            takeCleanBackup("presim", &g_stats.preSimBackups, true);
-        }
-        g_lastAutosaveMs = GetTickCount64();
     }
     g_origStartSimulation(self, nullptr, param2);
 }
 
-// ---- Hook 12: CWinApp::OnIdle (0x00465010) -> Baseline Refresh & Periodic Autosave ----
+// ---- Hook 12: CWinApp::OnIdle (0x00465010) -> Undo Baseline Refresh ----
 static int __fastcall hook_AppOnIdle(void* app, void* /*edx*/, long lCount) {
     if (lCount == 0 && g_inDocLifecycle == 0 && !g_inSnapshotRestore && !g_inSilentSave) {
         uint64_t now = GetTickCount64();
@@ -1462,7 +1473,7 @@ static int __fastcall hook_AppOnIdle(void* app, void* /*edx*/, long lCount) {
             bool settledAfterLoad = (g_sceneLoadTickMs == 0) || ((now - g_sceneLoadTickMs) >= 1500);
             if (settledAfterLoad && isSceneLoaded() && !isAnySimRunning() &&
                 !isAnyMouseButtonDown() && !isActivePoseSelected() && !isHeavyScene()) {
-                // 1. Only refresh baseline AFTER actual user edits (never overwrite unedited loaded scenes!)
+                // Only refresh undo baseline AFTER actual user edits (never overwrite unedited loaded scenes!)
                 if (g_undoHistory.baselineDirty()) {
                     uint32_t effDebounce = g_cfg.baselineDebounceMs;
                     if (g_lastSilentSaveMs > 150) {
@@ -1470,15 +1481,6 @@ static int __fastcall hook_AppOnIdle(void* app, void* /*edx*/, long lCount) {
                         if (scaled > effDebounce) effDebounce = scaled;
                     }
                     g_undoHistory.refreshBaselineIfDirty(saveSceneSilentPreservingState, now, effDebounce);
-                }
-
-                // 2. Periodic clean autosave backup (only when scene is dirty & interval elapsed)
-                if (!isHeavyScene() && g_cfg.autosaveIntervalMs > 0 && g_cfg.maxBackups > 0 &&
-                    (now - g_lastAutosaveMs) >= g_cfg.autosaveIntervalMs) {
-                    g_lastAutosaveMs = now;
-                    if (isSceneDirty()) {
-                        takeCleanBackup("autosave", &g_stats.autosaveBackups, false);
-                    }
                 }
             }
         }
@@ -1693,7 +1695,11 @@ static std::string ensureElsExtension(const std::string& rawPath) {
     return rawPath + ".els";
 }
 
-static std::string pickBestCleanSnapshotPath() {
+static std::string pickBestCleanSnapshotPath(bool preferPreSim = false) {
+    if (preferPreSim && !g_preSimRecoveryPath.empty() && getFileSizeA(g_preSimRecoveryPath) >= 512u) {
+        return g_preSimRecoveryPath;
+    }
+
     std::string best;
     uint64_t bestTime = 0;
 
@@ -1707,6 +1713,7 @@ static std::string pickBestCleanSnapshotPath() {
         }
     };
 
+    consider(g_preSimRecoveryPath);
     const SnapshotEntry& base = g_undoHistory.lastBaseline();
     if (base.valid()) consider(base.path);
     consider(g_backupMgr.lastBackupPath());
@@ -1823,7 +1830,7 @@ static LONG WINAPI hook_EndorphinCrashFilter(PEXCEPTION_POINTERS ep) {
             bool saved = false;
             const char* sourceNote = nullptr;
             bool simWasRunning = isAnySimRunning();
-            std::string cleanSnap = pickBestCleanSnapshotPath();
+            std::string cleanSnap = pickBestCleanSnapshotPath(simWasRunning);
 
             if (simWasRunning && !cleanSnap.empty()) {
                 // Crashed mid-simulation: prefer verified clean pre-simulation snapshot so the file isn't corrupted!

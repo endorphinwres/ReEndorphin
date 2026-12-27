@@ -41,54 +41,39 @@ Copy **all 4 extracted files** directly into the **`bin`** folder, right next to
 
 ---
 
-## What ReEndo Fixes
+## What ReEndorphin Adds & Fixes
 
-### 1. Native Vulkan 1.1+ Viewport Renderer (`vk_backend.cpp`, `gl_frontend.cpp`)
-Replaces legacy fixed-function OpenGL 1.1 viewport rendering with a native 32-bit Vulkan backend loaded dynamically from `vulkan-1.dll`:
-- **GPU-resident display-list baking**: Static geometry display lists are baked directly into `DEVICE_LOCAL` VRAM slabs (`32 × 1,048,576` vertices) with a free-list allocator and deferred frame-safe reclamation — keeping 32-bit process virtual address space free on huge scenes.
-- **Batched per-frame VRAM uploads**: Display-list compilations during scene load and simulation start accumulate into per-frame persistently-mapped 16 MB staging buffers and submit in a single batch before draw commands (eliminating per-list `vkQueueWaitIdle` hitches).
-- **Mid-frame render-pass flushing**: Automatically preserves color and `D32_SFLOAT` depth attachments across dynamic vertex/UBO flushes so massive scenes never drop objects.
-- **Full Endorphin feature parity**:
-  - `GL_ARB_imaging` (`glBlendColor`) for **Fluid Objects** rendering without missing body parts or depth clipping.
-  - Exact CPU `GL_SELECT` picking (with 12-triangle AABB fast path for >20k-vertex meshes).
-  - Cached GDI bitmap font atlas for `wglUseFontBitmapsA/W` viewport HUD overlays.
-  - Non-blocking presentation (`VK_PRESENT_MODE_IMMEDIATE_KHR` / `MAILBOX_KHR`) and zero-stall `glFinish()`.
-  - Disables broken third-party implicit Vulkan layers (`VK_LOADER_LAYERS_DISABLE=~implicit~`) for fast initialization.
+### Performance & Engine
+- **Native Vulkan Viewport:** Replaces Endorphin's old 2007 OpenGL renderer with a native 32-bit Vulkan backend (`vulkan-1.dll`) with GPU VRAM display-list caching and batched draws so bigger scenes run smooth (including swapchain-free support for Intel integrated GPUs).
+- **4096×4096 Soft Shadows & Vulkan SSAO:** Optional real-time overhead soft shadows and toggleable 2-pass bilateral-blurred Ambient Occlusion with adjustable strength.
+- **Multi-Threaded AVX2 Physics Solver:** Accelerates Endorphin's Karma sparse Cholesky solver across multiple CPU cores using AVX2+FMA3 (with automatic SSE2 fallback).
+- **Karma Memory / OOM Crash Guard:** Dynamically spills and guards Karma's fixed memory pools to prevent out-of-memory crashes in heavy scenes with lots of characters and props.
+- **Fast Startup & Scene Tree Lag Fix:** Skips the dead 2007 ~20-second startup update check and fixes the scene tree / UI lag when working with lots of props, characters, and events.
+- **60 FPS & Thread Priority Boost:** Smoother 60 FPS viewport/playback timing and optimised simulation thread priority on modern Windows.
+- **Way Faster `.obj` Loading & Scene Save/Load:** Single-pass `.obj` parser, direct-to-VRAM mesh baking, and fast external/packed mesh saving.
 
-### 2. In-Memory Endorphin 2.7.1.7332 Runtime Optimizations (`runtime_opts.h`)
-Strictly gated by PE signature + prologue verification so hooks only activate on Endorphin `2.7.1.7332` (never touches licensing or registration checks):
-- **Eliminates ~20-second startup freeze**: Skips the dead 2007 synchronous port-80 HTTP update check (`FUN_00461c70`) that blocks the UI thread until socket timeout.
-- **Eliminates 60–100+ second freezes on scene load and add/remove objects**: Replaces $O(N^2)$ Win32 `CTreeCtrl` sibling scans (`FUN_0045bd30`) and nested `GetItemText()` pruning (`FUN_0045c3e0`) with $O(1)$ / $O(N)$ hash-table lookups & pruning wrapped in `WM_SETREDRAW(FALSE/TRUE)` during tree refreshes (`FUN_00446710`, `FUN_0045d240`).
-- **Prevents simulation thread priority starvation**: Stops `SetThreadPriority` from demoting foreground simulation ticker threads to `BELOW_NORMAL (-1)` and background simulation threads to `LOWEST (-2)`.
-- **Low-Fragmentation Heap (LFH)**: Enables Windows LFH on process heaps.
+### 3D Props, Characters & Collision
+- **Real 3D Mesh Collision for `.obj` Models:** Imported graphical `.obj` models get BVH-accelerated Karma triangle collision so characters and props physically collide with custom 3D objects (with `mat_<Material>_` and `nocol_` naming support).
+- **Custom Object Colours & Opacity:** Recolour individual props, meshes, or whole characters and adjust transparency directly in the Property Editor.
+- **Mesh Scale & Uniform Scale Controls:** Resize imported `.obj` models directly inside the Property Editor.
+- **Copy/Paste Character + Timeline & Save Character (`.elc`):** Duplicate characters along with their timeline events losslessly, save custom characters, and merge scenes into a single character.
+- **Environment Tools:** Fixes stock Endorphin bugs where custom graphical models failed to save or reload properly, plus Environment Transform Reset and a Split Box Mass Object tool.
 
-### 3. Quality-of-Life: Multi-Level Undo/Redo & Clean Rolling Backups (`qol_hooks.h`)
-Fixes Endorphin's notoriously limited single-step undo and broken crash-time `.els_backup.ens` saves:
-- **True Multi-Level Undo / Redo (`Ctrl+Z` / `Ctrl+Y`, default 30 steps)**:
-  - Fixes Endorphin's built-in `UndoManager` coalesce-stuck-at-2 bug (`FUN_00666210`) that silently overwrote the top undo slot.
-  - Stops pure timeline scrubbing/seeking (`FUN_004f4810`–`004f4ab0`) from wiping the undo stack.
-  - Adds a transparent hybrid snapshot stack (`%TEMP%\ReEndo_Undo_<pid>\`) whenever scene-mutating edits (adding/deleting objects, viewport gizmo drags, poses, constraints) wipe Endorphin's native undo history — preserving your scene path, dirty flag, and full `Ctrl+Z` / `Ctrl+Y` menu & toolbar state.
-- **Clean Rolling Backups (`ReEndo_Backups\`)**:
-  - Endorphin only writes a backup *after* crashing (serializing corrupted mid-simulation state into `*.els_backup.ens`).
-  - ReEndo automatically saves **clean, hash-deduplicated `.els` backups** into `ReEndo_Backups\` next to your scene (or `%LOCALAPPDATA%\ReEndo\Backups\` for untitled scenes):
-    - **Pre-simulation** right before clicking Simulate (while the scene is still 100% clean)
-    - **Pre-save** before overwriting an existing `.els` file on disk
-    - **Periodic autosave** every 3 minutes while idle with unsaved changes
-  - Automatically prunes old backups beyond `ENDORPHIN_MAX_BACKUPS` (default 10 per scene).
-  - Patches Endorphin's built-in crash-save extension from `_backup.ens` to `_crash.els` and logs fatal crash addresses/stacks to `endorphin_crash.log`.
+### Camera & High-Res Exporting
+- **Camera Keyframe System:** Animate smooth camera movements right inside Endorphin with keyframed positions, rotations, **Camera Roll**, **Ctrl+Scroll FOV**, **WASD Free Cam**, and **Impact Shake**.
+- **High-Res MP4 Movie Export:** Export hardware-accelerated H.264 `.mp4` videos (1080p, 1440p, 4K, or custom resolutions) with **Slow-Mo MP4 Ramp** and a **Batch MP4 Render Queue**.
 
-### 4. Automatic Karma Physics Collision & Fast Large-Model Imports (`mesh_collision.h`, `mesh_fast_opt.h`)
-Gives imported `.obj` 3D models (`NMData::GraphicData` / `Geometry::MeshType`) fast loading, smooth viewport display, and real triangle-accurate static collision inside Endorphin's MathEngine Karma physics engine:
-- **Fast zero-allocation Wavefront `.obj` importer (`mesh_fast_opt.h`)**: Hooks `OBJIO::loadGeometryFromFile` (`0x005746E0`) and `OBJIO::parseObjStream` (`0x00573EB0`) to read `.obj` files in a single sequential pass with a locale-independent ASCII parser and exact-size single allocations (parsing a 28.2 MB / 575k-triangle `.obj` in ~235 ms instead of multi-second `std::stringstream` parsing).
-- **Direct-to-VRAM mesh display-list baking**: Hooks `Primitives::Mesh::draw` (`0x0053E2E0`) to stream triangles straight from `Geometry::MeshType` into GPU `DEVICE_LOCAL` VRAM in 12.5 MB chunks — bypassing millions of immediate-mode OpenGL calls and avoiding 32-bit VA spikes.
-- **Zero-copy Karma `McdTriangleList` integration**: Hooks `World::incarnate` (`0x00596f00`) and `MainPhysicsAdapter::shutdown` (`0x006488a0`) to inject a Karma `McdTriangleList` static collider for every imported `.obj` mesh in the scene (skipping meshes inside dynamic rigged `MetaBodyData` limbs).
-- **Compact cached BVH & branch-and-bound queries**: Uses a 52-byte `ColTriangle` layout, caches built BVHs across repeated simulations (0 ms rebuild when the mesh hasn't moved), performs near-child-first branch-and-bound sphere queries, applies quantized vertex welding & outward-normal/concave-edge conditioning, and adapts narrowphase triangle caps for ultra-dense meshes (`>50k` triangles).
-- **Materials & opt-out**: Automatically uses Endorphin's scene `"default"` friction material (matching native ground/boxes). Prefix a mesh name with `mat_<MaterialName>_` (e.g. `mat_Wood_Table`) to bind any scene material, or `nocol_` (e.g. `nocol_Crowd`) to skip collision on decorative background meshes.
+### UI, Stability & Quality of Life
+- **Full Dark Slate Theme & Hex Colour Picker:** Dark theme across Endorphin's dialogs, Display Options, Keyboard Options, and Colour Picker — including a live two-way **`Hex:`** (`#RRGGBB`) input box.
+- **Custom Endorphin File Picker (Open & Save As):** Themed file browser with instant search filtering, clickable **Name / Size / Date Modified** sorting, and **Default Folders** (Scenes, Characters, Poses, Environments) under `Options`.
+- **Multi-Level Undo / Redo (`Ctrl+Z` / `Ctrl+Y`):** Fixes Endorphin's single-step undo limit, stops timeline scrubbing from wiping undo history, and adds a hybrid snapshot undo stack.
+- **Reliable Pre-Sim Crash Recovery:** Silently captures a clean pre-simulation snapshot in `%TEMP%` before every simulation (cleaned up automatically on exit) so if Endorphin ever crashes, Crash Recovery can save an uncorrupted `.els` backup wherever you choose without cluttering your scene folders.
+- **Windows 10/11 Docking Fix:** Fixes broken window docking overlays and dragging artifacts on modern Windows and multi-monitor setups.
 
-### 5. AVX2+FMA3 Multi-Core Karma Physics Solver Acceleration (`karma_solver_opt.h`, `karma_solver_avx2.cpp`)
-Speeds up heavy multi-body collision islands (where characters + props merge into one huge constraint matrix):
-- **Vtable hooks on `keaMatrix_pcSparse_SSE`** (`factorize` at `0x00801C70`, `solveUnit` at `0x00801840`): Replaces 2002 SSE1 / x87 single-threaded sparse Cholesky factorization and multi-RHS triangular solves with zero-spill 256-bit **AVX2+FMA3** Structure-of-Arrays (SoA) kernels (with automatic SSE2 fallback on older CPUs).
-- **Multi-core giant-island parallelization**: Splits large single-island factorize panels and `solveUnit` RHS strips across up to 6 CPU cores via a lock-free warm-spinning thread pool (`KarmaThreadPool`), keeping exact FP32 physics accuracy (`maxDiff = 0.0`).
+### Extras
+- **Built-In Auto-Updater:** Checks GitHub Releases on launch and updates ReEndorphin with one click.
+- **Discord Rich Presence:** Shows your ReEndorphin session on Discord.
+- **Crash Diagnostics Logger:** Writes module-resolved crash details to `endorphin_crash.log` if a fatal crash occurs.
 
 ---
 

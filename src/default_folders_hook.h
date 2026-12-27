@@ -476,6 +476,17 @@ static void injectDefaultFoldersMenu(HWND hWnd, HMENU hMainMenu) {
     HMENU optMenu = findOptionsSubMenu(hMainMenu);
     if (!optMenu) return;
 
+    // Remove the legacy "Version Control..." item (unused in LE)
+    for (int i = GetMenuItemCount(optMenu) - 1; i >= 0; --i) {
+        char buf[128] = {};
+        if (GetMenuStringA(optMenu, static_cast<UINT>(i), buf, static_cast<int>(sizeof(buf)), MF_BYPOSITION) > 0) {
+            std::string low = toLowerAscii(buf);
+            if (low.find("version control") != std::string::npos) {
+                DeleteMenu(optMenu, static_cast<UINT>(i), MF_BYPOSITION);
+            }
+        }
+    }
+
     // Already injected into this Options menu?
     if (GetMenuState(optMenu, kCmdSetCharsFolder, MF_BYCOMMAND) != static_cast<UINT>(-1)) {
         // Locate existing submenu handle if needed
@@ -503,7 +514,6 @@ static void injectDefaultFoldersMenu(HWND hWnd, HMENU hMainMenu) {
     AppendMenuA(sub, MF_STRING, kCmdToggleEnabled,   "Always Open Custom Folders");
     AppendMenuA(sub, MF_STRING, kCmdClearAll,        "Clear All Default Folders");
 
-    AppendMenuA(optMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuA(optMenu, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(sub), "Default &Folders");
     g_foldersSubMenu = sub;
     refreshFoldersSubMenuLabels();

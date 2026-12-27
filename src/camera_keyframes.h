@@ -2670,6 +2670,21 @@ static void injectCameraMenuItems(HWND hWnd, HMENU hMainMenu) {
                         kCmdBatchRenderQueue, "Batch MP4 &Render Queue...");
         }
     }
+
+    // Remove the legacy top-level "Help" menu (dead 2007 NaturalMotion help links)
+    int totalTop = GetMenuItemCount(hMainMenu);
+    for (int i = totalTop - 1; i >= 0; --i) {
+        char buf[64] = {};
+        if (GetMenuStringA(hMainMenu, static_cast<UINT>(i), buf, static_cast<int>(sizeof(buf)), MF_BYPOSITION) > 0) {
+            std::string clean;
+            for (const char* p = buf; *p; ++p) if (*p != '&') clean.push_back(*p);
+            if (_stricmp(clean.c_str(), "Help") == 0) {
+                DeleteMenu(hMainMenu, static_cast<UINT>(i), MF_BYPOSITION);
+                if (hWnd && IsWindow(hWnd)) DrawMenuBar(hWnd);
+                break;
+            }
+        }
+    }
 }
 
 static LRESULT CALLBACK mainFrameCamWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {

@@ -70,7 +70,12 @@ static constexpr uintptr_t kAddrMetaBodyAddGraphic = 0x005C0200; // __thiscall v
 static constexpr uintptr_t kAddrFluidCopyCtor      = 0x005CC5C0; // __thiscall void*(void* dst, const void* src) [RET 4], sizeof=0x19C
 static constexpr uintptr_t kAddrMetaBodyAddFluid   = 0x005BF510; // __thiscall void(void* metaBody, void* fluid) [RET 4]
 static constexpr uintptr_t kVtblGraphicData        = 0x0095AC64; // NMData::GraphicData::vftable
+static constexpr uintptr_t kVtblSlotGfxAttach      = 0x0095ABC0; // GraphicData+0x0C vftable[+0x34] -> 0x004701E0 (base stub!)
+static constexpr uintptr_t kAddrOrigGfxAttach      = 0x004701E0; // __thiscall uint8_t(void*, void*) [RET 4] -> XOR AL,AL; RET 4
+static constexpr uintptr_t kIatMsvc8StrCtorCStr    = 0x00924FE4; // msvcp80!std::string::string(const char*)
+static constexpr uintptr_t kIatMsvc8StrAssign      = 0x00924FDC; // msvcp80!std::string::operator=(const std::string&)
 static constexpr uintptr_t kIatMsvc8StrCStr        = 0x00924FF0; // msvcp80!std::string::c_str()
+static constexpr uintptr_t kIatMsvc8StrDtor        = 0x00924FF4; // msvcp80!std::string::~string()
 
 typedef void        (__fastcall *FnEnvMergeFrom)(void* envChar, void* edx, void* loadedEnv);
 typedef int         (__fastcall *FnEnvLoadFile)(void* envChar, void* edx, const void* pathStr, int flag);
@@ -85,7 +90,10 @@ typedef void*       (__fastcall *FnCopyCtor)(void* dst, void* edx, const void* s
 typedef void        (__fastcall *FnTransformAddChild)(void* parentNode, void* edx, void* childNode, uint8_t addToVec);
 typedef void        (__fastcall *FnMetaBodyAdd)(void* metaBody, void* edx, void* child);
 typedef const void* (__fastcall *FnGetNameStr)(void* obj, void* edx);
+typedef void*       (__fastcall *FnMsvc8CtorCStr)(void* str, void* edx, const char* s);
+typedef void*       (__fastcall *FnMsvc8Assign)(void* str, void* edx, const void* other);
 typedef const char* (__fastcall *FnMsvc8CStr)(const void* str, void* edx);
+typedef void        (__fastcall *FnMsvc8Dtor)(void* str, void* edx);
 typedef void        (__fastcall *FnRelSetPhysLevel)(void* relData, void* edx, int targetLevel, void* ctx);
 typedef void        (__fastcall *FnRelNotifyState)(void* ctx, void* edx, void* statePtr);
 
@@ -540,6 +548,78 @@ static int __fastcall hook_EnvLoadFile(void* envChar, void* /*edx*/, const void*
     return ret;
 }
 
+// ---- GraphicData Copy/Paste Fix (GraphicData+0x0C vftable[+0x34] at 0x0095ABC0) ----
+// Stock Endorphin left GraphicData::attachToParent pointing at the base no-op stub 0x004701E0
+// ("return false"), so Edit->Copy/Paste (0x00483D20) cloned the GraphicData but never attached
+// it to the Environment's background MetaBody, leaving an orphaned node with m_parent == NULL
+// that either disappeared or crashed the scene.
+static uint8_t __fastcall hook_GraphicDataAttachToParent(void* thisPlusC, void* /*edx*/, void* targetParent) {
+    if (!thisPlusC || !targetParent) return 0;
+    __try {
+        uint8_t* graphic = reinterpret_cast<uint8_t*>(thisPlusC) - 0x0C;
+        if (*reinterpret_cast<const uintptr_t*>(graphic) != kVtblGraphicData) return 0;
+
+        auto fnCStr   = *reinterpret_cast<FnMsvc8CStr const*>(kIatMsvc8StrCStr);
+        auto fnCtor   = *reinterpret_cast<FnMsvc8CtorCStr const*>(kIatMsvc8StrCtorCStr);
+        auto fnAssign = *reinterpret_cast<FnMsvc8Assign const*>(kIatMsvc8StrAssign);
+        auto fnDtor   = *reinterpret_cast<FnMsvc8Dtor const*>(kIatMsvc8StrDtor);
+
+        // Imported 3D models live directly under EnvironmentCharacter+0x04 (the parent of
+        // background MetaBody), NOT inside background MetaBody — attaching to envRoot matches
+        // OBJIO::loadGeometryFromFile (0x00574915) so mesh_collision.h gives it full Karma
+        // collision and Save/Add Environment handles it identically to imported .obj models!
+        void* attachParent = targetParent;
+        void* envParent = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(targetParent) + 0x94);
+        if (envParent) {
+            attachParent = envParent;
+        }
+
+        if (fnCStr && fnCtor && fnAssign && fnDtor) {
+            void* nameObj = graphic + 0x14;
+            const char* curName = fnCStr(nameObj, nullptr);
+            char baseBuf[200] = {};
+            if (curName && curName[0]) {
+                strncpy_s(baseBuf, sizeof(baseBuf), curName, _TRUNCATE);
+            } else {
+                strcpy_s(baseBuf, sizeof(baseBuf), "Graphic");
+            }
+
+            uint8_t* p = reinterpret_cast<uint8_t*>(attachParent);
+            void* const* cBeg = *reinterpret_cast<void* const* const*>(p + 0x80);
+            void* const* cEnd = *reinterpret_cast<void* const* const*>(p + 0x84);
+            size_t childCount = (cBeg && cEnd && cEnd > cBeg) ? static_cast<size_t>(cEnd - cBeg) : 0;
+            if (childCount > 4096) childCount = 4096;
+
+            char candBuf[240] = {};
+            snprintf(candBuf, sizeof(candBuf), "%s_copy", baseBuf);
+            for (int idx = 2; idx < 1000; ++idx) {
+                bool taken = false;
+                for (size_t i = 0; i < childCount; ++i) {
+                    if (!cBeg[i]) continue;
+                    const char* s = fnCStr(reinterpret_cast<const uint8_t*>(cBeg[i]) + 0x14, nullptr);
+                    if (s && _stricmp(s, candBuf) == 0) {
+                        taken = true;
+                        break;
+                    }
+                }
+                if (!taken) break;
+                snprintf(candBuf, sizeof(candBuf), "%s_copy%d", baseBuf, idx);
+            }
+
+            alignas(8) uint8_t tmpStr[64] = {};
+            fnCtor(tmpStr, nullptr, candBuf);
+            fnAssign(nameObj, nullptr, tmpStr);
+            fnDtor(tmpStr, nullptr);
+        }
+
+        // Attach cloned GraphicData cleanly with ownsChild = 1 (matches OBJIO 0x00574915)
+        reinterpret_cast<FnTransformAddChild>(kAddrTransformAddChild)(attachParent, nullptr, graphic, 1);
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
 static void install() {
     if (GetEnvironmentVariableA("ENDORPHIN_NO_ENV_GRAPHICS_FIX", nullptr, 0) > 0) {
         return;
@@ -551,6 +631,7 @@ static void install() {
     if (patchVtableSlot(kVtblSlotEnvLoadFile, kAddrOrigEnvLoadFile, reinterpret_cast<uintptr_t>(&hook_EnvLoadFile))) {
         g_origEnvLoadFile = reinterpret_cast<FnEnvLoadFile>(kAddrOrigEnvLoadFile);
     }
+    patchVtableSlot(kVtblSlotGfxAttach, kAddrOrigGfxAttach, reinterpret_cast<uintptr_t>(&hook_GraphicDataAttachToParent));
     if (patchVtableSlot(kVtblSlotEnvSaveToXml, kAddrOrigEnvSaveToXml, reinterpret_cast<uintptr_t>(&hook_EnvSaveToXml))) {
         g_origEnvSaveToXml = reinterpret_cast<FnEnvSaveToXml>(kAddrOrigEnvSaveToXml);
         bool anySaveSlot = false;

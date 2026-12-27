@@ -1160,6 +1160,14 @@ static LRESULT CALLBACK themedPushBtnProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         EndPaint(hwnd, &ps);
         return 0;
     }
+    if (msg == WM_ENABLE || msg == WM_SETFOCUS || msg == WM_KILLFOCUS ||
+        msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ||
+        msg == 0x00F3 /*BM_SETSTATE*/ || msg == 0x00F4 /*BM_SETSTYLE*/) {
+        LRESULT r = CallWindowProcA(orig, hwnd, msg, wParam, lParam);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        UpdateWindow(hwnd);
+        return r;
+    }
     return CallWindowProcA(orig, hwnd, msg, wParam, lParam);
 }
 
@@ -1236,6 +1244,207 @@ static LRESULT CALLBACK themedTabCtrlProc(HWND hwnd, UINT msg, WPARAM wParam, LP
     return CallWindowProcA(orig, hwnd, msg, wParam, lParam);
 }
 
+static LRESULT CALLBACK themedHeaderCtrlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    WNDPROC orig = reinterpret_cast<WNDPROC>(GetPropA(hwnd, "ReEndoOrigHdrProc"));
+    if (!orig) return DefWindowProcA(hwnd, msg, wParam, lParam);
+
+    if (msg == WM_NCDESTROY) {
+        RemovePropA(hwnd, "ReEndoOrigHdrProc");
+        SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig));
+        return CallWindowProcA(orig, hwnd, msg, wParam, lParam);
+    }
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc; GetClientRect(hwnd, &rc);
+        HBRUSH bgBr = CreateSolidBrush(kColBtnFace);
+        FillRect(hdc, &rc, bgBr);
+        DeleteObject(bgBr);
+
+        int cnt = static_cast<int>(SendMessageA(hwnd, 0x1200 /*HDM_GETITEMCOUNT*/, 0, 0));
+        HFONT hf = reinterpret_cast<HFONT>(SendMessageA(hwnd, WM_GETFONT, 0, 0));
+        HGDIOBJ oldF = hf ? SelectObject(hdc, hf) : nullptr;
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, kColText);
+
+        HPEN pHi = CreatePen(PS_SOLID, 1, kColBevelHi);
+        HPEN pLo = CreatePen(PS_SOLID, 1, kColBevelLo);
+
+        for (int i = 0; i < cnt; ++i) {
+            RECT ir = {};
+            if (!SendMessageA(hwnd, 0x1207 /*HDM_GETITEMRECT*/, static_cast<WPARAM>(i), reinterpret_cast<LPARAM>(&ir)))
+                continue;
+            HGDIOBJ op = SelectObject(hdc, pHi);
+            MoveToEx(hdc, ir.left, ir.bottom - 1, nullptr);
+            LineTo(hdc, ir.left, ir.top);
+            LineTo(hdc, ir.right - 1, ir.top);
+            SelectObject(hdc, pLo);
+            MoveToEx(hdc, ir.right - 1, ir.top, nullptr);
+            LineTo(hdc, ir.right - 1, ir.bottom - 1);
+            LineTo(hdc, ir.left, ir.bottom - 1);
+            SelectObject(hdc, op);
+
+            char label[128] = {};
+            struct RawHdItemA {
+                UINT mask; int cxy; LPSTR pszText; HBITMAP hbm; int cchTextMax;
+                int fmt; LPARAM lParam; int iImage; int iOrder; UINT type; void* pvFilter; UINT state;
+            };
+            RawHdItemA hdi = {};
+            hdi.mask = 0x0002 /*HDI_TEXT*/;
+            hdi.pszText = label;
+            hdi.cchTextMax = static_cast<int>(sizeof(label));
+            SendMessageA(hwnd, 0x1203 /*HDM_GETITEMA*/, static_cast<WPARAM>(i), reinterpret_cast<LPARAM>(&hdi));
+
+            RECT tr = ir;
+            tr.left += 5;
+            tr.right -= 3;
+            DrawTextA(hdc, label, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+
+        DeleteObject(pHi);
+        DeleteObject(pLo);
+        if (oldF) SelectObject(hdc, oldF);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    return CallWindowProcA(orig, hwnd, msg, wParam, lParam);
+}
+
+static HICON getReEndoProfileIcon() {
+    static HICON s_icon = nullptr;
+    static bool s_tried = false;
+    if (!s_tried) {
+        s_tried = true;
+        WCHAR exePath[MAX_PATH * 2] = {};
+        DWORD n = GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(MAX_PATH * 2));
+        if (n > 0) {
+            std::wstring dir(exePath, n);
+            size_t sl = dir.find_last_of(L"\\/");
+            if (sl != std::string::npos) dir.resize(sl + 1);
+            std::wstring icoPath = dir + L"ReEndo.ico";
+            s_icon = reinterpret_cast<HICON>(LoadImageW(nullptr, icoPath.c_str(), IMAGE_ICON, 32, 32, LR_LOADFROMFILE));
+        }
+    }
+    return s_icon;
+}
+
+static LRESULT CALLBACK reEndoProfileListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    WNDPROC orig = reinterpret_cast<WNDPROC>(GetPropA(hwnd, "ReEndoOrigProfLvProc"));
+    if (!orig) return DefWindowProcA(hwnd, msg, wParam, lParam);
+
+    if (msg == WM_NCDESTROY) {
+        RemovePropA(hwnd, "ReEndoOrigProfLvProc");
+        SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig));
+        return CallWindowProcA(orig, hwnd, msg, wParam, lParam);
+    }
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc; GetClientRect(hwnd, &rc);
+        HBRUSH bgBr = CreateSolidBrush(kColListBg);
+        FillRect(hdc, &rc, bgBr);
+        DeleteObject(bgBr);
+
+        // Center the single ReEndorphin profile badge horizontally & vertically in the box
+        const int iconSize = 32;
+        const int labelW   = 96;
+        const int labelH   = 20;
+        const int gapY     = 6;
+        const int totalH   = iconSize + gapY + labelH;
+        const int startY   = std::max<int>(4, (rc.bottom - rc.top - totalH) / 2);
+        const int centerX  = (rc.left + rc.right) / 2;
+        const int iconX    = centerX - iconSize / 2;
+        const int iconY    = rc.top + startY;
+
+        HICON ico = getReEndoProfileIcon();
+        if (ico) {
+            DrawIconEx(hdc, iconX, iconY, ico, iconSize, iconSize, 0, nullptr, DI_NORMAL);
+        }
+
+        UINT st = static_cast<UINT>(SendMessageA(hwnd, 0x102C /*LVM_GETITEMSTATE*/, 0, 0x0002 /*LVIS_SELECTED*/));
+        bool selected = (st & 0x0002) != 0;
+
+        HFONT hf = reinterpret_cast<HFONT>(SendMessageA(hwnd, WM_GETFONT, 0, 0));
+        HGDIOBJ oldF = hf ? SelectObject(hdc, hf) : nullptr;
+        RECT txtRc = { centerX - labelW / 2, iconY + iconSize + gapY, centerX + labelW / 2, iconY + iconSize + gapY + labelH };
+        if (selected) {
+            HBRUSH selBr = CreateSolidBrush(kColAccent);
+            FillRect(hdc, &txtRc, selBr);
+            DeleteObject(selBr);
+        }
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, kColText);
+        DrawTextA(hdc, "ReEndorphin", -1, &txtRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (oldF) SelectObject(hdc, oldF);
+
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_LBUTTONDOWN || msg == WM_SETFOCUS || msg == WM_KILLFOCUS) {
+        LRESULT r = CallWindowProcA(orig, hwnd, msg, wParam, lParam);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return r;
+    }
+    return CallWindowProcA(orig, hwnd, msg, wParam, lParam);
+}
+
+static void customizeKeyboardProfilesListView(HWND lv) {
+    HWND parent = GetParent(lv);
+    if (!parent) return;
+    char dlgTitle[64] = {};
+    GetWindowTextA(parent, dlgTitle, static_cast<int>(sizeof(dlgTitle)));
+    if (_stricmp(dlgTitle, "Keyboard Options") != 0) return;
+
+    struct RawLvItemA {
+        UINT mask; int iItem; int iSubItem; UINT state; UINT stateMask;
+        LPSTR pszText; int cchTextMax; int iImage; LPARAM lParam; int iIndent;
+    };
+
+    int cnt = static_cast<int>(SendMessageA(lv, 0x1004 /*LVM_GETITEMCOUNT*/, 0, 0));
+    if (cnt > 1) {
+        int userIdx = -1;
+        for (int i = 0; i < cnt; ++i) {
+            char txt[128] = {};
+            RawLvItemA lvi = {};
+            lvi.iSubItem = 0;
+            lvi.pszText = txt;
+            lvi.cchTextMax = static_cast<int>(sizeof(txt));
+            SendMessageA(lv, 0x102D /*LVM_GETITEMTEXTA*/, static_cast<WPARAM>(i), reinterpret_cast<LPARAM>(&lvi));
+            if (strstr(txt, "User-Defined") != nullptr) {
+                userIdx = i;
+                break;
+            }
+        }
+        if (userIdx >= 0) {
+            // Select User-Defined first so HotkeyDialog activates it & unlocks Edit Hotkey...
+            RawLvItemA sel = {};
+            sel.stateMask = 0x0003 /*LVIS_FOCUSED | LVIS_SELECTED*/;
+            sel.state     = 0x0003;
+            SendMessageA(lv, 0x102B /*LVM_SETITEMSTATE*/, static_cast<WPARAM>(userIdx), reinterpret_cast<LPARAM>(&sel));
+
+            // Remove all other profiles (endorphin Standard, 3ds max, Maya, SOFTIMAGE|XSI)
+            for (int i = cnt - 1; i >= 0; --i) {
+                if (i != userIdx) {
+                    SendMessageA(lv, 0x1008 /*LVM_DELETEITEM*/, static_cast<WPARAM>(i), 0);
+                }
+            }
+            // Keep item 0 selected
+            SendMessageA(lv, 0x102B /*LVM_SETITEMSTATE*/, 0, reinterpret_cast<LPARAM>(&sel));
+        }
+    }
+
+    if (!GetPropA(lv, "ReEndoOrigProfLvProc")) {
+        WNDPROC prev = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrA(lv, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&reEndoProfileListProc)));
+        if (prev) SetPropA(lv, "ReEndoOrigProfLvProc", reinterpret_cast<HANDLE>(prev));
+    }
+    InvalidateRect(lv, nullptr, TRUE);
+}
+
+static LRESULT CALLBACK themedStdDlgSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
 static BOOL CALLBACK themeChildControlsProc(HWND child, LPARAM /*lp*/) {
     static FnSetWindowTheme pfnTheme = nullptr;
     static bool loaded = false;
@@ -1271,11 +1480,161 @@ static BOOL CALLBACK themeChildControlsProc(HWND child, LPARAM /*lp*/) {
         SendMessageA(child, 0x111D /*TVM_SETBKCOLOR*/,   0, static_cast<LPARAM>(kColListBg));
         SendMessageA(child, 0x111E /*TVM_SETTEXTCOLOR*/, 0, static_cast<LPARAM>(kColText));
         SendMessageA(child, 0x1128 /*TVM_SETLINECOLOR*/, 0, static_cast<LPARAM>(kColBevelHi));
+    } else if (_stricmp(cls, "SysListView32") == 0) {
+        if (pfnTheme) pfnTheme(child, L"DarkMode_Explorer", nullptr);
+        SendMessageA(child, 0x1001 /*LVM_SETBKCOLOR*/,     0, static_cast<LPARAM>(kColListBg));
+        SendMessageA(child, 0x1026 /*LVM_SETTEXTBKCOLOR*/, 0, static_cast<LPARAM>(kColListBg));
+        SendMessageA(child, 0x1024 /*LVM_SETTEXTCOLOR*/,   0, static_cast<LPARAM>(kColText));
+        if ((GetWindowLongA(child, GWL_STYLE) & 0x0003 /*LVS_TYPEMASK*/) == 0) {
+            customizeKeyboardProfilesListView(child);
+        }
+        HWND hHdr = reinterpret_cast<HWND>(SendMessageA(child, 0x101F /*LVM_GETHEADER*/, 0, 0));
+        if (hHdr && IsWindow(hHdr) && !GetPropA(hHdr, "ReEndoOrigHdrProc")) {
+            if (pfnTheme) pfnTheme(hHdr, L"", L"");
+            WNDPROC prev = reinterpret_cast<WNDPROC>(
+                SetWindowLongPtrA(hHdr, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&themedHeaderCtrlProc)));
+            if (prev) SetPropA(hHdr, "ReEndoOrigHdrProc", reinterpret_cast<HANDLE>(prev));
+        }
+    } else if (_stricmp(cls, "SysHeader32") == 0) {
+        if (!GetPropA(child, "ReEndoOrigHdrProc")) {
+            if (pfnTheme) pfnTheme(child, L"", L"");
+            WNDPROC prev = reinterpret_cast<WNDPROC>(
+                SetWindowLongPtrA(child, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&themedHeaderCtrlProc)));
+            if (prev) SetPropA(child, "ReEndoOrigHdrProc", reinterpret_cast<HANDLE>(prev));
+        }
+    } else if (_stricmp(cls, "#32770") == 0) {
+        if (!GetPropA(child, "ReEndoOrigDlgProc")) {
+            if (!g_dlgBrBg)   g_dlgBrBg   = CreateSolidBrush(kColBg);
+            if (!g_dlgBrEdit) g_dlgBrEdit = CreateSolidBrush(kColEditBg);
+            if (!g_dlgBrList) g_dlgBrList = CreateSolidBrush(kColListBg);
+            WNDPROC prev = reinterpret_cast<WNDPROC>(
+                SetWindowLongPtrA(child, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&themedStdDlgSubclassProc)));
+            if (prev) SetPropA(child, "ReEndoOrigDlgProc", reinterpret_cast<HANDLE>(prev));
+        }
     } else if (_stricmp(cls, "Edit") == 0 || _stricmp(cls, "ComboBox") == 0 ||
-               _stricmp(cls, "ListBox") == 0 || _stricmp(cls, "SysListView32") == 0) {
+               _stricmp(cls, "ListBox") == 0) {
         if (pfnTheme) pfnTheme(child, L"DarkMode_CFD", nullptr);
     }
     return TRUE;
+}
+
+static constexpr int  kIdChooseColorHexLabel = 0x7F00;
+static constexpr int  kIdChooseColorHexEdit  = 0x7F01;
+static constexpr UINT_PTR kTimerChooseColorHex = 0x7F10;
+
+static bool parseHexColorText(const char* raw, int& outR, int& outG, int& outB) {
+    if (!raw) return false;
+    while (*raw == ' ' || *raw == '\t') ++raw;
+    if (*raw == '#') ++raw;
+    char hex[8] = {};
+    int n = 0;
+    while (*raw && n < 7) {
+        char c = *raw++;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+            hex[n++] = c;
+        } else {
+            return false;
+        }
+    }
+    auto val = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        return 10 + (c - 'A');
+    };
+    if (n == 6) {
+        outR = (val(hex[0]) << 4) | val(hex[1]);
+        outG = (val(hex[2]) << 4) | val(hex[3]);
+        outB = (val(hex[4]) << 4) | val(hex[5]);
+        return true;
+    }
+    if (n == 3) {
+        outR = val(hex[0]) * 17;
+        outG = val(hex[1]) * 17;
+        outB = val(hex[2]) * 17;
+        return true;
+    }
+    return false;
+}
+
+static void syncChooseColorHexFromRgb(HWND hwnd, bool force) {
+    HWND hHex = GetDlgItem(hwnd, kIdChooseColorHexEdit);
+    if (!hHex || !IsWindow(hHex)) return;
+    if (!force && GetFocus() == hHex) return;
+
+    BOOL okR = FALSE, okG = FALSE, okB = FALSE;
+    UINT r = GetDlgItemInt(hwnd, 0x02C2, &okR, FALSE);
+    UINT g = GetDlgItemInt(hwnd, 0x02C3, &okG, FALSE);
+    UINT b = GetDlgItemInt(hwnd, 0x02C4, &okB, FALSE);
+    if (!okR || !okG || !okB) return;
+    if (r > 255) r = 255;
+    if (g > 255) g = 255;
+    if (b > 255) b = 255;
+
+    DWORD packed = (1u << 24) | (r << 16) | (g << 8) | b;
+    DWORD prev = static_cast<DWORD>(reinterpret_cast<uintptr_t>(GetPropA(hwnd, "ReEndoLastRgb")));
+    if (!force && packed == prev) return;
+    SetPropA(hwnd, "ReEndoLastRgb", reinterpret_cast<HANDLE>(static_cast<uintptr_t>(packed)));
+
+    char buf[16] = {};
+    snprintf(buf, sizeof(buf), "#%02X%02X%02X", r, g, b);
+    SetPropA(hwnd, "ReEndoHexSync", reinterpret_cast<HANDLE>(1));
+    SetWindowTextA(hHex, buf);
+    RemovePropA(hwnd, "ReEndoHexSync");
+}
+
+static void attachChooseColorHexControl(HWND hwnd) {
+    if (!hwnd || GetDlgItem(hwnd, kIdChooseColorHexEdit) != nullptr) return;
+    HWND hRed    = GetDlgItem(hwnd, 0x02C2);
+    HWND hGreen  = GetDlgItem(hwnd, 0x02C3);
+    HWND hBlue   = GetDlgItem(hwnd, 0x02C4);
+    HWND hCancel = GetDlgItem(hwnd, IDCANCEL);
+    HWND hDefine = GetDlgItem(hwnd, 0x02CF); // "Define Custom Colours >>"
+    if (!hRed || !hGreen || !hBlue || !hCancel) return;
+
+    RECT rcCancel = {}, rcDefine = {};
+    GetWindowRect(hCancel, &rcCancel);
+    MapWindowPoints(HWND_DESKTOP, hwnd, reinterpret_cast<POINT*>(&rcCancel), 2);
+    int rightEdge = rcCancel.right + 100;
+    if (hDefine) {
+        GetWindowRect(hDefine, &rcDefine);
+        MapWindowPoints(HWND_DESKTOP, hwnd, reinterpret_cast<POINT*>(&rcDefine), 2);
+        rightEdge = rcDefine.right;
+    }
+
+    int rowY = rcCancel.top;
+    int rowH = rcCancel.bottom - rcCancel.top;
+    int editH = std::min<int>(rowH, 21);
+    int editY = rowY + (rowH - editH) / 2;
+    int editW = 66;
+    int lblW  = 28;
+    int gap   = 3;
+    int editX = rightEdge - editW;
+    int lblX  = editX - gap - lblW;
+    if (lblX < rcCancel.right + 6) {
+        lblX  = rcCancel.right + 6;
+        editX = lblX + lblW + gap;
+        editW = std::max<int>(54, rightEdge - editX);
+    }
+
+    HFONT hf = reinterpret_cast<HFONT>(SendMessageA(hRed, WM_GETFONT, 0, 0));
+    HWND hLbl = CreateWindowExA(0, "STATIC", "Hex:",
+        WS_CHILD | WS_VISIBLE | SS_RIGHT | SS_CENTERIMAGE,
+        lblX, editY, lblW, editH, hwnd,
+        reinterpret_cast<HMENU>(static_cast<uintptr_t>(kIdChooseColorHexLabel)), nullptr, nullptr);
+    HWND hEdit = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+        editX, editY, editW, editH, hwnd,
+        reinterpret_cast<HMENU>(static_cast<uintptr_t>(kIdChooseColorHexEdit)), nullptr, nullptr);
+    if (hf) {
+        if (hLbl)  SendMessageA(hLbl,  WM_SETFONT, reinterpret_cast<WPARAM>(hf), FALSE);
+        if (hEdit) SendMessageA(hEdit, WM_SETFONT, reinterpret_cast<WPARAM>(hf), FALSE);
+    }
+    if (hEdit) {
+        SendMessageA(hEdit, EM_SETLIMITTEXT, 9, 0);
+    }
+    syncChooseColorHexFromRgb(hwnd, true);
+    SetTimer(hwnd, kTimerChooseColorHex, 80, nullptr);
 }
 
 static LRESULT CALLBACK themedStdDlgSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1283,12 +1642,38 @@ static LRESULT CALLBACK themedStdDlgSubclassProc(HWND hwnd, UINT msg, WPARAM wPa
     if (!orig) return DefWindowProcA(hwnd, msg, wParam, lParam);
 
     if (msg == WM_NCDESTROY) {
+        KillTimer(hwnd, kTimerChooseColorHex);
+        RemovePropA(hwnd, "ReEndoLastRgb");
+        RemovePropA(hwnd, "ReEndoHexSync");
         RemovePropA(hwnd, "ReEndoOrigDlgProc");
         SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig));
         return CallWindowProcA(orig, hwnd, msg, wParam, lParam);
     }
+    if (msg == WM_TIMER && wParam == kTimerChooseColorHex) {
+        syncChooseColorHexFromRgb(hwnd, false);
+        return 0;
+    }
+    if (msg == WM_COMMAND && LOWORD(wParam) == kIdChooseColorHexEdit && HIWORD(wParam) == EN_CHANGE) {
+        if (!GetPropA(hwnd, "ReEndoHexSync")) {
+            char buf[32] = {};
+            GetDlgItemTextA(hwnd, kIdChooseColorHexEdit, buf, static_cast<int>(sizeof(buf)));
+            int r = 0, g = 0, b = 0;
+            if (parseHexColorText(buf, r, g, b)) {
+                DWORD packed = (1u << 24) | (static_cast<DWORD>(r) << 16) |
+                               (static_cast<DWORD>(g) << 8) | static_cast<DWORD>(b);
+                SetPropA(hwnd, "ReEndoLastRgb", reinterpret_cast<HANDLE>(static_cast<uintptr_t>(packed)));
+                SetPropA(hwnd, "ReEndoHexSync", reinterpret_cast<HANDLE>(1));
+                SetDlgItemInt(hwnd, 0x02C2, static_cast<UINT>(r), FALSE);
+                SetDlgItemInt(hwnd, 0x02C3, static_cast<UINT>(g), FALSE);
+                SetDlgItemInt(hwnd, 0x02C4, static_cast<UINT>(b), FALSE);
+                RemovePropA(hwnd, "ReEndoHexSync");
+            }
+        }
+        return 0;
+    }
     if (msg == WM_SHOWWINDOW && wParam == TRUE) {
         applyDarkTitleBar(hwnd);
+        attachChooseColorHexControl(hwnd);
         EnumChildWindows(hwnd, themeChildControlsProc, 0);
     }
     if (msg == WM_ERASEBKGND) {
@@ -1330,16 +1715,21 @@ static LRESULT CALLBACK themedStdDlgSubclassProc(HWND hwnd, UINT msg, WPARAM wPa
 }
 
 static LRESULT CALLBACK dlgCbtHookProc(int code, WPARAM wParam, LPARAM lParam) {
-    // Only inspect on HCBT_ACTIVATE (during HCBT_CREATEWND the dialog title and child controls
-    // aren't populated yet, which let ChooseColor slip past the title/ID check!).
-    if (code == HCBT_ACTIVATE) {
+    // Top-level #32770 dialogs are inspected on HCBT_ACTIVATE (once title & children exist);
+    // child #32770 property pages (e.g. Display Options tabs) never receive HCBT_ACTIVATE,
+    // so subclass WS_CHILD #32770 dialogs on HCBT_CREATEWND!
+    if (code == HCBT_ACTIVATE || code == HCBT_CREATEWND) {
         HWND hwnd = reinterpret_cast<HWND>(wParam);
         if (hwnd && IsWindow(hwnd) && !GetPropA(hwnd, "ReEndoOrigDlgProc")) {
+            bool isChild = (GetWindowLongA(hwnd, GWL_STYLE) & WS_CHILD) != 0;
+            if (code == HCBT_CREATEWND && !isChild) {
+                return CallNextHookEx(g_dlgCbtHook, code, wParam, lParam);
+            }
             char cls[32] = {};
             if (GetClassNameA(hwnd, cls, static_cast<int>(sizeof(cls))) > 0 && strcmp(cls, "#32770") == 0) {
                 // Skip Explorer Open/Save file dialogs (0x0470); ChooseColor IS themed safely
                 // because WM_PAINT skips ChooseColor (0x02C6/0x02C8) so all colour swatches & spectrum render!
-                bool isComDlgFile = (GetDlgItem(hwnd, 0x0470) != nullptr);
+                bool isComDlgFile = (!isChild && GetDlgItem(hwnd, 0x0470) != nullptr);
                 if (!isComDlgFile) {
                     if (!g_dlgBrBg)   g_dlgBrBg   = CreateSolidBrush(kColBg);
                     if (!g_dlgBrEdit) g_dlgBrEdit = CreateSolidBrush(kColEditBg);
@@ -1348,7 +1738,10 @@ static LRESULT CALLBACK dlgCbtHookProc(int code, WPARAM wParam, LPARAM lParam) {
                         SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&themedStdDlgSubclassProc)));
                     if (prev) {
                         SetPropA(hwnd, "ReEndoOrigDlgProc", reinterpret_cast<HANDLE>(prev));
-                        applyDarkTitleBar(hwnd);
+                        if (!isChild) {
+                            applyDarkTitleBar(hwnd);
+                            attachChooseColorHexControl(hwnd);
+                        }
                         EnumChildWindows(hwnd, themeChildControlsProc, 0);
                         RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
                     }

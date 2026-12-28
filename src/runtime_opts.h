@@ -624,6 +624,7 @@ static void install() {
 
     // 4. Quality-of-Life hooks: multi-level Undo/Redo, clean rolling backups, crash diagnostics
     EndorphinQoL::install(g_selfDll, matchBytes, writeJumpDetour);
+    EndorphinQoL::setBeforeCrashDialogCallback(&EndorphinFileDialog::installStdDialogThemerForCurrentThread);
 
     // 5. Karma McdTriangleList static collision for imported 3D models (GraphicData MeshType)
     EndorphinMeshCol::install(matchBytes, writeJumpDetour);

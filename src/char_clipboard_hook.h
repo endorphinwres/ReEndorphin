@@ -1077,6 +1077,12 @@ static void copySpecificCharacter(HWND ownerHwnd, void* targetChar, uint32_t cha
         if (eventsXmlStr.alive && sehSerializeCharacterEvents(targetChar, eventsXmlStr.buf, &eventCount)) {
             if (eventCount > 0) {
                 writeAllTextFileA(eventsPath, eventsXmlStr.c_str());
+                // Also mirror into timeline-only clipboard so "Paste Timeline Events" works after Copy Character + Timeline
+                std::string tlEvPath   = getClipboardDir() + "\\timeline_events.xml";
+                std::string tlMetaPath = getClipboardDir() + "\\timeline_meta.ini";
+                writeAllTextFileA(tlEvPath, eventsXmlStr.c_str());
+                WritePrivateProfileStringA("TimelineClipboard", "InternalName", internalName, tlMetaPath.c_str());
+                WritePrivateProfileStringA("TimelineClipboard", "DisplayName",  dispName[0] ? dispName : internalName, tlMetaPath.c_str());
             }
         }
         WritePrivateProfileStringA("Clipboard", "InternalName", internalName, metaPath.c_str());
@@ -1303,11 +1309,218 @@ static void handlePasteCharacterWithTimeline(HWND ownerHwnd) {
 }
 
 // ============================================================================
+// Timeline-Only Copy & Paste (reuses lossless XML serializer + name remapper)
+// ============================================================================
+static std::string getTimelineClipboardEventsPath() { return getClipboardDir() + "\\timeline_events.xml"; }
+static std::string getTimelineClipboardMetaPath()   { return getClipboardDir() + "\\timeline_meta.ini"; }
+
+static bool hasTimelineClipboardData() {
+    return fileExistsNonEmptyA(getTimelineClipboardEventsPath()) ||
+           fileExistsNonEmptyA(getClipboardEventsPath());
+}
+
+static void copySpecificCharacterTimelineOnly(HWND ownerHwnd, void* targetChar) {
+    if (g_busy || !targetChar) return;
+    g_busy = true;
+
+    char dispName[256]     = {};
+    char internalName[256] = {};
+    sehGetCharDisplayNameSafe(targetChar, dispName, sizeof(dispName));
+    sehGetCharInternalNameSafe(targetChar, internalName, sizeof(internalName));
+
+    int eventCount = 0;
+    bool ok = false;
+    std::string tlEvPath   = getTimelineClipboardEventsPath();
+    std::string tlMetaPath = getTimelineClipboardMetaPath();
+
+    Msvc8Str eventsXmlStr("");
+    if (eventsXmlStr.alive && sehSerializeCharacterEvents(targetChar, eventsXmlStr.buf, &eventCount)) {
+        if (eventCount > 0) {
+            ok = writeAllTextFileA(tlEvPath, eventsXmlStr.c_str()) && fileExistsNonEmptyA(tlEvPath);
+            if (ok) {
+                WritePrivateProfileStringA("TimelineClipboard", "InternalName", internalName, tlMetaPath.c_str());
+                WritePrivateProfileStringA("TimelineClipboard", "DisplayName",  dispName[0] ? dispName : internalName, tlMetaPath.c_str());
+                char cntBuf[32];
+                snprintf(cntBuf, sizeof(cntBuf), "%d", eventCount);
+                WritePrivateProfileStringA("TimelineClipboard", "EventCount", cntBuf, tlMetaPath.c_str());
+                g_stats.lastEventsCopied = eventCount;
+            }
+        }
+    }
+
+    g_busy = false;
+
+    const char* label = dispName[0] ? dispName : (internalName[0] ? internalName : "Character");
+    if (eventCount == 0) {
+        char msg[512];
+        snprintf(msg, sizeof(msg), "\"%s\" has no timeline events to copy.", label);
+        MessageBoxA(ownerHwnd, msg, "Copy Timeline Events", MB_OK | MB_ICONINFORMATION);
+    } else if (ok) {
+        char msg[512];
+        snprintf(msg, sizeof(msg),
+                 "Copied %d timeline event(s) from \"%s\".\n\n"
+                 "Right-click any character in the Timeline Editor (or use Character -> Paste Timeline Events) to paste.",
+                 eventCount, label);
+        MessageBoxA(ownerHwnd, msg, "Copy Timeline Events", MB_OK | MB_ICONINFORMATION);
+    } else {
+        MessageBoxA(ownerHwnd, "Failed to copy timeline events.",
+                    "Copy Timeline Events", MB_OK | MB_ICONWARNING);
+    }
+}
+
+static void pasteTimelineOntoSpecificCharacter(HWND ownerHwnd, void* targetChar) {
+    if (g_busy || !targetChar) return;
+
+    std::string tlEvPath   = getTimelineClipboardEventsPath();
+    std::string tlMetaPath = getTimelineClipboardMetaPath();
+    const char* section    = "TimelineClipboard";
+    if (!fileExistsNonEmptyA(tlEvPath)) {
+        tlEvPath   = getClipboardEventsPath();
+        tlMetaPath = getClipboardMetaPath();
+        section    = "Clipboard";
+    }
+    if (!fileExistsNonEmptyA(tlEvPath)) {
+        MessageBoxA(ownerHwnd, "Timeline clipboard is empty.\nUse Copy Timeline Events first.",
+                    "Paste Timeline Events", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    g_busy = true;
+
+    char oldInternalName[256] = {};
+    GetPrivateProfileStringA(section, "InternalName", "", oldInternalName, sizeof(oldInternalName), tlMetaPath.c_str());
+
+    char targetInternalName[256] = {};
+    char targetDisplayName[256]  = {};
+    sehGetCharInternalNameSafe(targetChar, targetInternalName, sizeof(targetInternalName));
+    sehGetCharDisplayNameSafe(targetChar,  targetDisplayName,  sizeof(targetDisplayName));
+
+    std::unordered_set<std::string> existingEventNames;
+    collectExistingEventNames(existingEventNames);
+
+    int eventsPasted = 0;
+    std::string rawEventsXml;
+    if (readAllTextFileA(tlEvPath, rawEventsXml) && !rawEventsXml.empty()) {
+        std::string preparedXml = prepareEventsXmlForPaste(
+            rawEventsXml, oldInternalName, targetInternalName, existingEventNames);
+        Msvc8Str targetNameStr(targetInternalName);
+        if (targetNameStr.alive) {
+            eventsPasted = sehLoadAndAttachEvents(
+                preparedXml.c_str(), static_cast<int>(preparedXml.size()), targetChar, targetNameStr.buf);
+        }
+    }
+    if (eventsPasted > 0) {
+        g_stats.lastEventsPasted = eventsPasted;
+    }
+
+    g_busy = false;
+
+    const char* label = targetDisplayName[0] ? targetDisplayName : (targetInternalName[0] ? targetInternalName : "Character");
+    if (eventsPasted > 0) {
+        char msg[512];
+        snprintf(msg, sizeof(msg), "Pasted %d timeline event(s) onto \"%s\".", eventsPasted, label);
+        MessageBoxA(ownerHwnd, msg, "Paste Timeline Events", MB_OK | MB_ICONINFORMATION);
+    } else {
+        MessageBoxA(ownerHwnd, "No timeline events were pasted.",
+                    "Paste Timeline Events", MB_OK | MB_ICONWARNING);
+    }
+}
+
+static void* pickTargetCharacterInteractive(HWND ownerHwnd, const char* verbPrefix, const char* dlgTitle) {
+    if (!reinterpret_cast<FnGetWorld>(kAddrGetWorld)()) {
+        MessageBoxA(ownerHwnd, "No scene is currently loaded.", dlgTitle, MB_OK | MB_ICONINFORMATION);
+        return nullptr;
+    }
+    SceneCharEntry chars[64];
+    size_t charCount = sehCollectSceneCharacters(chars, 64);
+    if (charCount == 0) {
+        MessageBoxA(ownerHwnd, "There are no characters in the current scene.", dlgTitle, MB_OK | MB_ICONINFORMATION);
+        return nullptr;
+    }
+    void* targetChar = nullptr;
+    uint32_t charIndex = 0;
+    int res = sehResolveTargetCharacter(chars, charCount, &targetChar, &charIndex);
+    if (res == 1 && targetChar) return targetChar;
+    if (charCount == 1) return chars[0].charPtr;
+
+    HMENU hPick = CreatePopupMenu();
+    if (!hPick) return nullptr;
+    for (size_t i = 0; i < charCount; ++i) {
+        char nmBuf[256] = {};
+        std::string label = sehGetCharDisplayNameSafe(chars[i].charPtr, nmBuf, sizeof(nmBuf))
+            ? (std::string(verbPrefix) + " \"" + nmBuf + "\"")
+            : (std::string(verbPrefix) + " Character " + std::to_string(i + 1));
+        AppendMenuA(hPick, MF_STRING, static_cast<UINT_PTR>(i + 1), label.c_str());
+    }
+    POINT pt = {};
+    GetCursorPos(&pt);
+    UINT chosen = static_cast<UINT>(TrackPopupMenu(
+        hPick, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN,
+        pt.x, pt.y, 0, ownerHwnd, nullptr));
+    DestroyMenu(hPick);
+    if (chosen == 0 || chosen > charCount) return nullptr;
+    return chars[chosen - 1].charPtr;
+}
+
+static void handleCopyTimelineOnly(HWND ownerHwnd) {
+    if (g_busy) return;
+    void* ch = pickTargetCharacterInteractive(ownerHwnd, "Copy Timeline from", "Copy Timeline Events");
+    if (ch) copySpecificCharacterTimelineOnly(ownerHwnd, ch);
+}
+
+static void handlePasteTimelineOnly(HWND ownerHwnd) {
+    if (g_busy) return;
+    if (!hasTimelineClipboardData()) {
+        MessageBoxA(ownerHwnd, "Timeline clipboard is empty.\nUse Copy Timeline Events first.",
+                    "Paste Timeline Events", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    void* ch = pickTargetCharacterInteractive(ownerHwnd, "Paste Timeline onto", "Paste Timeline Events");
+    if (ch) pasteTimelineOntoSpecificCharacter(ownerHwnd, ch);
+}
+
+static void handleCopyTimelineByDisplayName(HWND ownerHwnd, const char* targetName) {
+    if (g_busy || !targetName || !targetName[0]) return;
+    SceneCharEntry chars[64];
+    size_t charCount = sehCollectSceneCharacters(chars, 64);
+    for (size_t i = 0; i < charCount; ++i) {
+        char disp[256] = {}, intr[256] = {};
+        sehGetCharDisplayNameSafe(chars[i].charPtr, disp, sizeof(disp));
+        sehGetCharInternalNameSafe(chars[i].charPtr, intr, sizeof(intr));
+        if ((disp[0] && _stricmp(disp, targetName) == 0) ||
+            (intr[0] && _stricmp(intr, targetName) == 0)) {
+            copySpecificCharacterTimelineOnly(ownerHwnd, chars[i].charPtr);
+            return;
+        }
+    }
+    handleCopyTimelineOnly(ownerHwnd);
+}
+
+static void handlePasteTimelineByDisplayName(HWND ownerHwnd, const char* targetName) {
+    if (g_busy || !targetName || !targetName[0]) return;
+    SceneCharEntry chars[64];
+    size_t charCount = sehCollectSceneCharacters(chars, 64);
+    for (size_t i = 0; i < charCount; ++i) {
+        char disp[256] = {}, intr[256] = {};
+        sehGetCharDisplayNameSafe(chars[i].charPtr, disp, sizeof(disp));
+        sehGetCharInternalNameSafe(chars[i].charPtr, intr, sizeof(intr));
+        if ((disp[0] && _stricmp(disp, targetName) == 0) ||
+            (intr[0] && _stricmp(intr, targetName) == 0)) {
+            pasteTimelineOntoSpecificCharacter(ownerHwnd, chars[i].charPtr);
+            return;
+        }
+    }
+    handlePasteTimelineOnly(ownerHwnd);
+}
+
+// ============================================================================
 // Timeline Editor Character Right-Click Menu Hook (MFC80.DLL / endorphin.exe IAT)
 // ============================================================================
 static constexpr UINT kCmdCtxCopyCharTimeline  = 0x8F46;
 static constexpr UINT kCmdCtxPasteCharTimeline = 0x8F47;
 static constexpr UINT kCmdCtxSep               = 0x8F48;
+static constexpr UINT kCmdCtxCopyTimelineOnly  = 0x8F4B;
+static constexpr UINT kCmdCtxPasteTimelineOnly = 0x8F4C;
 
 typedef BOOL (WINAPI *FnTrackPopupMenu)(HMENU, UINT, int, int, int, HWND, const RECT*);
 typedef BOOL (WINAPI *FnTrackPopupMenuEx)(HMENU, UINT, int, int, HWND, LPTPMPARAMS);
@@ -1374,10 +1587,17 @@ static bool injectTimelineClipboardItems(HMENU hMenu, bool includeCopy) {
     }
     UINT pasteFlags = MF_STRING | (hasClipboardData() ? MF_ENABLED : (MF_DISABLED | MF_GRAYED));
     AppendMenuA(hMenu, pasteFlags, kCmdCtxPasteCharTimeline, "Paste Character + Timeline");
+    if (includeCopy) {
+        AppendMenuA(hMenu, MF_STRING, kCmdCtxCopyTimelineOnly, "Copy Timeline Events");
+    }
+    UINT pasteTlFlags = MF_STRING | (hasTimelineClipboardData() ? MF_ENABLED : (MF_DISABLED | MF_GRAYED));
+    AppendMenuA(hMenu, pasteTlFlags, kCmdCtxPasteTimelineOnly, "Paste Timeline Events");
     return true;
 }
 
 static void removeTimelineClipboardItems(HMENU hMenu) {
+    RemoveMenu(hMenu, kCmdCtxPasteTimelineOnly, MF_BYCOMMAND);
+    RemoveMenu(hMenu, kCmdCtxCopyTimelineOnly,  MF_BYCOMMAND);
     RemoveMenu(hMenu, kCmdCtxPasteCharTimeline, MF_BYCOMMAND);
     RemoveMenu(hMenu, kCmdCtxCopyCharTimeline,  MF_BYCOMMAND);
     RemoveMenu(hMenu, kCmdCtxSep,               MF_BYCOMMAND);
@@ -1411,6 +1631,22 @@ static BOOL WINAPI hook_TrackPopupMenu(HMENU hMenu, UINT uFlags, int x, int y,
     }
     if (cmd == kCmdCtxPasteCharTimeline) {
         handlePasteCharacterWithTimeline(owner);
+        return callerWantedCmd ? 0 : TRUE;
+    }
+    if (cmd == kCmdCtxCopyTimelineOnly) {
+        if (isTimelineChar) {
+            handleCopyTimelineByDisplayName(owner, charName.c_str());
+        } else {
+            handleCopyTimelineOnly(owner);
+        }
+        return callerWantedCmd ? 0 : TRUE;
+    }
+    if (cmd == kCmdCtxPasteTimelineOnly) {
+        if (isTimelineChar) {
+            handlePasteTimelineByDisplayName(owner, charName.c_str());
+        } else {
+            handlePasteTimelineOnly(owner);
+        }
         return callerWantedCmd ? 0 : TRUE;
     }
     if (callerWantedCmd) return res;
@@ -1448,6 +1684,22 @@ static BOOL WINAPI hook_TrackPopupMenuEx(HMENU hMenu, UINT uFlags, int x, int y,
     }
     if (cmd == kCmdCtxPasteCharTimeline) {
         handlePasteCharacterWithTimeline(owner);
+        return callerWantedCmd ? 0 : TRUE;
+    }
+    if (cmd == kCmdCtxCopyTimelineOnly) {
+        if (isTimelineChar) {
+            handleCopyTimelineByDisplayName(owner, charName.c_str());
+        } else {
+            handleCopyTimelineOnly(owner);
+        }
+        return callerWantedCmd ? 0 : TRUE;
+    }
+    if (cmd == kCmdCtxPasteTimelineOnly) {
+        if (isTimelineChar) {
+            handlePasteTimelineByDisplayName(owner, charName.c_str());
+        } else {
+            handlePasteTimelineOnly(owner);
+        }
         return callerWantedCmd ? 0 : TRUE;
     }
     if (callerWantedCmd) return res;

@@ -584,6 +584,7 @@ static void onSetMenu(HWND hWnd, HMENU hMenu) {
     g_mainHwnd = hWnd;
     g_stats.wndHooked = true;
     EndorphinFileDialog::installStdDialogThemer();
+    EndorphinFileDialog::themeMainWindowFrame(hWnd);
     injectDefaultFoldersMenu(hWnd, hMenu);
 }
 

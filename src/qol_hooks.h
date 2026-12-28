@@ -862,12 +862,14 @@ typedef void (*FnLifecycleCb)();
 typedef void (*FnScenePathCb)(const std::string& path);
 static FnLifecycleCb        g_onSceneResetCb      = nullptr;
 static FnLifecycleCb        g_onBeforeHeavySaveCb = nullptr;
+static FnLifecycleCb        g_onBeforeCrashDialogCb = nullptr;
 static FnScenePathCb        g_onSceneLoadedPathCb = nullptr;
 static FnScenePathCb        g_onSceneSavedPathCb  = nullptr;
 
 static void notifyHeavySceneHint() { g_heavySceneHint = true; }
 static void setSceneResetCallback(FnLifecycleCb cb) { g_onSceneResetCb = cb; }
 static void setBeforeHeavySaveCallback(FnLifecycleCb cb) { g_onBeforeHeavySaveCb = cb; }
+static void setBeforeCrashDialogCallback(FnLifecycleCb cb) { g_onBeforeCrashDialogCb = cb; }
 static void setSceneLoadedPathCallback(FnScenePathCb cb) { g_onSceneLoadedPathCb = cb; }
 static void setSceneSavedPathCallback(FnScenePathCb cb) { g_onSceneSavedPathCb = cb; }
 
@@ -1809,18 +1811,22 @@ static LONG WINAPI hook_EndorphinCrashFilter(PEXCEPTION_POINTERS ep) {
         writeCrashLogFromPointers(ep, "CRASH_HANDLER");
     }
 
+    if (g_onBeforeCrashDialogCb) {
+        g_onBeforeCrashDialogCb();
+    }
+
     if (!isSceneLoaded()) {
         MessageBoxA(nullptr,
-                    "Endorphin has crashed and will now shut down.\n\nNo scene was loaded to back up.",
-                    "Endorphin Crash Recovery",
+                    "Yeah it crashed sorry we still aint perfect\n\nNo scene was loaded to back up.",
+                    "ReEndorphin Crash Recovery",
                     MB_OK | MB_ICONERROR | MB_SYSTEMMODAL);
         return EXCEPTION_EXECUTE_HANDLER;
     }
 
     int choice = MessageBoxA(
         nullptr,
-        "Endorphin has crashed and needs to shut down.\n\nWould you like to save a backup of your scene?",
-        "Endorphin Crash Recovery",
+        "Yeah it crashed sorry we still aint perfect\n\nhey atleast backups work now would you like to save",
+        "ReEndorphin Crash Recovery",
         MB_YESNO | MB_ICONEXCLAMATION | MB_SYSTEMMODAL);
 
     if (choice == IDYES) {
@@ -1861,13 +1867,13 @@ static LONG WINAPI hook_EndorphinCrashFilter(PEXCEPTION_POINTERS ep) {
                 snprintf(msg, sizeof(msg),
                          "Backup saved successfully!\n\n%s\n\n%s",
                          destPath.c_str(), sourceNote ? sourceNote : "");
-                MessageBoxA(nullptr, msg, "Endorphin Crash Recovery", MB_OK | MB_ICONINFORMATION | MB_SYSTEMMODAL);
+                MessageBoxA(nullptr, msg, "ReEndorphin Crash Recovery", MB_OK | MB_ICONINFORMATION | MB_SYSTEMMODAL);
             } else {
                 char msg[MAX_PATH * 3];
                 snprintf(msg, sizeof(msg),
                          "Could not save a backup of the crashed scene.\n\nCrash details were logged to:\n%s",
                          g_crashLogPath[0] ? g_crashLogPath : "endorphin_crash.log");
-                MessageBoxA(nullptr, msg, "Endorphin Crash Recovery", MB_OK | MB_ICONERROR | MB_SYSTEMMODAL);
+                MessageBoxA(nullptr, msg, "ReEndorphin Crash Recovery", MB_OK | MB_ICONERROR | MB_SYSTEMMODAL);
             }
         }
     }

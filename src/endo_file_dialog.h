@@ -1090,6 +1090,26 @@ static HBRUSH g_dlgBrList     = nullptr;
 typedef HRESULT (WINAPI *FnDwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
 typedef HRESULT (WINAPI *FnSetWindowTheme)(HWND, LPCWSTR, LPCWSTR);
 
+static void rebrandDialogTitle(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    char title[256] = {};
+    int len = GetWindowTextA(hwnd, title, static_cast<int>(sizeof(title)));
+    if (len <= 0) return;
+
+    std::string low(title, static_cast<size_t>(len));
+    for (char& c : low) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (low.find("reendorphin") != std::string::npos) return;
+
+    if (low == "endorphin" ||
+        low.find("endorphin 2.7") != std::string::npos ||
+        low.find("endorphin learning edition") != std::string::npos ||
+        low.find("endorphin - naturalmotion") != std::string::npos) {
+        SetWindowTextA(hwnd, "ReEndorphin");
+    }
+}
+
 static void applyDarkTitleBar(HWND hwnd) {
     static FnDwmSetWindowAttribute pfnDwm = nullptr;
     static bool loaded = false;
@@ -1106,6 +1126,7 @@ static void applyDarkTitleBar(HWND hwnd) {
         COLORREF textCol = kColText;
         pfnDwm(hwnd, 36 /*DWMWA_TEXT_COLOR*/, &textCol, sizeof(textCol));
     }
+    rebrandDialogTitle(hwnd);
 }
 
 static LRESULT CALLBACK themedPushBtnProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1723,7 +1744,7 @@ static LRESULT CALLBACK dlgCbtHookProc(int code, WPARAM wParam, LPARAM lParam) {
         if (hwnd && IsWindow(hwnd) && !GetPropA(hwnd, "ReEndoOrigDlgProc")) {
             bool isChild = (GetWindowLongA(hwnd, GWL_STYLE) & WS_CHILD) != 0;
             if (code == HCBT_CREATEWND && !isChild) {
-                return CallNextHookEx(g_dlgCbtHook, code, wParam, lParam);
+                return CallNextHookEx(nullptr, code, wParam, lParam);
             }
             char cls[32] = {};
             if (GetClassNameA(hwnd, cls, static_cast<int>(sizeof(cls))) > 0 && strcmp(cls, "#32770") == 0) {
@@ -1749,13 +1770,240 @@ static LRESULT CALLBACK dlgCbtHookProc(int code, WPARAM wParam, LPARAM lParam) {
             }
         }
     }
-    return CallNextHookEx(g_dlgCbtHook, code, wParam, lParam);
+    return CallNextHookEx(nullptr, code, wParam, lParam);
 }
 
 static void installStdDialogThemer() {
     if (!g_dlgCbtHook) {
         g_dlgCbtHook = SetWindowsHookExA(WH_CBT, dlgCbtHookProc, nullptr, GetCurrentThreadId());
     }
+}
+
+static void installStdDialogThemerForCurrentThread() {
+    static thread_local HHOOK tl_cbtHook = nullptr;
+    if (!tl_cbtHook) {
+        tl_cbtHook = SetWindowsHookExA(WH_CBT, dlgCbtHookProc, nullptr, GetCurrentThreadId());
+    }
+}
+
+// ============================================================================
+// Dark Title Bar + Dark Menu Bar (WM_UAHDRAWMENU / WM_UAHDRAWMENUITEM) + Dark Popup Menus
+// ============================================================================
+struct ReEndoUahMenu {
+    HMENU hmenu;
+    HDC   hdc;
+    DWORD dwFlags;
+};
+struct ReEndoUahMenuItemMetrics {
+    DWORD rgsizeBar[2];
+    DWORD rgsizePopup[4];
+};
+struct ReEndoUahMenuPopupMetrics {
+    DWORD rgcx[4];
+    DWORD fUpdateMaxWidths;
+};
+struct ReEndoUahMenuItem {
+    int iPosition;
+    ReEndoUahMenuItemMetrics umim;
+    ReEndoUahMenuPopupMetrics umpm;
+};
+struct ReEndoUahDrawMenuItem {
+    DRAWITEMSTRUCT dis;
+    ReEndoUahMenu  um;
+    ReEndoUahMenuItem umi;
+};
+
+static constexpr COLORREF kColMenuBarBg   = kColBg;            // #626675 — matches gizmo toolbar seamlessly
+static constexpr COLORREF kColMainTitleBg = RGB(82, 86, 100);  // #525664 — subtle dark slate step above #626675
+
+static HFONT getMenuBarFont() {
+    static HFONT s_font = nullptr;
+    if (!s_font) {
+        NONCLIENTMETRICSA ncm = {};
+        ncm.cbSize = sizeof(ncm);
+        if (SystemParametersInfoA(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)) {
+            s_font = CreateFontIndirectA(&ncm.lfMenuFont);
+        }
+    }
+    return s_font;
+}
+
+static void paintMenuBarBottomLine(HWND hwnd) {
+    MENUBARINFO mbi = {};
+    mbi.cbSize = sizeof(mbi);
+    if (!GetMenuBarInfo(hwnd, OBJID_MENU, 0, &mbi)) return;
+    RECT winRc = {};
+    GetWindowRect(hwnd, &winRc);
+    RECT lineRc = mbi.rcBar;
+    OffsetRect(&lineRc, -winRc.left, -winRc.top);
+    lineRc.top = lineRc.bottom;
+    lineRc.bottom = lineRc.top + 2;
+    HDC hdc = GetWindowDC(hwnd);
+    if (hdc) {
+        HBRUSH br = CreateSolidBrush(kColMenuBarBg);
+        FillRect(hdc, &lineRc, br);
+        DeleteObject(br);
+        ReleaseDC(hwnd, hdc);
+    }
+}
+
+static LRESULT CALLBACK themedTopDockSeamProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    WNDPROC orig = reinterpret_cast<WNDPROC>(GetPropA(hwnd, "ReEndoOrigDockSeamProc"));
+    if (!orig) return DefWindowProcA(hwnd, msg, wParam, lParam);
+
+    if (msg == WM_NCDESTROY) {
+        RemovePropA(hwnd, "ReEndoOrigDockSeamProc");
+        SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig));
+        return CallWindowProcA(orig, hwnd, msg, wParam, lParam);
+    }
+    if (msg == WM_NCPAINT || msg == WM_PAINT) {
+        LRESULT r = CallWindowProcA(orig, hwnd, msg, wParam, lParam);
+        RECT rc = {};
+        GetWindowRect(hwnd, &rc);
+        int w = rc.right - rc.left;
+        if (w > 0) {
+            HDC hdc = GetWindowDC(hwnd);
+            if (hdc) {
+                RECT topStrip = { 0, 0, w, 3 };
+                HBRUSH br = CreateSolidBrush(kColMenuBarBg);
+                FillRect(hdc, &topStrip, br);
+                DeleteObject(br);
+                ReleaseDC(hwnd, hdc);
+            }
+        }
+        return r;
+    }
+    return CallWindowProcA(orig, hwnd, msg, wParam, lParam);
+}
+
+static BOOL CALLBACK attachTopDockSeamProc(HWND child, LPARAM lp) {
+    HWND mainHwnd = reinterpret_cast<HWND>(lp);
+    if (!child || !IsWindow(child) || !IsWindowVisible(child)) return TRUE;
+    RECT rc = {};
+    GetWindowRect(child, &rc);
+    POINT pt = { rc.left, rc.top };
+    ScreenToClient(mainHwnd, &pt);
+    int h = rc.bottom - rc.top;
+    // Only touch top dockbar / toolbar strips sitting right under the menu bar (y in [-2..4], h in [16..64])
+    if (pt.y >= -2 && pt.y <= 4 && h >= 16 && h <= 64) {
+        char cls[64] = {};
+        GetClassNameA(child, cls, static_cast<int>(sizeof(cls)));
+        if (_stricmp(cls, "ToolbarWindow32") == 0 || strstr(cls, "AfxControlBar") != nullptr) {
+            if (!GetPropA(child, "ReEndoOrigDockSeamProc")) {
+                WNDPROC prev = reinterpret_cast<WNDPROC>(
+                    SetWindowLongPtrA(child, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&themedTopDockSeamProc)));
+                if (prev) {
+                    SetPropA(child, "ReEndoOrigDockSeamProc", reinterpret_cast<HANDLE>(prev));
+                    RedrawWindow(child, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+                }
+            }
+        }
+    }
+    return TRUE;
+}
+
+static LRESULT CALLBACK themedMainFrameMenuProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    WNDPROC orig = reinterpret_cast<WNDPROC>(GetPropA(hwnd, "ReEndoOrigMenuBarProc"));
+    if (!orig) return DefWindowProcA(hwnd, msg, wParam, lParam);
+
+    if (msg == WM_NCDESTROY) {
+        RemovePropA(hwnd, "ReEndoOrigMenuBarProc");
+        SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig));
+        return CallWindowProcA(orig, hwnd, msg, wParam, lParam);
+    }
+    if (msg == 0x0091 /*WM_UAHDRAWMENU*/) {
+        auto* pUDM = reinterpret_cast<ReEndoUahMenu*>(lParam);
+        if (pUDM && pUDM->hdc) {
+            MENUBARINFO mbi = {};
+            mbi.cbSize = sizeof(mbi);
+            if (GetMenuBarInfo(hwnd, OBJID_MENU, 0, &mbi)) {
+                RECT winRc = {};
+                GetWindowRect(hwnd, &winRc);
+                RECT rc = mbi.rcBar;
+                OffsetRect(&rc, -winRc.left, -winRc.top);
+                HBRUSH br = CreateSolidBrush(kColMenuBarBg);
+                FillRect(pUDM->hdc, &rc, br);
+                DeleteObject(br);
+                return TRUE;
+            }
+        }
+    }
+    if (msg == 0x0092 /*WM_UAHDRAWMENUITEM*/) {
+        auto* pUDMI = reinterpret_cast<ReEndoUahDrawMenuItem*>(lParam);
+        if (pUDMI && pUDMI->um.hdc && pUDMI->um.hmenu) {
+            char label[128] = {};
+            GetMenuStringA(pUDMI->um.hmenu, static_cast<UINT>(pUDMI->umi.iPosition),
+                           label, static_cast<int>(sizeof(label)), MF_BYPOSITION);
+
+            UINT st = pUDMI->dis.itemState;
+            bool isSel = (st & ODS_SELECTED) != 0;
+            bool isHot = (st & 0x0040 /*ODS_HOTLIGHT*/) != 0;
+            bool isDis = (st & (ODS_DISABLED | ODS_GRAYED)) != 0;
+
+            COLORREF bgCol = isSel ? kColAccent : (isHot ? kColBtnHot : kColMenuBarBg);
+            HBRUSH br = CreateSolidBrush(bgCol);
+            FillRect(pUDMI->um.hdc, &pUDMI->dis.rcItem, br);
+            DeleteObject(br);
+
+            HFONT hf = getMenuBarFont();
+            HGDIOBJ oldF = hf ? SelectObject(pUDMI->um.hdc, hf) : nullptr;
+            SetBkMode(pUDMI->um.hdc, TRANSPARENT);
+            SetTextColor(pUDMI->um.hdc, isDis ? kColTextMuted : kColText);
+            UINT dtFlags = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
+            if (st & 0x0100 /*ODS_NOACCEL*/) dtFlags |= DT_HIDEPREFIX;
+            DrawTextA(pUDMI->um.hdc, label, -1, &pUDMI->dis.rcItem, dtFlags);
+            if (oldF) SelectObject(pUDMI->um.hdc, oldF);
+            return TRUE;
+        }
+    }
+    if (msg == WM_NCPAINT || msg == WM_NCACTIVATE) {
+        LRESULT r = CallWindowProcA(orig, hwnd, msg, wParam, lParam);
+        paintMenuBarBottomLine(hwnd);
+        return r;
+    }
+    return CallWindowProcA(orig, hwnd, msg, wParam, lParam);
+}
+
+static void enableDarkPopupMenusOnce() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    HMODULE hUx = LoadLibraryA("uxtheme.dll");
+    if (!hUx) return;
+    typedef int (WINAPI *FnSetPreferredAppMode)(int);
+    typedef void (WINAPI *FnFlushMenuThemes)(void);
+    auto fnSetMode = reinterpret_cast<FnSetPreferredAppMode>(GetProcAddress(hUx, MAKEINTRESOURCEA(135)));
+    auto fnFlush   = reinterpret_cast<FnFlushMenuThemes>(GetProcAddress(hUx, MAKEINTRESOURCEA(136)));
+    if (fnSetMode) fnSetMode(2 /*ForceDark*/);
+    if (fnFlush)   fnFlush();
+}
+
+static void themeMainWindowFrame(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    enableDarkPopupMenusOnce();
+    applyDarkTitleBar(hwnd);
+    // Use lighter slate #525664 on the main frame caption so it flows cleanly into the #626675 menu & toolbar
+    {
+        HMODULE hDwm = GetModuleHandleA("dwmapi.dll");
+        if (hDwm) {
+            auto pfnDwm = reinterpret_cast<FnDwmSetWindowAttribute>(GetProcAddress(hDwm, "DwmSetWindowAttribute"));
+            if (pfnDwm) {
+                COLORREF cap = kColMainTitleBg;
+                pfnDwm(hwnd, 35 /*DWMWA_CAPTION_COLOR*/, &cap, sizeof(cap));
+            }
+        }
+    }
+    if (!GetPropA(hwnd, "ReEndoOrigMenuBarProc")) {
+        WNDPROC prev = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&themedMainFrameMenuProc)));
+        if (prev) {
+            SetPropA(hwnd, "ReEndoOrigMenuBarProc", reinterpret_cast<HANDLE>(prev));
+            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            DrawMenuBar(hwnd);
+        }
+    }
+    EnumChildWindows(hwnd, attachTopDockSeamProc, reinterpret_cast<LPARAM>(hwnd));
 }
 
 } // namespace EndorphinFileDialog

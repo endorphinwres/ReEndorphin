@@ -123,6 +123,8 @@ static constexpr UINT kCmdSetCharacterColour   = 0x8F42;
 static constexpr UINT kCmdResetCharacterColour = 0x8F43;
 static constexpr UINT kCmdCopyCharTimeline     = 0x8F44;
 static constexpr UINT kCmdPasteCharTimeline    = 0x8F45;
+static constexpr UINT kCmdCopyTimelineOnly     = 0x8F49;
+static constexpr UINT kCmdPasteTimelineOnly    = 0x8F4A;
 static constexpr UINT kCmdAddCharacter         = 0x810E; // Character -> Add Character...
 static constexpr UINT kCmdOpenCharacter  = 0x8161; // File -> Open Character...
 
@@ -708,6 +710,14 @@ static void injectSaveCharacterMenuItems(HWND hWnd, HMENU hMainMenu) {
                         MF_BYPOSITION | MF_STRING, kCmdPasteCharTimeline, "Paste Character + Timeline")) {
             injectedAny = true;
         }
+        if (InsertMenuA(charMenu, static_cast<UINT>(addCharPos + 7),
+                        MF_BYPOSITION | MF_STRING, kCmdCopyTimelineOnly, "Copy Timeline Events")) {
+            injectedAny = true;
+        }
+        if (InsertMenuA(charMenu, static_cast<UINT>(addCharPos + 8),
+                        MF_BYPOSITION | MF_STRING, kCmdPasteTimelineOnly, "Paste Timeline Events")) {
+            injectedAny = true;
+        }
     }
 
     // 2. Also insert "Save &Character..." right under "Open Character..." in the File menu
@@ -745,6 +755,14 @@ static void updateSaveCharMenuState(HMENU hMenu) {
         }
         cmii.fState = (hasWorld && EndorphinCharClipboard::hasClipboardData()) ? MFS_ENABLED : (MFS_DISABLED | MFS_GRAYED);
         SetMenuItemInfoA(hMenu, EndorphinCharClipboard::kCmdCtxPasteCharTimeline, FALSE, &cmii);
+        if (GetMenuState(hMenu, EndorphinCharClipboard::kCmdCtxCopyTimelineOnly, MF_BYCOMMAND) != static_cast<UINT>(-1)) {
+            cmii.fState = hasWorld ? MFS_ENABLED : (MFS_DISABLED | MFS_GRAYED);
+            SetMenuItemInfoA(hMenu, EndorphinCharClipboard::kCmdCtxCopyTimelineOnly, FALSE, &cmii);
+        }
+        if (GetMenuState(hMenu, EndorphinCharClipboard::kCmdCtxPasteTimelineOnly, MF_BYCOMMAND) != static_cast<UINT>(-1)) {
+            cmii.fState = (hasWorld && EndorphinCharClipboard::hasTimelineClipboardData()) ? MFS_ENABLED : (MFS_DISABLED | MFS_GRAYED);
+            SetMenuItemInfoA(hMenu, EndorphinCharClipboard::kCmdCtxPasteTimelineOnly, FALSE, &cmii);
+        }
     }
 
     if (GetMenuState(hMenu, kCmdSaveCharacter, MF_BYCOMMAND) == static_cast<UINT>(-1)) return;
@@ -774,6 +792,12 @@ static void updateSaveCharMenuState(HMENU hMenu) {
         SetMenuItemInfoA(hMenu, kCmdCopyCharTimeline, FALSE, &mii);
         mii.fState = (canSave && EndorphinCharClipboard::hasClipboardData()) ? MFS_ENABLED : (MFS_DISABLED | MFS_GRAYED);
         SetMenuItemInfoA(hMenu, kCmdPasteCharTimeline, FALSE, &mii);
+        if (GetMenuState(hMenu, kCmdCopyTimelineOnly, MF_BYCOMMAND) != static_cast<UINT>(-1)) {
+            mii.fState = (canSave && nChars > 0) ? MFS_ENABLED : (MFS_DISABLED | MFS_GRAYED);
+            SetMenuItemInfoA(hMenu, kCmdCopyTimelineOnly, FALSE, &mii);
+            mii.fState = (canSave && nChars > 0 && EndorphinCharClipboard::hasTimelineClipboardData()) ? MFS_ENABLED : (MFS_DISABLED | MFS_GRAYED);
+            SetMenuItemInfoA(hMenu, kCmdPasteTimelineOnly, FALSE, &mii);
+        }
     }
 }
 
@@ -831,6 +855,14 @@ static LRESULT CALLBACK mainFrameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         }
         if (cmd == kCmdPasteCharTimeline) {
             EndorphinCharClipboard::handlePasteCharacterWithTimeline(hwnd);
+            return 0;
+        }
+        if (cmd == kCmdCopyTimelineOnly) {
+            EndorphinCharClipboard::handleCopyTimelineOnly(hwnd);
+            return 0;
+        }
+        if (cmd == kCmdPasteTimelineOnly) {
+            EndorphinCharClipboard::handlePasteTimelineOnly(hwnd);
             return 0;
         }
         if (EndorphinDefaultFolders::handleCommandIfOurs(hwnd, cmd)) {
